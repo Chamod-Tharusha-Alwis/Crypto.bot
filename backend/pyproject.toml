@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "trading-bot-backend"
 version = "0.1.0"
-description = "Paper/Testnet/Demo-only BTCUSDT & XAUUSD algorithmic trading platform"
+description = "Demo-only BTCUSDT (USDT-M futures & spot) & XAUUSD (MT5 demo) algorithmic trading platform"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -15,12 +15,20 @@ dependencies = [
     "sqlalchemy>=2.0.35",
     "alembic>=1.13.3",
     "psycopg[binary]>=3.2.3",
+    "httpx>=0.27.0",
+    "numpy>=2.0.0",
+    "pandas>=2.2.0",
+    "lightgbm>=4.5.0",
+    "scikit-learn>=1.5.0",
+    "ccxt>=4.4.0",
+    "apscheduler>=3.10.4",
+    "pyjwt>=2.9.0",
+    "argon2-cffi>=23.1.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
-    "httpx>=0.27.0",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,4 +1,4 @@
-"""SQLAlchemy ORM models for the trading platform."""
+"""SQLAlchemy ORM models for the trading platform (strictly separated by market_type)."""
 
 from __future__ import annotations
 
@@ -27,8 +27,17 @@ def _utcnow() -> datetime:
 
 class Candle(Base):
     __tablename__ = "candles"
+    __table_args__ = (
+        CheckConstraint(
+            "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
+            name="ck_candles_market_type",
+        ),
+    )
 
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    market_type: Mapped[str] = mapped_column(
+        String(20), primary_key=True, default="usdtm_futures"
+    )
     timeframe: Mapped[str] = mapped_column(String(10), primary_key=True)
     open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
     close_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -58,10 +67,11 @@ class FundingRate(Base):
 
 class DataQualityLog(Base):
     __tablename__ = "data_quality_logs"
-    __table_args__ = (Index("ix_dq_symbol_checked_at", "symbol", "checked_at"),)
+    __table_args__ = (Index("ix_dq_symbol_market_checked", "symbol", "market_type", "checked_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
     timeframe: Mapped[str] = mapped_column(String(10), nullable=False)
     source: Mapped[str] = mapped_column(String(32), nullable=False)
     rows_fetched: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -76,10 +86,17 @@ class DataQualityLog(Base):
 
 class ModelVersion(Base):
     __tablename__ = "model_versions"
-    __table_args__ = (Index("ix_model_symbol_status", "symbol", "status"),)
+    __table_args__ = (
+        Index("ix_model_symbol_market_status", "symbol", "market_type", "status"),
+        CheckConstraint(
+            "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
+            name="ck_model_versions_market_type",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
     timeframe: Mapped[str] = mapped_column(String(10), nullable=False)
     version_tag: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     artifact_path: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -100,15 +117,18 @@ class ModelVersion(Base):
 class Trade(Base):
     __tablename__ = "trades"
     __table_args__ = (
-        Index("ix_trades_symbol_opened_at", "symbol", "opened_at"),
-        CheckConstraint("market_type IN ('usdtm_futures', 'spot')", name="ck_trades_market_type"),
+        Index("ix_trades_symbol_market_opened", "symbol", "market_type", "opened_at"),
+        CheckConstraint(
+            "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
+            name="ck_trades_market_type",
+        ),
         CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_trades_leverage_bounds"),
         CheckConstraint(
             "market_type != 'spot' OR (side = 'long' AND leverage = 1 AND margin_mode = 'cash')",
             name="ck_trades_spot_rules",
         ),
         CheckConstraint(
-            "market_type != 'usdtm_futures' OR "
+            "market_type NOT IN ('usdtm_futures', 'mt5_demo') OR "
             "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3)",
             name="ck_trades_futures_rules",
         ),
@@ -147,10 +167,11 @@ class Trade(Base):
 
 class EquitySnapshot(Base):
     __tablename__ = "equity_snapshots"
-    __table_args__ = (Index("ix_equity_symbol_ts", "symbol", "timestamp"),)
+    __table_args__ = (Index("ix_equity_symbol_market_ts", "symbol", "market_type", "timestamp"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
@@ -165,18 +186,23 @@ class EquitySnapshot(Base):
 class BotState(Base):
     __tablename__ = "bot_state"
     __table_args__ = (
-        CheckConstraint("market_type IN ('usdtm_futures', 'spot')", name="ck_bot_state_market_type"),
+        CheckConstraint(
+            "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
+            name="ck_bot_state_market_type",
+        ),
         CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
         CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_bot_state_leverage_bounds"),
         CheckConstraint(
-            "(market_type = 'usdtm_futures' AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3) "
+            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3) "
             "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
             name="ck_bot_state_market_rules",
         ),
     )
 
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
-    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
+    market_type: Mapped[str] = mapped_column(
+        String(20), primary_key=True, default="usdtm_futures"
+    )
     leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
     position_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="one_way")

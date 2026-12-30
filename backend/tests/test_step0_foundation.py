@@ -188,10 +188,11 @@ def test_alembic_migrations_and_db_safety_constraints(tmp_path: Path) -> None:
     t1 = t0 + timedelta(hours=1)
 
     with Session(engine) as session:
-        # 1. Composite PK on candles blocks duplicates.
+        # 1. Composite PK on candles blocks duplicates AND separates spot vs futures.
         session.add(
             Candle(
                 symbol="BTCUSDT",
+                market_type="usdtm_futures",
                 timeframe="1h",
                 open_time=t0,
                 close_time=t1,
@@ -200,13 +201,30 @@ def test_alembic_migrations_and_db_safety_constraints(tmp_path: Path) -> None:
                 low=89800.0,
                 close=90200.0,
                 volume=123.4,
-                source="binance_public",
+                source="binance_demo_futures",
+            )
+        )
+        # Same symbol/timeframe/open_time in spot is allowed and kept separate.
+        session.add(
+            Candle(
+                symbol="BTCUSDT",
+                market_type="spot",
+                timeframe="1h",
+                open_time=t0,
+                close_time=t1,
+                open=90010.0,
+                high=90510.0,
+                low=89810.0,
+                close=90210.0,
+                volume=45.6,
+                source="binance_demo_spot",
             )
         )
         session.commit()
         session.add(
             Candle(
                 symbol="BTCUSDT",
+                market_type="usdtm_futures",
                 timeframe="1h",
                 open_time=t0,
                 close_time=t1,
@@ -215,7 +233,7 @@ def test_alembic_migrations_and_db_safety_constraints(tmp_path: Path) -> None:
                 low=89800.0,
                 close=90200.0,
                 volume=123.4,
-                source="binance_public",
+                source="binance_demo_futures",
             )
         )
         with pytest.raises(IntegrityError):

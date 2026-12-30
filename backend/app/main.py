@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.collector.mql5_bridge import router as mt5_ea_router
 from app.config import get_settings
 from app.safety import (
     ALLOWED_BINANCE_DEMO_HOSTS,
@@ -32,6 +33,8 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+
+    app.include_router(mt5_ea_router)
 
     @app.get("/health")
     def health() -> dict[str, object]:

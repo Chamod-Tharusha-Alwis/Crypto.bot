@@ -9,12 +9,15 @@ from urllib.parse import urlparse
 LOCKED_TRADING_MODE: str = "paper_demo"
 REAL_MONEY_ENABLED: bool = False
 
-# Market types selectable per bot.
+# Disjoint market types so futures, spot, and MT5 demo data/models/trades never mix.
 MARKET_TYPE_FUTURES: str = "usdtm_futures"
 MARKET_TYPE_SPOT: str = "spot"
-ALLOWED_MARKET_TYPES: frozenset[str] = frozenset({MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT})
+MARKET_TYPE_MT5_DEMO: str = "mt5_demo"
+ALLOWED_MARKET_TYPES: frozenset[str] = frozenset(
+    {MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT, MARKET_TYPE_MT5_DEMO}
+)
 
-# Futures hard limits (BTCUSDT perpetual, isolated margin, one-way mode).
+# Futures & MT5 demo hard limits (isolated margin, one-way mode, max 3x leverage).
 FUTURES_DEFAULT_LEVERAGE: int = 2
 FUTURES_MIN_LEVERAGE: int = 1
 FUTURES_MAX_LEVERAGE: int = 3
@@ -29,7 +32,7 @@ SPOT_REQUIRED_MARGIN_MODE: str = "cash"
 MAX_RISK_PER_TRADE_PCT: float = 0.01
 MAX_DAILY_LOSS_PCT: float = 0.03
 
-# Binance CCXT enable_demo_trading(True) allowlisted execution hosts ONLY.
+# Binance CCXT enable_demo_trading(True) allowlisted hosts ONLY.
 ALLOWED_BINANCE_DEMO_HOSTS: frozenset[str] = frozenset(
     {
         "demo-fapi.binance.com",
@@ -72,11 +75,11 @@ def assert_paper_demo_mode(mode: str | None) -> None:
 
 
 def assert_binance_demo_url(url: str) -> None:
-    """Verify a Binance execution URL targets ONLY demo-fapi.binance.com or demo-api.binance.com."""
+    """Verify a Binance URL targets ONLY demo-fapi.binance.com or demo-api.binance.com."""
     parsed = urlparse(url.strip())
     host = (parsed.hostname or "").lower()
     if not host or parsed.scheme not in {"http", "https"}:
-        raise SafetyViolationError(f"Invalid Binance execution URL: {url!r}")
+        raise SafetyViolationError(f"Invalid Binance URL: {url!r}")
     if host in FORBIDDEN_BINANCE_HOSTS:
         raise SafetyViolationError(f"Blocked forbidden Binance host: {host!r}")
     if host not in ALLOWED_BINANCE_DEMO_HOSTS:
@@ -112,17 +115,17 @@ def assert_market_config(
             f"Only {FUTURES_REQUIRED_POSITION_MODE!r} position mode is permitted; got {position_mode!r}."
         )
 
-    if market_type == MARKET_TYPE_FUTURES:
+    if market_type in {MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO}:
         if not isinstance(leverage, int) or isinstance(leverage, bool):
-            raise SafetyViolationError(f"Futures leverage must be an integer; got {leverage!r}.")
+            raise SafetyViolationError(f"Leverage must be an integer; got {leverage!r}.")
         if leverage < FUTURES_MIN_LEVERAGE or leverage > FUTURES_MAX_LEVERAGE:
             raise SafetyViolationError(
-                f"Futures leverage {leverage}x exceeds hard bounds "
+                f"Leverage {leverage}x exceeds hard bounds "
                 f"[{FUTURES_MIN_LEVERAGE}x, {FUTURES_MAX_LEVERAGE}x]."
             )
         if margin_mode != FUTURES_REQUIRED_MARGIN_MODE:
             raise SafetyViolationError(
-                f"Futures requires {FUTURES_REQUIRED_MARGIN_MODE!r} margin mode; got {margin_mode!r}."
+                f"{market_type} requires {FUTURES_REQUIRED_MARGIN_MODE!r} margin mode; got {margin_mode!r}."
             )
     else:  # MARKET_TYPE_SPOT
         if leverage != SPOT_REQUIRED_LEVERAGE:
@@ -143,10 +146,10 @@ def assert_entry_side_allowed(market_type: str, side: str) -> None:
             raise SafetyViolationError(
                 f"Spot market is long-only; opening side {side!r} is forbidden."
             )
-    elif market_type == MARKET_TYPE_FUTURES:
+    elif market_type in {MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO}:
         if normalized not in {"long", "short"}:
             raise SafetyViolationError(
-                f"Futures entry side must be 'long' or 'short'; got {side!r}."
+                f"{market_type} entry side must be 'long' or 'short'; got {side!r}."
             )
     else:
         raise SafetyViolationError(f"Unknown market_type={market_type!r}.")
@@ -158,7 +161,7 @@ def estimate_isolated_liquidation_price(
     leverage: int,
     maintenance_margin_rate: float = 0.004,
 ) -> float:
-    """Estimate isolated-margin liquidation price for a USDT-M linear perpetual position."""
+    """Estimate isolated-margin liquidation price for a linear leveraged position."""
     if entry_price <= 0:
         raise SafetyViolationError(f"entry_price must be positive; got {entry_price!r}.")
     if leverage < FUTURES_MIN_LEVERAGE or leverage > FUTURES_MAX_LEVERAGE:
@@ -186,12 +189,7 @@ def assert_stop_before_liquidation(
     maintenance_margin_rate: float = 0.004,
     max_liq_distance_fraction: float = 0.5,
 ) -> float:
-    """Validate that stop_loss is on the protective side AND placed well before liquidation.
-
-    Returns the estimated isolated liquidation price.
-    Raises SafetyViolationError if stop_loss is missing, wrong-sided, beyond liquidation,
-    or consumes more than `max_liq_distance_fraction` (default 50%) of distance to liquidation.
-    """
+    """Validate that stop_loss is on the protective side AND placed well before liquidation."""
     if stop_loss <= 0 or entry_price <= 0:
         raise SafetyViolationError("entry_price and stop_loss must be positive.")
     if not (0.0 < max_liq_distance_fraction < 1.0):
