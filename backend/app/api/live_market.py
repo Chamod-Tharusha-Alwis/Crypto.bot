@@ -1,0 +1,613 @@
+"""Live Demo-Only Account Summary, Real-Time Forming Candles, Active Positions,
+Manual Close, and Full-Market Screener Helpers (demo-fapi.binance.com & demo-api.binance.com ONLY).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import time
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.collector.binance_public import (
+    BINANCE_DEMO_FUTURES_KLINES_URL,
+    BINANCE_DEMO_SPOT_KLINES_URL,
+)
+from app.collector.service import load_candles_df
+from app.config import get_settings
+from app.db.models import EquitySnapshot, ScannerSignal, Trade
+from app.execution.binance_demo import BinanceDemoExecutor, build_binance_demo_client
+from app.observability.alerts import dispatch_alert
+from app.observability.logging import record_system_log, redact_text
+from app.risk.dynamic_leverage import get_leverage_bracket_cache
+from app.safety import (
+    MARKET_TYPE_FUTURES,
+    MARKET_TYPE_MT5_DEMO,
+    MARKET_TYPE_SPOT,
+    MAX_DAILY_LOSS_PCT,
+    MAX_OPEN_TRADES,
+    MAX_TOTAL_OPEN_RISK_PCT,
+    assert_binance_demo_url,
+    assert_paper_demo_mode,
+    estimate_isolated_liquidation_price,
+)
+from app.scanner.all_coin import ScreenedCoin, fetch_and_screen_all_usdtm_perpetuals
+from app.scanner.universe import DEMO_FAPI_PREMIUM_INDEX
+
+DEMO_SPOT_PRICE_URL = "https://demo-api.binance.com/api/v3/ticker/price"
+
+ALLOWED_CHART_TIMEFRAMES: frozenset[str] = frozenset({"15m", "1h", "4h"})
+TIMEFRAME_SECONDS: dict[str, int] = {"15m": 900, "1h": 3600, "4h": 14400}
+
+# Lightweight in-memory TTL cache for full-market screener & mark prices (avoids rate limits)
+_SYMBOLS_CACHE: dict[str, Any] = {"ts": 0.0, "all": [], "shortlist": []}
+_MARK_PRICE_CACHE: dict[str, Any] = {"ts": 0.0, "prices": {}}
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        f = float(val)
+        return f if f == f else default
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_binance_demo_futures_balance(balance: dict[str, Any]) -> dict[str, float]:
+    """Parse BOTH normalized CCXT balance['USDT'] AND raw Binance Futures `info` fields
+    (availableBalance, totalWalletBalance, totalMarginBalance, totalUnrealizedProfit,
+    totalInitialMargin) so Demo USDT balances always display accurately."""
+    info = balance.get("info") if isinstance(balance.get("info"), dict) else {}
+    usdt = balance.get("USDT") if isinstance(balance.get("USDT"), dict) else {}
+    free_map = balance.get("free") if isinstance(balance.get("free"), dict) else {}
+    total_map = balance.get("total") if isinstance(balance.get("total"), dict) else {}
+    used_map = balance.get("used") if isinstance(balance.get("used"), dict) else {}
+
+    # Also check info.assets[] USDT entry as a tertiary source.
+    asset_usdt: dict[str, Any] = {}
+    if isinstance(info.get("assets"), list):
+        for a in info["assets"]:
+            if isinstance(a, dict) and str(a.get("asset", "")).upper() == "USDT":
+                asset_usdt = a
+                break
+
+    available = _safe_float(
+        info.get("availableBalance"),
+        _safe_float(
+            asset_usdt.get("availableBalance"),
+            _safe_float(usdt.get("free"), _safe_float(free_map.get("USDT"), 0.0)),
+        ),
+    )
+    wallet = _safe_float(
+        info.get("totalWalletBalance"),
+        _safe_float(
+            asset_usdt.get("walletBalance"),
+            _safe_float(usdt.get("total"), _safe_float(total_map.get("USDT"), available)),
+        ),
+    )
+    unrealized = _safe_float(
+        info.get("totalUnrealizedProfit"),
+        _safe_float(asset_usdt.get("unrealizedProfit"), 0.0),
+    )
+    margin_balance = _safe_float(
+        info.get("totalMarginBalance"),
+        _safe_float(asset_usdt.get("marginBalance"), wallet + unrealized),
+    )
+    margin_used = _safe_float(
+        info.get("totalInitialMargin"),
+        _safe_float(
+            info.get("totalPositionInitialMargin"),
+            _safe_float(
+                asset_usdt.get("initialMargin"),
+                _safe_float(usdt.get("used"), _safe_float(used_map.get("USDT"), 0.0)),
+            ),
+        ),
+    )
+    # Fallback: if normalized USDT total is larger than 0 while info was empty
+    if wallet <= 0 and _safe_float(usdt.get("total")) > 0:
+        wallet = _safe_float(usdt.get("total"))
+        available = _safe_float(usdt.get("free"), wallet)
+        margin_balance = wallet + unrealized
+
+    pnl_pct = (unrealized / wallet) if wallet > 0 else 0.0
+    return {
+        "available_usdt": round(available, 4),
+        "wallet_balance_usdt": round(wallet, 4),
+        "margin_balance_usdt": round(margin_balance, 4),
+        "margin_used_usdt": round(margin_used, 4),
+        "free_margin_usdt": round(max(margin_balance - margin_used, 0.0), 4),
+        "total_unrealized_pnl_usdt": round(unrealized, 4),
+        "total_unrealized_pnl_pct": round(pnl_pct, 6),
+    }
+
+
+def fetch_live_account_summary(
+    session: Session,
+    futures_exchange: Any | None = None,
+    spot_exchange: Any | None = None,
+) -> dict[str, Any]:
+    """Fetch live Binance Demo Futures + Spot account balances & compute DB risk gauges."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    settings = get_settings()
+    now = datetime.now(timezone.utc)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    # DB-level trade & risk stats (always available even if exchange is degraded)
+    open_trades = list(session.scalars(select(Trade).where(Trade.status == "open")).all())
+    closed_trades = list(session.scalars(select(Trade).where(Trade.status == "closed")).all())
+    today_realized = sum(
+        float(t.pnl or 0.0)
+        for t in closed_trades
+        if t.closed_at is not None and t.closed_at >= today_start
+    )
+    wins = sum(1 for t in closed_trades if (t.pnl or 0.0) > 0)
+    win_rate = (wins / len(closed_trades)) if closed_trades else 0.0
+    total_open_risk_pct = sum(float(t.risk_pct or 0.01) for t in open_trades)
+
+    eq_snaps = list(
+        session.scalars(select(EquitySnapshot).order_by(EquitySnapshot.timestamp.desc()).limit(200)).all()
+    )
+    max_drawdown_pct = max((float(e.drawdown_pct) for e in eq_snaps), default=0.0)
+
+    degraded = False
+    degraded_reasons: list[str] = []
+    futures_metrics = {
+        "available_usdt": 0.0,
+        "wallet_balance_usdt": 0.0,
+        "margin_balance_usdt": 0.0,
+        "margin_used_usdt": 0.0,
+        "free_margin_usdt": 0.0,
+        "total_unrealized_pnl_usdt": 0.0,
+        "total_unrealized_pnl_pct": 0.0,
+    }
+    spot_available = 0.0
+    spot_total = 0.0
+    exchange_open_count = 0
+
+    has_keys = bool(settings.binance_demo_api_key and settings.binance_demo_api_secret)
+    if not has_keys and futures_exchange is None and spot_exchange is None:
+        degraded = True
+        degraded_reasons.append(
+            "Binance Demo API keys not configured in .env; showing DB-only risk metrics."
+        )
+    else:
+        # 1. Futures balance
+        try:
+            fx = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
+            f_bal = fx.fetch_balance()
+            futures_metrics = parse_binance_demo_futures_balance(f_bal)
+            # Count active non-zero exchange positions if present in raw info
+            info_pos = (f_bal.get("info") or {}).get("positions") if isinstance(f_bal, dict) else None
+            if isinstance(info_pos, list):
+                exchange_open_count = sum(
+                    1 for p in info_pos if abs(_safe_float(p.get("positionAmt"))) > 0
+                )
+        except Exception as exc:
+            degraded = True
+            degraded_reasons.append(f"Futures demo balance unavailable: {redact_text(str(exc))}")
+
+        # 2. Spot balance (best-effort; never breaks futures summary)
+        try:
+            sx = spot_exchange or build_binance_demo_client(MARKET_TYPE_SPOT)
+            s_bal = sx.fetch_balance()
+            s_usdt = s_bal.get("USDT") if isinstance(s_bal.get("USDT"), dict) else {}
+            spot_available = round(_safe_float(s_usdt.get("free")), 4)
+            spot_total = round(_safe_float(s_usdt.get("total"), spot_available), 4)
+        except Exception as exc:
+            # Spot failure alone is soft-degraded; keep futures metrics intact.
+            degraded_reasons.append(f"Spot demo balance unavailable: {redact_text(str(exc))}")
+
+    ref_equity = futures_metrics["wallet_balance_usdt"] or 10_000.0
+    daily_loss_used_pct = max(0.0, (-today_realized / ref_equity)) if ref_equity > 0 else 0.0
+    open_positions_count = max(len(open_trades), exchange_open_count)
+
+    return {
+        **futures_metrics,
+        "spot_available_usdt": spot_available,
+        "spot_total_usdt": spot_total,
+        "total_equity_usdt": round(futures_metrics["margin_balance_usdt"] + spot_total, 4),
+        "today_realized_pnl_usdt": round(today_realized, 4),
+        "open_positions_count": open_positions_count,
+        "max_open_trades": MAX_OPEN_TRADES,
+        "total_open_risk_pct": round(total_open_risk_pct, 6),
+        "max_total_open_risk_pct": MAX_TOTAL_OPEN_RISK_PCT,
+        "daily_loss_used_pct": round(daily_loss_used_pct, 6),
+        "max_daily_loss_pct": MAX_DAILY_LOSS_PCT,
+        "win_rate": round(win_rate, 4),
+        "closed_trades_count": len(closed_trades),
+        "max_drawdown_pct": round(max_drawdown_pct, 6),
+        "degraded": degraded,
+        "degraded_reason": "; ".join(degraded_reasons) if degraded_reasons else None,
+        "fetched_at_utc": now.isoformat(),
+    }
+
+
+def fetch_demo_mark_prices(
+    symbols: list[str] | None = None,
+    client: httpx.Client | None = None,
+) -> dict[str, float]:
+    """Fetch live USDT-M mark prices strictly from demo-fapi.binance.com (5s TTL cache)."""
+    assert_binance_demo_url(DEMO_FAPI_PREMIUM_INDEX)
+    now_mono = time.monotonic()
+    if _MARK_PRICE_CACHE["prices"] and (now_mono - _MARK_PRICE_CACHE["ts"]) < 4.0:
+        prices = _MARK_PRICE_CACHE["prices"]
+        return {s: prices[s] for s in symbols if s in prices} if symbols else dict(prices)
+
+    owns = client is None
+    http = client or httpx.Client(timeout=8.0)
+    try:
+        resp = http.get(DEMO_FAPI_PREMIUM_INDEX)
+        resp.raise_for_status()
+        data = resp.json()
+        parsed: dict[str, float] = {}
+        if isinstance(data, list):
+            for row in data:
+                sym = str(row.get("symbol", "")).upper()
+                mk = _safe_float(row.get("markPrice"))
+                if sym and mk > 0:
+                    parsed[sym] = mk
+        if parsed:
+            _MARK_PRICE_CACHE["prices"] = parsed
+            _MARK_PRICE_CACHE["ts"] = now_mono
+    except Exception:
+        parsed = dict(_MARK_PRICE_CACHE["prices"])
+    finally:
+        if owns:
+            http.close()
+
+    return {s: parsed[s] for s in symbols if s in parsed} if symbols else parsed
+
+
+def fetch_live_candles_with_forming(
+    session: Session,
+    symbol: str,
+    market_type: str = MARKET_TYPE_FUTURES,
+    timeframe: str = "1h",
+    limit: int = 200,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Return recent closed candles PLUS the live in-progress forming candle from Binance Demo.
+
+    NEVER writes unclosed candles to PostgreSQL!
+    """
+    assert_paper_demo_mode(get_settings().trading_mode)
+    sym = symbol.upper().strip()
+    tf = timeframe.lower().strip()
+    if tf not in ALLOWED_CHART_TIMEFRAMES:
+        raise ValueError(f"Unsupported timeframe={tf!r}. Allowed: {sorted(ALLOWED_CHART_TIMEFRAMES)}")
+    lim = max(20, min(int(limit), 500))
+    now = datetime.now(timezone.utc)
+
+    candles_by_ts: dict[int, dict[str, Any]] = {}
+
+    # 1. Read closed candles from PostgreSQL first (always closed UTC candles)
+    db_df = load_candles_df(session, sym, market_type, tf)
+    if not db_df.empty:
+        tail = db_df.tail(lim)
+        for row in tail.itertuples(index=False):
+            ot = int(row.open_time.timestamp())
+            candles_by_ts[ot] = {
+                "time": ot,
+                "open": float(row.open),
+                "high": float(row.high),
+                "low": float(row.low),
+                "close": float(row.close),
+                "volume": float(row.volume),
+                "is_closed": True,
+            }
+
+    # 2. Fetch live Binance Demo public klines (on-demand history if DB lacks bars + live forming bar)
+    candle_close_utc: datetime | None = None
+    seconds_to_close: int | None = None
+
+    if market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT):
+        url = (
+            BINANCE_DEMO_FUTURES_KLINES_URL
+            if market_type == MARKET_TYPE_FUTURES
+            else BINANCE_DEMO_SPOT_KLINES_URL
+        )
+        assert_binance_demo_url(url)
+        fetch_limit = lim if len(candles_by_ts) < min(lim, 60) else 3
+        owns = client is None
+        http = client or httpx.Client(timeout=10.0)
+        try:
+            resp = http.get(url, params={"symbol": sym, "interval": tf, "limit": fetch_limit})
+            resp.raise_for_status()
+            rows = resp.json()
+            now_ms = int(now.timestamp() * 1000)
+            for k in rows:
+                open_ms = int(k[0])
+                close_ms = int(k[6])
+                ot = open_ms // 1000
+                is_closed = close_ms <= now_ms
+                candles_by_ts[ot] = {
+                    "time": ot,
+                    "open": float(k[1]),
+                    "high": float(k[2]),
+                    "low": float(k[3]),
+                    "close": float(k[4]),
+                    "volume": float(k[5]),
+                    "is_closed": is_closed,
+                }
+                if not is_closed:
+                    candle_close_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
+                    seconds_to_close = max(0, int((close_ms - now_ms) / 1000))
+        except Exception:
+            pass
+        finally:
+            if owns:
+                http.close()
+
+    ordered = [candles_by_ts[t] for t in sorted(candles_by_ts.keys())][-lim:]
+    last_price = ordered[-1]["close"] if ordered else 0.0
+    if seconds_to_close is None and ordered:
+        step = TIMEFRAME_SECONDS[tf]
+        next_close = ((int(now.timestamp()) // step) + 1) * step
+        candle_close_utc = datetime.fromtimestamp(next_close, tz=timezone.utc)
+        seconds_to_close = max(0, next_close - int(now.timestamp()))
+
+    return {
+        "symbol": sym,
+        "market_type": market_type,
+        "timeframe": tf,
+        "candles": ordered,
+        "last_price": last_price,
+        "server_time_utc": now.isoformat(),
+        "candle_close_time_utc": candle_close_utc.isoformat() if candle_close_utc else None,
+        "seconds_to_close": seconds_to_close,
+    }
+
+
+def fetch_live_positions(
+    session: Session,
+    mark_prices_override: dict[str, float] | None = None,
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Combine open DB trades with live Binance Demo mark prices, PnL, ROI%, and distance-to-SL."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    open_trades = list(
+        session.scalars(
+            select(Trade).where(Trade.status == "open").order_by(Trade.opened_at.desc())
+        ).all()
+    )
+    if not open_trades:
+        return []
+
+    fut_syms = sorted({t.symbol for t in open_trades if t.market_type == MARKET_TYPE_FUTURES})
+    mark_map = (
+        dict(mark_prices_override)
+        if mark_prices_override is not None
+        else (fetch_demo_mark_prices(fut_syms, client=client) if fut_syms else {})
+    )
+
+    # Also check spot prices if any spot trade is open
+    spot_syms = sorted({t.symbol for t in open_trades if t.market_type == MARKET_TYPE_SPOT})
+    if spot_syms and mark_prices_override is None:
+        assert_binance_demo_url(DEMO_SPOT_PRICE_URL)
+        owns = client is None
+        http = client or httpx.Client(timeout=8.0)
+        try:
+            for s in spot_syms:
+                r = http.get(DEMO_SPOT_PRICE_URL, params={"symbol": s})
+                if r.status_code == 200:
+                    mark_map[f"spot:{s}"] = _safe_float(r.json().get("price"))
+        except Exception:
+            pass
+        finally:
+            if owns:
+                http.close()
+
+    results: list[dict[str, Any]] = []
+    for t in open_trades:
+        if t.market_type == MARKET_TYPE_SPOT:
+            mark = mark_map.get(f"spot:{t.symbol}") or mark_map.get(t.symbol) or float(t.entry_price)
+        elif t.market_type == MARKET_TYPE_MT5_DEMO:
+            df_c = load_candles_df(session, t.symbol, MARKET_TYPE_MT5_DEMO, "1h")
+            mark = float(df_c["close"].iloc[-1]) if not df_c.empty else float(t.entry_price)
+        else:
+            mark = mark_map.get(t.symbol) or float(t.entry_price)
+
+        entry = float(t.entry_price)
+        qty = float(t.qty)
+        lev = max(1, int(t.selected_leverage or t.leverage or 1))
+        notional = entry * qty
+        margin_used = notional / lev
+        unrealized = (mark - entry) * qty if t.side == "long" else (entry - mark) * qty
+        roi_pct = (unrealized / margin_used) if margin_used > 0 else 0.0
+
+        sl = float(t.stop_loss)
+        if mark > 0 and sl > 0:
+            dist_to_sl = ((mark - sl) / mark) if t.side == "long" else ((sl - mark) / mark)
+        else:
+            dist_to_sl = 0.0
+
+        liq = t.liquidation_price
+        if liq is None and t.market_type != MARKET_TYPE_SPOT and entry > 0:
+            try:
+                liq = estimate_isolated_liquidation_price(t.side, entry, lev)
+            except Exception:
+                liq = None
+
+        results.append(
+            {
+                "id": t.id,
+                "symbol": t.symbol,
+                "market_type": t.market_type,
+                "side": t.side,
+                "qty": qty,
+                "entry_price": entry,
+                "mark_price": round(mark, 6),
+                "leverage": lev,
+                "selected_leverage": lev,
+                "coin_exchange_max_leverage": t.coin_exchange_max_leverage,
+                "leverage_reason": t.leverage_reason,
+                "margin_mode": t.margin_mode,
+                "margin_used_usdt": round(margin_used, 4),
+                "notional_usdt": round(notional, 4),
+                "unrealized_pnl_usdt": round(unrealized, 4),
+                "unrealized_pnl_pct": round(roi_pct, 6),
+                "stop_loss": sl,
+                "take_profit": t.take_profit,
+                "liquidation_price": round(liq, 6) if liq is not None else None,
+                "distance_to_sl_pct": round(dist_to_sl, 6),
+                "stop_order_id": t.stop_order_id,
+                "opened_at": t.opened_at.isoformat() if t.opened_at else None,
+            }
+        )
+    return results
+
+
+def close_open_demo_position(
+    session: Session,
+    symbol: str,
+    market_type: str,
+    reason: str = "manual_dashboard_emergency_close",
+    executor: BinanceDemoExecutor | None = None,
+    mark_price_override: float | None = None,
+) -> dict[str, Any]:
+    """Manually close an open demo position, log audit trail, and dispatch alert."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    sym = symbol.upper().strip()
+    trade = session.scalar(
+        select(Trade)
+        .where(
+            Trade.symbol == sym,
+            Trade.market_type == market_type,
+            Trade.status == "open",
+        )
+        .order_by(Trade.opened_at.desc())
+    )
+    if trade is None:
+        raise LookupError(f"No open demo position found for {sym}/{market_type}.")
+
+    settings = get_settings()
+    mark = mark_price_override
+    if mark is None and market_type == MARKET_TYPE_FUTURES:
+        mark = fetch_demo_mark_prices([sym]).get(sym)
+    fallback_px = mark or float(trade.entry_price)
+
+    used_exchange = False
+    if executor is not None:
+        trade = executor.close_position_market(
+            session, trade, exit_price_fallback=fallback_px, reason=reason
+        )
+        used_exchange = True
+    elif (
+        market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT)
+        and settings.binance_demo_api_key
+        and settings.binance_demo_api_secret
+    ):
+        try:
+            ex = BinanceDemoExecutor(market_type=market_type)
+            trade = ex.close_position_market(
+                session, trade, exit_price_fallback=fallback_px, reason=reason
+            )
+            used_exchange = True
+        except Exception as exc:
+            # If demo exchange had no live matching position (e.g. DB paper trade), close DB cleanly and log warning
+            record_system_log(
+                session,
+                "WARNING",
+                "positions",
+                f"Exchange close fallback to DB close for {sym}/{market_type}: {redact_text(str(exc))}",
+            )
+
+    if not used_exchange:
+        gross_pnl = (
+            (fallback_px - trade.entry_price) * trade.qty
+            if trade.side == "long"
+            else (trade.entry_price - fallback_px) * trade.qty
+        )
+        notional = trade.entry_price * trade.qty
+        trade.exit_price = fallback_px
+        trade.pnl = gross_pnl - float(trade.fee or 0.0) - float(trade.funding_paid or 0.0)
+        trade.pnl_pct = (trade.pnl / notional) if notional > 0 else 0.0
+        trade.status = "closed"
+        trade.reason = reason
+        trade.closed_at = datetime.now(timezone.utc)
+        session.commit()
+        session.refresh(trade)
+
+    msg = (
+        f"Manual close executed for {trade.symbol}/{trade.market_type} ({trade.side} {trade.leverage}x): "
+        f"entry={trade.entry_price:.4f}, exit={trade.exit_price:.4f}, pnl=${(trade.pnl or 0.0):.2f} "
+        f"(exchange_order={used_exchange})."
+    )
+    record_system_log(session, "WARNING", "positions", msg)
+    dispatch_alert(session, "WARNING", "manual_position_close", msg)
+
+    return {
+        "trade_id": trade.id,
+        "symbol": trade.symbol,
+        "market_type": trade.market_type,
+        "status": trade.status,
+        "exit_price": trade.exit_price,
+        "pnl": round(float(trade.pnl or 0.0), 4),
+        "exchange_order_submitted": used_exchange,
+        "closed_at": trade.closed_at.isoformat() if trade.closed_at else None,
+    }
+
+
+def fetch_enriched_market_symbols(
+    session: Session,
+    force_refresh: bool = False,
+    client: httpx.Client | None = None,
+) -> list[dict[str, Any]]:
+    """Return all scanned USDT-M perpetual coins enriched with latest AI signal & leverage metadata."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    now_mono = time.monotonic()
+    if force_refresh or not _SYMBOLS_CACHE["all"] or (now_mono - _SYMBOLS_CACHE["ts"]) > 60.0:
+        try:
+            all_coins, shortlist = fetch_and_screen_all_usdtm_perpetuals(
+                shortlist_n=40, client=client
+            )
+            _SYMBOLS_CACHE["all"] = all_coins
+            _SYMBOLS_CACHE["shortlist"] = shortlist
+            _SYMBOLS_CACHE["ts"] = now_mono
+        except Exception:
+            pass
+
+    all_coins: list[ScreenedCoin] = _SYMBOLS_CACHE["all"]
+    shortlist_syms = {c.symbol for c in _SYMBOLS_CACHE["shortlist"]}
+
+    # Latest ScannerSignal per symbol from DB
+    recent_sigs = list(
+        session.scalars(
+            select(ScannerSignal).order_by(ScannerSignal.created_at.desc()).limit(300)
+        ).all()
+    )
+    sig_by_sym: dict[str, ScannerSignal] = {}
+    for s in recent_sigs:
+        if s.symbol not in sig_by_sym:
+            sig_by_sym[s.symbol] = s
+
+    bracket_cache = get_leverage_bracket_cache()
+    rows: list[dict[str, Any]] = []
+    for c in all_coins:
+        sig = sig_by_sym.get(c.symbol)
+        exch_max = (
+            sig.coin_exchange_max_leverage
+            if (sig and sig.coin_exchange_max_leverage)
+            else bracket_cache.get_bracket(c.symbol).max_leverage
+        )
+        rows.append(
+            {
+                **c.to_dict(),
+                "shortlisted": c.symbol in shortlist_syms,
+                "ai_score": round(float(sig.expected_net_return), 6) if sig else None,
+                "confidence": round(float(sig.confidence), 4) if (sig and sig.confidence is not None) else None,
+                "signal": sig.side if sig else "flat",
+                "action_taken": sig.action_taken if sig else ("shortlisted" if c.symbol in shortlist_syms else "excluded"),
+                "selected_leverage": sig.selected_leverage if sig else None,
+                "coin_exchange_max_leverage": exch_max,
+                "leverage_reason": sig.leverage_reason if sig else None,
+                "margin_required_usdt": sig.margin_required_usdt if sig else None,
+                "reason": sig.reason if sig else (c.exclusion_reason or "Eligible for Stage 2 AI scan"),
+                "mtf_alignment": sig.mtf_alignment if sig else None,
+            }
+        )
+    return rows

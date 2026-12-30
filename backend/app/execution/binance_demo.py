@@ -129,26 +129,57 @@ class BinanceDemoExecutor:
         self.exchange = exchange if exchange is not None else build_binance_demo_client(market_type)
         verify_exchange_demo_urls(self.exchange)
 
-    def configure_futures_account(self, symbol: str, leverage: int) -> None:
-        """Enforce one-way mode, isolated margin, and leverage <= 3x on Binance USDT-M Demo."""
+    def configure_futures_account(
+        self, symbol: str, leverage: int, has_open_position: bool = False
+    ) -> None:
+        """Enforce one-way mode, isolated margin, and leverage <= 5x on Binance USDT-M Demo.
+
+        Skips margin-mode/leverage calls when an open position already exists on `symbol`
+        to avoid Binance error -4161 (leverage/margin change forbidden with open position).
+        """
         assert_market_config(MARKET_TYPE_FUTURES, leverage, "isolated", "one_way")
         verify_exchange_demo_urls(self.exchange)
         ccxt_sym = _ccxt_symbol(symbol, MARKET_TYPE_FUTURES)
+
+        if has_open_position:
+            return
 
         # One-way position mode (hedged=False); Binance raises harmless error if already one-way.
         try:
             self.exchange.set_position_mode(False, ccxt_sym)
         except Exception as exc:
-            if "No need to change position side" not in str(exc):
+            if "No need to change position side" not in str(exc) and "-4059" not in str(exc):
                 raise
 
         try:
             self.exchange.set_margin_mode("isolated", ccxt_sym)
         except Exception as exc:
-            if "No need to change margin type" not in str(exc):
+            if "No need to change margin type" not in str(exc) and "-4046" not in str(exc):
                 raise
 
         self.exchange.set_leverage(leverage, ccxt_sym)
+
+    def _round_order_filters(
+        self, ccxt_sym: str, qty: float, stop_loss: float, take_profit: float | None
+    ) -> tuple[float, float, float | None]:
+        """Round qty and prices to Binance LOT_SIZE / PRICE_FILTER when markets metadata exists."""
+        r_qty = qty
+        r_sl = stop_loss
+        r_tp = take_profit
+        try:
+            if hasattr(self.exchange, "markets") and not getattr(self.exchange, "markets", None):
+                if hasattr(self.exchange, "load_markets"):
+                    self.exchange.load_markets()
+            if hasattr(self.exchange, "amount_to_precision"):
+                r_qty = float(self.exchange.amount_to_precision(ccxt_sym, qty))
+            if hasattr(self.exchange, "price_to_precision"):
+                r_sl = float(self.exchange.price_to_precision(ccxt_sym, stop_loss))
+                if take_profit is not None and take_profit > 0:
+                    r_tp = float(self.exchange.price_to_precision(ccxt_sym, take_profit))
+        except Exception:
+            # Mock exchanges or un-loaded metadata gracefully fall back to original precision.
+            pass
+        return r_qty, r_sl, r_tp
 
     def execute(
         self,
@@ -186,9 +217,21 @@ class BinanceDemoExecutor:
             assert_stop_before_liquidation(
                 decision.side, decision.entry_price, decision.stop_loss, decision.leverage
             )
-            self.configure_futures_account(decision.symbol, decision.leverage)
+            open_same = session.scalar(
+                select(Trade).where(
+                    Trade.symbol == decision.symbol,
+                    Trade.market_type == MARKET_TYPE_FUTURES,
+                    Trade.status == "open",
+                )
+            )
+            self.configure_futures_account(
+                decision.symbol, decision.leverage, has_open_position=(open_same is not None)
+            )
 
         ccxt_sym = _ccxt_symbol(decision.symbol, decision.market_type)
+        order_qty, stop_price, tp_price = self._round_order_filters(
+            ccxt_sym, decision.qty, decision.stop_loss, decision.take_profit
+        )
         entry_order_side = "buy" if decision.side == "long" else "sell"
         close_order_side = "sell" if decision.side == "long" else "buy"
 
@@ -198,20 +241,20 @@ class BinanceDemoExecutor:
             symbol=ccxt_sym,
             type="market",
             side=entry_order_side,
-            amount=decision.qty,
+            amount=order_qty,
             params=entry_params,
         )
         filled_price = float(
             entry_order.get("average") or entry_order.get("price") or decision.entry_price
         )
-        filled_qty = float(entry_order.get("filled") or entry_order.get("amount") or decision.qty)
+        filled_qty = float(entry_order.get("filled") or entry_order.get("amount") or order_qty)
         entry_order_id = str(entry_order.get("id") or "")
 
         # Re-check SL vs actual fill price on futures.
         liq_price = decision.liquidation_price
         if decision.market_type == MARKET_TYPE_FUTURES:
             liq_price = assert_stop_before_liquidation(
-                decision.side, filled_price, decision.stop_loss, decision.leverage
+                decision.side, filled_price, stop_price, decision.leverage
             )
 
         # 2. Immediately place exchange-side stop-loss order.
@@ -224,21 +267,21 @@ class BinanceDemoExecutor:
                     amount=filled_qty,
                     price=None,
                     params={
-                        "stopPrice": decision.stop_loss,
+                        "stopPrice": stop_price,
                         "reduceOnly": True,
                         "workingType": "MARK_PRICE",
                     },
                 )
             else:
                 # Spot: STOP_LOSS_LIMIT slightly below stopPrice for guaranteed fill.
-                limit_px = round(decision.stop_loss * 0.995, 2)
+                limit_px = round(stop_price * 0.995, 2)
                 stop_order = self.exchange.create_order(
                     symbol=ccxt_sym,
                     type="STOP_LOSS_LIMIT",
                     side="sell",
                     amount=filled_qty,
                     price=limit_px,
-                    params={"stopPrice": decision.stop_loss, "timeInForce": "GTC"},
+                    params={"stopPrice": stop_price, "timeInForce": "GTC"},
                 )
 
             stop_order_id = str(stop_order.get("id") or "")
@@ -289,11 +332,32 @@ class BinanceDemoExecutor:
                 f"Exchange stop-loss placement failed ({stop_exc}); position immediately closed."
             ) from stop_exc
 
+        # 4. Optional exchange take-profit order (never blocks or jeopardizes active SL).
+        if decision.market_type == MARKET_TYPE_FUTURES and tp_price is not None and tp_price > 0:
+            try:
+                self.exchange.create_order(
+                    symbol=ccxt_sym,
+                    type="TAKE_PROFIT_MARKET",
+                    side=close_order_side,
+                    amount=filled_qty,
+                    price=None,
+                    params={
+                        "stopPrice": tp_price,
+                        "reduceOnly": True,
+                        "workingType": "MARK_PRICE",
+                    },
+                )
+            except Exception:
+                pass
+
         trade = Trade(
             symbol=decision.symbol,
             broker=f"binance_demo_{decision.market_type}",
             market_type=decision.market_type,
             leverage=decision.leverage,
+            selected_leverage=decision.selected_leverage or decision.leverage,
+            coin_exchange_max_leverage=decision.coin_exchange_max_leverage,
+            leverage_reason=decision.leverage_reason,
             margin_mode=decision.margin_mode,
             broker_order_id=entry_order_id,
             client_order_id=client_order_id,
@@ -301,13 +365,60 @@ class BinanceDemoExecutor:
             side=decision.side,
             qty=filled_qty,
             entry_price=filled_price,
-            stop_loss=decision.stop_loss,
+            stop_loss=stop_price,
+            take_profit=tp_price,
             liquidation_price=liq_price,
             status="open",
             reason="risk_approved_demo_entry",
             model_version_id=decision.model_version_id,
         )
         session.add(trade)
+        session.commit()
+        session.refresh(trade)
+        return trade
+
+    def close_position_market(
+        self,
+        session: Session,
+        trade: Trade,
+        exit_price_fallback: float | None = None,
+        reason: str = "manual_dashboard_close",
+    ) -> Trade:
+        """Close an open demo position via reduceOnly market order and mark DB trade closed."""
+        assert_paper_demo_mode(get_settings().trading_mode)
+        verify_exchange_demo_urls(self.exchange)
+        ccxt_sym = _ccxt_symbol(trade.symbol, trade.market_type)
+        close_side = "sell" if trade.side == "long" else "buy"
+        close_params = {"reduceOnly": True} if trade.market_type == MARKET_TYPE_FUTURES else {}
+
+        filled_exit = exit_price_fallback or trade.entry_price
+        try:
+            if hasattr(self.exchange, "cancel_all_orders"):
+                self.exchange.cancel_all_orders(ccxt_sym)
+        except Exception:
+            pass
+        close_order = self.exchange.create_order(
+            symbol=ccxt_sym,
+            type="market",
+            side=close_side,
+            amount=trade.qty,
+            params=close_params,
+        )
+        filled_exit = float(
+            close_order.get("average") or close_order.get("price") or filled_exit
+        )
+        gross_pnl = (
+            (filled_exit - trade.entry_price) * trade.qty
+            if trade.side == "long"
+            else (trade.entry_price - filled_exit) * trade.qty
+        )
+        notional = trade.entry_price * trade.qty
+        trade.exit_price = filled_exit
+        trade.pnl = gross_pnl - float(trade.fee or 0.0) - float(trade.funding_paid or 0.0)
+        trade.pnl_pct = (trade.pnl / notional) if notional > 0 else 0.0
+        trade.status = "closed"
+        trade.reason = reason
+        trade.closed_at = datetime.now(timezone.utc)
         session.commit()
         session.refresh(trade)
         return trade

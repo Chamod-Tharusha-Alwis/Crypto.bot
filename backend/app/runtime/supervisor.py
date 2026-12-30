@@ -566,13 +566,24 @@ class RuntimeSupervisor:
                 )
                 for bot in running_bots:
                     try:
-                        self._evaluate_running_bot(
-                            session=session,
-                            bot=bot,
-                            safety_decision=decision,
-                            now_utc=now,
-                            executor_factory=executor_factory,
-                        )
+                        if bot.symbol == "ALL_MARKET_AI":
+                            from app.scanner.all_coin import run_all_market_ai_scan
+
+                            run_all_market_ai_scan(
+                                session=session,
+                                collect_candles=False,
+                                now_utc=now,
+                                news_fetcher=lambda: news_snapshot,
+                                executor_factory=executor_factory,
+                            )
+                        else:
+                            self._evaluate_running_bot(
+                                session=session,
+                                bot=bot,
+                                safety_decision=decision,
+                                now_utc=now,
+                                executor_factory=executor_factory,
+                            )
                     except Exception as bot_exc:
                         b_err = redact_text(
                             f"Bot cycle error ({bot.symbol}/{bot.market_type}): {bot_exc}"

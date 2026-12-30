@@ -1,0 +1,511 @@
+"""Tests for Module 13: Dynamic Per-Coin Auto-Leverage (5x global ceiling, Alembic 0007),
+ALL-COIN Two-Stage AI Screener & Universal Cross-Coin LightGBM Model,
+and AegisQuant Live Account/Candles/Positions/Manual-Close API Endpoints."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+import numpy as np
+import pytest
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.analysis.news import NewsFeedSnapshot, UntrustedNewsItem
+from app.api.live_market import parse_binance_demo_futures_balance
+from app.collector.schemas import CandleRecord
+from app.collector.service import ingest_candles
+from app.config import get_settings
+from app.db.models import Alert, BotState, Candle, ScannerSignal, SystemLog, Trade
+from app.db.session import get_db
+from app.main import create_app
+from app.observability.daily_report import build_daily_report_data, format_daily_report_text
+from app.risk.dynamic_leverage import LeverageBracketCache, select_dynamic_leverage
+from app.risk.engine import AccountState, MarketSnapshot, OrderIntent, RiskEngine
+from app.safety import (
+    FUTURES_MAX_LEVERAGE,
+    MARKET_TYPE_FUTURES,
+    MARKET_TYPE_SPOT,
+    SafetyViolationError,
+    assert_market_config,
+)
+from app.scanner.all_coin import (
+    ALL_MARKET_AI_SYMBOL,
+    ScreenedCoin,
+    run_all_market_ai_scan,
+    screen_all_usdtm_records,
+    train_universal_cross_coin_model,
+)
+
+
+def _alembic_cfg(db_url: str) -> Config:
+    cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    return cfg
+
+
+def test_alembic_0007_upgrade_downgrade_and_5x_db_constraint(migrated_db) -> None:
+    db_url = migrated_db.url.render_as_string(hide_password=False)
+    cfg = _alembic_cfg(db_url)
+    command.downgrade(cfg, "base")
+    command.upgrade(cfg, "head")
+    engine = create_engine(db_url, future=True)
+
+    try:
+        with Session(engine) as session:
+            # 5x futures allowed with leverage_mode='auto'
+            b5 = BotState(
+                symbol=ALL_MARKET_AI_SYMBOL,
+                market_type=MARKET_TYPE_FUTURES,
+                leverage=5,
+                leverage_mode="auto",
+                margin_mode="isolated",
+                position_mode="one_way",
+            )
+            session.add(b5)
+            t5 = Trade(
+                symbol="SOLUSDT",
+                broker="binance_demo_usdtm_futures",
+                market_type=MARKET_TYPE_FUTURES,
+                leverage=5,
+                selected_leverage=5,
+                coin_exchange_max_leverage=20,
+                leverage_reason="Auto 5x (calm ATR 1.1%)",
+                margin_mode="isolated",
+                side="long",
+                qty=10.0,
+                entry_price=150.0,
+                stop_loss=145.0,
+                status="open",
+            )
+            session.add(t5)
+            session.commit()
+
+            # 6x MUST be blocked by PostgreSQL CHECK constraints on both bot_state and trades!
+            session.add(
+                BotState(
+                    symbol="BAD_6X",
+                    market_type=MARKET_TYPE_FUTURES,
+                    leverage=6,
+                    leverage_mode="manual",
+                    margin_mode="isolated",
+                    position_mode="one_way",
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+            session.add(
+                Trade(
+                    symbol="SOLUSDT",
+                    broker="binance_demo_usdtm_futures",
+                    market_type=MARKET_TYPE_FUTURES,
+                    leverage=6,
+                    margin_mode="isolated",
+                    side="long",
+                    qty=1.0,
+                    entry_price=150.0,
+                    stop_loss=145.0,
+                )
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+
+        # Downgrade to 0006 clamps 5x rows safely to 3x and restores 3x constraints
+        command.downgrade(cfg, "0006_safety_filter_and_runtime")
+        with Session(engine) as session:
+            with pytest.raises(IntegrityError):
+                session.execute(
+                    text(
+                        "INSERT INTO bot_state "
+                        "(symbol, market_type, leverage, margin_mode, position_mode, execution_mode, "
+                        "running, kill_switch_triggered, updated_at) "
+                        "VALUES ('BAD_4X_ON_0006', 'usdtm_futures', 4, 'isolated', 'one_way', "
+                        "'signal_only', false, false, NOW())"
+                    )
+                )
+                session.commit()
+            session.rollback()
+
+        # Re-upgrade cleanly to head
+        command.upgrade(cfg, "head")
+    finally:
+        engine.dispose()
+
+
+def test_dynamic_leverage_math_brackets_reduce_and_constant_1pct_risk(migrated_db) -> None:
+    assert FUTURES_MAX_LEVERAGE == 5
+    with pytest.raises(SafetyViolationError):
+        assert_market_config(MARKET_TYPE_FUTURES, 6, "isolated", "one_way")
+
+    # 1. Calm liquid coin with tight 2% SL & 20x exchange bracket -> selects full 5x
+    r_calm = select_dynamic_leverage(
+        symbol="BTCUSDT",
+        stop_loss_distance_pct=0.02,
+        atr_pct=0.011,
+        safety_filter_decision="TRADE",
+        coin_exchange_max_leverage=20,
+        mmr=0.004,
+        notional_usdt=5_000.0,
+    )
+    assert r_calm.selected_leverage == 5
+    assert r_calm.isolated_margin_required == pytest.approx(1_000.0)
+
+    # 2. Clamping against low-leverage altcoin bracket (2x exchange max)
+    r_low_bracket = select_dynamic_leverage(
+        symbol="THINALTUSDT",
+        stop_loss_distance_pct=0.015,
+        atr_pct=0.01,
+        safety_filter_decision="TRADE",
+        coin_exchange_max_leverage=2,
+        mmr=0.01,
+    )
+    assert r_low_bracket.selected_leverage == 2
+    assert r_low_bracket.coin_exchange_max_leverage == 2
+
+    # 3. Pre-liquidation SL ceiling: floor(0.45 / (0.12 + 0.004)) = 3x
+    r_wide_sl = select_dynamic_leverage(
+        symbol="WIDEUSDT",
+        stop_loss_distance_pct=0.12,
+        atr_pct=0.01,
+        safety_filter_decision="TRADE",
+        coin_exchange_max_leverage=50,
+        mmr=0.004,
+    )
+    assert r_wide_sl.sl_ceiling_leverage == 3
+    assert r_wide_sl.selected_leverage == 3
+
+    # 4. High ATR volatility caps: >4% -> 2x, >6% -> 1x
+    assert select_dynamic_leverage("VOL4", 0.02, 0.045, "TRADE", 20, 0.004).selected_leverage == 2
+    assert select_dynamic_leverage("VOL7", 0.02, 0.065, "TRADE", 20, 0.004).selected_leverage == 1
+
+    # 5. REDUCE safety filter ALWAYS forces 1x!
+    r_reduce = select_dynamic_leverage(
+        symbol="BTCUSDT",
+        stop_loss_distance_pct=0.015,
+        atr_pct=0.009,
+        safety_filter_decision="REDUCE",
+        coin_exchange_max_leverage=50,
+        mmr=0.004,
+    )
+    assert r_reduce.selected_leverage == 1
+
+    # 6. Bracket cache parsing from mock CCXT fetch_leverage_tiers
+    class _FakeBracketEx:
+        def fetch_leverage_tiers(self):
+            return {
+                "ETH/USDT:USDT": [
+                    {"minNotional": 0, "maxNotional": 10000, "maxLeverage": 25, "maintenanceMarginRate": 0.005},
+                    {"minNotional": 10000, "maxNotional": 100000, "maxLeverage": 10, "maintenanceMarginRate": 0.01},
+                ]
+            }
+
+    cache = LeverageBracketCache()
+    b_small = cache.get_bracket("ETHUSDT", notional_usdt=2_000.0, exchange=_FakeBracketEx())
+    b_large = cache.get_bracket("ETHUSDT", notional_usdt=25_000.0, exchange=_FakeBracketEx())
+    assert b_small.max_leverage == 25 and b_small.mmr == pytest.approx(0.005)
+    assert b_large.max_leverage == 10 and b_large.mmr == pytest.approx(0.01)
+
+    # 7. Constant 1% dollar risk invariant across 1x vs 5x in RiskEngine!
+    with Session(migrated_db) as session:
+        engine = RiskEngine()
+        d1 = engine.evaluate(
+            session,
+            OrderIntent("ETHUSDT", MARKET_TYPE_FUTURES, "long", 0.7),
+            AccountState(equity=10_000.0, balance=10_000.0, day_start_equity=10_000.0),
+            MarketSnapshot(price=2_000.0, atr_14=50.0, min_qty=0.001, qty_step=0.001),
+            leverage_override=1,
+        )
+        d5 = engine.evaluate(
+            session,
+            OrderIntent("ETHUSDT", MARKET_TYPE_FUTURES, "long", 0.7),
+            AccountState(equity=10_000.0, balance=10_000.0, day_start_equity=10_000.0),
+            MarketSnapshot(price=2_000.0, atr_14=50.0, min_qty=0.001, qty_step=0.001),
+            leverage_override=5,
+        )
+        assert d1.approved and d5.approved
+        assert d1.leverage == 1 and d5.leverage == 5
+        assert d1.qty == pytest.approx(d5.qty)
+        assert d1.risk_amount == pytest.approx(100.0, rel=1e-3)
+        assert d5.risk_amount == pytest.approx(100.0, rel=1e-3)
+
+
+def _seed_coin(session: Session, symbol: str, now: datetime, n: int = 320, seed: int = 1) -> None:
+    rng = np.random.default_rng(seed)
+    t0 = now - timedelta(hours=n)
+    rets = rng.normal(0.0004, 0.006, size=n)
+    close = (100.0 if symbol != "BTCUSDT" else 60_000.0) * np.exp(np.cumsum(rets))
+    open_ = np.roll(close, 1)
+    open_[0] = close[0]
+    recs = [
+        CandleRecord(
+            symbol=symbol,
+            market_type=MARKET_TYPE_FUTURES,
+            timeframe="1h",
+            open_time=t0 + timedelta(hours=i),
+            close_time=t0 + timedelta(hours=i + 1),
+            open=float(open_[i]),
+            high=float(max(open_[i], close[i]) * 1.003),
+            low=float(min(open_[i], close[i]) * 0.997),
+            close=float(close[i]),
+            volume=500.0 + float(i % 10) * 15.0,
+            source="test_seed",
+        )
+        for i in range(n)
+    ]
+    ingest_candles(session, recs, symbol, MARKET_TYPE_FUTURES, "1h", "test_seed", now_utc=now + timedelta(minutes=5))
+
+
+def test_all_coin_screener_universal_model_and_daily_report_leverage(
+    migrated_db, tmp_path: Path
+) -> None:
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=timezone.utc)
+    old_ms = int((now - timedelta(days=200)).timestamp() * 1000)
+    new_ms = int((now - timedelta(days=5)).timestamp() * 1000)
+
+    # 1. Stage 1 screener exclusions
+    all_c, shortlist = screen_all_usdtm_records(
+        exchange_symbols=[
+            {"symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT", "onboardDate": old_ms},
+            {"symbol": "SOLUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT", "onboardDate": old_ms},
+            {"symbol": "NEWUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT", "onboardDate": new_ms},
+            {"symbol": "RISKUSDT", "status": "POSITION_RISK_CONTROL", "contractType": "PERPETUAL", "quoteAsset": "USDT", "onboardDate": old_ms},
+            {"symbol": "WIDEUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT", "onboardDate": old_ms},
+            {"symbol": "THINUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT", "onboardDate": old_ms},
+        ],
+        tickers_24h=[
+            {"symbol": "BTCUSDT", "quoteVolume": "2500000000", "lastPrice": "65000", "priceChangePercent": "2.1"},
+            {"symbol": "SOLUSDT", "quoteVolume": "450000000", "lastPrice": "160", "priceChangePercent": "5.4"},
+            {"symbol": "NEWUSDT", "quoteVolume": "200000000", "lastPrice": "1.2", "priceChangePercent": "12.0"},
+            {"symbol": "RISKUSDT", "quoteVolume": "100000000", "lastPrice": "2.5", "priceChangePercent": "1.0"},
+            {"symbol": "WIDEUSDT", "quoteVolume": "50000000", "lastPrice": "10.0", "priceChangePercent": "1.0"},
+            {"symbol": "THINUSDT", "quoteVolume": "100000", "lastPrice": "0.5", "priceChangePercent": "0.2"},
+        ],
+        book_tickers=[
+            {"symbol": "BTCUSDT", "bidPrice": "65000", "askPrice": "65002"},
+            {"symbol": "SOLUSDT", "bidPrice": "160.0", "askPrice": "160.05"},
+            {"symbol": "NEWUSDT", "bidPrice": "1.20", "askPrice": "1.2005"},
+            {"symbol": "RISKUSDT", "bidPrice": "2.50", "askPrice": "2.501"},
+            {"symbol": "WIDEUSDT", "bidPrice": "10.0", "askPrice": "10.05"},  # 50 bps -> excluded!
+            {"symbol": "THINUSDT", "bidPrice": "0.50", "askPrice": "0.5002"},
+        ],
+        now_utc=now,
+    )
+    assert len(all_c) == 6
+    assert [c.symbol for c in shortlist] == ["BTCUSDT", "SOLUSDT"]
+    reasons = {c.symbol: c.exclusion_reason for c in all_c}
+    assert reasons["RISKUSDT"] == "POSITION_RISK_CONTROL"
+    assert "listing_age" in (reasons["NEWUSDT"] or "")
+    assert "wide_spread" in (reasons["WIDEUSDT"] or "")
+    assert "thin_24h_vol" in (reasons["THINUSDT"] or "")
+
+    # 2. Universal Cross-Coin LightGBM Model training + All-Coin Scan
+    with Session(migrated_db) as session:
+        _seed_coin(session, "BTCUSDT", now, n=320, seed=11)
+        _seed_coin(session, "SOLUSDT", now, n=320, seed=22)
+
+        mv = train_universal_cross_coin_model(session, artifacts_dir=tmp_path)
+        assert mv.symbol == ALL_MARKET_AI_SYMBOL
+        assert mv.market_type == MARKET_TYPE_FUTURES
+        assert mv.metrics_json["coins_trained"] == 2
+        assert "honest_assessment" in mv.baseline_comparison_json
+        assert "buy_and_hold" in mv.baseline_comparison_json
+
+        calm_news = lambda: NewsFeedSnapshot(
+            fetched_at_utc=now - timedelta(minutes=5),
+            feeds_succeeded=["coindesk", "decrypt", "federal_reserve"],
+            items=[UntrustedNewsItem("coindesk", "Calm session", "", now, "INFO")],
+        )
+        scan_res = run_all_market_ai_scan(
+            session=session,
+            collect_candles=False,
+            now_utc=now,
+            news_fetcher=calm_news,
+            screened_override=(all_c, shortlist),
+        )
+        assert scan_res["shortlisted_count"] == 2
+        assert scan_res["signals_count"] == 2
+        assert scan_res["executed_trade_ids"] == []  # bot starts STOPPED in signal_only!
+
+        sigs = session.scalars(select(ScannerSignal)).all()
+        assert len(sigs) == 2
+        assert all(1 <= (s.selected_leverage or 0) <= FUTURES_MAX_LEVERAGE for s in sigs)
+        assert all(s.leverage_reason for s in sigs)
+
+        # 3. Daily report transparency includes dynamic leverage fields
+        session.add(
+            Trade(
+                symbol="SOLUSDT",
+                broker="binance_demo_usdtm_futures",
+                market_type=MARKET_TYPE_FUTURES,
+                leverage=3,
+                selected_leverage=3,
+                coin_exchange_max_leverage=20,
+                leverage_reason="Auto 3x (ATR 2.9%)",
+                margin_mode="isolated",
+                side="long",
+                qty=5.0,
+                entry_price=160.0,
+                stop_loss=152.0,
+                status="open",
+            )
+        )
+        session.commit()
+        rep = build_daily_report_data(session, now_utc=now + timedelta(minutes=1))
+        txt = format_daily_report_text(rep)
+        assert "3x/20x max" in txt
+        assert "Auto 3x (ATR 2.9%)" in txt
+
+
+def test_live_account_summary_candles_positions_and_manual_close_endpoints(
+    migrated_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Verify raw Binance Futures info + normalized USDT parsing (5,000+ Demo USDT)
+    parsed = parse_binance_demo_futures_balance(
+        {
+            "USDT": {"free": 0.0, "total": 0.0, "used": 0.0},
+            "info": {
+                "availableBalance": "5123.45",
+                "totalWalletBalance": "5500.00",
+                "totalMarginBalance": "5620.50",
+                "totalUnrealizedProfit": "120.50",
+                "totalInitialMargin": "497.05",
+            },
+        }
+    )
+    assert parsed["available_usdt"] == pytest.approx(5123.45)
+    assert parsed["wallet_balance_usdt"] == pytest.approx(5500.0)
+    assert parsed["margin_balance_usdt"] == pytest.approx(5620.5)
+    assert parsed["margin_used_usdt"] == pytest.approx(497.05)
+    assert parsed["total_unrealized_pnl_usdt"] == pytest.approx(120.5)
+
+    # 2. Live FastAPI endpoint suite with JWT auth & zero DB leakage of unclosed candles
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "aegis-terminal-pass-99")
+    monkeypatch.setenv("JWT_SECRET_KEY", "aegis-jwt-secret-key-0123456789abcdef0123")
+    monkeypatch.setenv("BINANCE_DEMO_API_KEY", "")
+    monkeypatch.setenv("BINANCE_DEMO_API_SECRET", "")
+    monkeypatch.setenv("RESEND_API_KEY", "")
+    monkeypatch.setenv("DISABLE_SCHEDULER", "1")
+    monkeypatch.setenv("DISABLE_STARTUP_DB_SEED", "1")
+    monkeypatch.setenv("DISABLE_STARTUP_RECONCILE", "1")
+    get_settings.cache_clear()
+
+    app = create_app()
+
+    def _override_db():
+        with Session(migrated_db) as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+
+    try:
+        with TestClient(app) as client:
+            # Unauthenticated blocked
+            assert client.get("/api/account/summary").status_code == 401
+            assert client.get("/api/positions/live").status_code == 401
+            assert client.get("/api/market/candles/live").status_code == 401
+            assert client.post("/api/positions/BTCUSDT/usdtm_futures/close").status_code == 401
+
+            tok = client.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "aegis-terminal-pass-99"},
+            ).json()["access_token"]
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            # Account summary returns clean degraded response when keys missing (never crashes)
+            r_acc = client.get("/api/account/summary", headers=headers)
+            assert r_acc.status_code == 200
+            acc = r_acc.json()
+            assert acc["degraded"] is True
+            assert acc["max_open_trades"] == 5
+
+            # Live forming candles from Binance Demo public API WITHOUT writing to PostgreSQL!
+            with Session(migrated_db) as s:
+                before_cnt = s.scalar(select(func.count()).select_from(Candle))
+            r_c = client.get(
+                "/api/market/candles/live?symbol=BTCUSDT&market_type=usdtm_futures&timeframe=1h&limit=30",
+                headers=headers,
+            )
+            assert r_c.status_code == 200
+            c_body = r_c.json()
+            assert len(c_body["candles"]) >= 20
+            assert c_body["last_price"] > 0
+            with Session(migrated_db) as s:
+                after_cnt = s.scalar(select(func.count()).select_from(Candle))
+            assert after_cnt == before_cnt  # Unclosed forming candles NEVER persisted to DB!
+
+            # Leverage mode 'auto' & manual cap up to 5x allowed, 6x blocked
+            r_auto = client.post(
+                "/api/bots/ALL_MARKET_AI/usdtm_futures/leverage",
+                json={"leverage": 4, "leverage_mode": "auto"},
+                headers=headers,
+            )
+            assert r_auto.status_code == 200
+            assert r_auto.json()["leverage_mode"] == "auto"
+            assert r_auto.json()["leverage"] == 4
+            assert (
+                client.post(
+                    "/api/bots/ALL_MARKET_AI/usdtm_futures/leverage",
+                    json={"leverage": 6, "leverage_mode": "manual"},
+                    headers=headers,
+                ).status_code
+                == 400
+            )
+
+            # Live positions + manual emergency close + audit log + alert
+            with Session(migrated_db) as s:
+                s.add(
+                    Trade(
+                        symbol="BTCUSDT",
+                        broker="binance_demo_usdtm_futures",
+                        market_type=MARKET_TYPE_FUTURES,
+                        leverage=3,
+                        selected_leverage=3,
+                        coin_exchange_max_leverage=20,
+                        leverage_reason="Auto 3x",
+                        margin_mode="isolated",
+                        side="long",
+                        qty=0.05,
+                        entry_price=60_000.0,
+                        stop_loss=58_500.0,
+                        take_profit=63_000.0,
+                        status="open",
+                    )
+                )
+                s.commit()
+
+            r_pos = client.get("/api/positions/live", headers=headers)
+            assert r_pos.status_code == 200
+            pos_list = r_pos.json()["positions"]
+            assert len(pos_list) == 1
+            assert pos_list[0]["symbol"] == "BTCUSDT"
+            assert pos_list[0]["mark_price"] > 0
+            assert pos_list[0]["selected_leverage"] == 3
+
+            r_close = client.post(
+                "/api/positions/BTCUSDT/usdtm_futures/close",
+                json={"reason": "test_emergency_close"},
+                headers=headers,
+            )
+            assert r_close.status_code == 200
+            assert r_close.json()["status"] == "closed"
+
+            with Session(migrated_db) as s:
+                assert len(s.scalars(select(Trade).where(Trade.status == "open")).all()) == 0
+                assert any(
+                    a.category == "manual_position_close" for a in s.scalars(select(Alert)).all()
+                )
+                assert any(
+                    l.module == "positions" for l in s.scalars(select(SystemLog)).all()
+                )
+    finally:
+        get_settings.cache_clear()

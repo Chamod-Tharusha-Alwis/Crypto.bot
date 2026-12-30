@@ -169,6 +169,9 @@ def build_daily_report_data(
                 "market_type": t.market_type,
                 "side": t.side,
                 "leverage": t.leverage,
+                "selected_leverage": t.selected_leverage or t.leverage,
+                "coin_exchange_max_leverage": t.coin_exchange_max_leverage,
+                "leverage_reason": t.leverage_reason,
                 "qty": t.qty,
                 "entry_price": t.entry_price,
                 "exit_price": t.exit_price,
@@ -188,6 +191,9 @@ def build_daily_report_data(
                 "market_type": p.market_type,
                 "side": p.side,
                 "leverage": p.leverage,
+                "selected_leverage": p.selected_leverage or p.leverage,
+                "coin_exchange_max_leverage": p.coin_exchange_max_leverage,
+                "leverage_reason": p.leverage_reason,
                 "qty": p.qty,
                 "entry_price": p.entry_price,
                 "stop_loss": p.stop_loss,
@@ -234,10 +240,16 @@ def format_daily_report_text(data: dict[str, object]) -> str:
         for t in trades:
             exit_str = f"{t['exit_price']:.4f}" if t["exit_price"] is not None else "OPEN"
             pnl_str = f"${t['pnl']:.2f}" if t["pnl"] is not None else "-"
+            lev_tag = (
+                f"{t['selected_leverage']}x/{t['coin_exchange_max_leverage']}x max"
+                if t.get("coin_exchange_max_leverage")
+                else f"{t['leverage']}x"
+            )
+            lev_note = f" [{t['leverage_reason']}]" if t.get("leverage_reason") else ""
             lines.append(
-                f"   #{t['id']} {t['symbol']} [{t['market_type']}] {t['side']} {t['leverage']}x "
+                f"   #{t['id']} {t['symbol']} [{t['market_type']}] {t['side']} {lev_tag} "
                 f"qty={t['qty']:.4f} entry={t['entry_price']:.4f} exit={exit_str} "
-                f"SL={t['stop_loss']:.4f} fee=${t['fee']:.2f} pnl={pnl_str} ({t['status']}: {t['reason']})"
+                f"SL={t['stop_loss']:.4f} fee=${t['fee']:.2f} pnl={pnl_str} ({t['status']}: {t['reason']}){lev_note}"
             )
 
     lines.append("")
@@ -248,10 +260,16 @@ def format_daily_report_text(data: dict[str, object]) -> str:
     else:
         for p in open_pos:
             tp_str = f"{p['take_profit']:.4f}" if p["take_profit"] is not None else "-"
+            lev_tag = (
+                f"{p['selected_leverage']}x/{p['coin_exchange_max_leverage']}x max"
+                if p.get("coin_exchange_max_leverage")
+                else f"{p['leverage']}x"
+            )
+            lev_note = f" [{p['leverage_reason']}]" if p.get("leverage_reason") else ""
             lines.append(
-                f"   #{p['id']} {p['symbol']} [{p['market_type']}] {p['side']} {p['leverage']}x "
+                f"   #{p['id']} {p['symbol']} [{p['market_type']}] {p['side']} {lev_tag} "
                 f"qty={p['qty']:.4f} entry={p['entry_price']:.4f} SL={p['stop_loss']:.4f} "
-                f"TP={tp_str} stop_order_id={p['stop_order_id'] or 'NONE'}"
+                f"TP={tp_str} stop_order_id={p['stop_order_id'] or 'NONE'}{lev_note}"
             )
 
     lines.append("")

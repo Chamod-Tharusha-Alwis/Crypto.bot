@@ -26,6 +26,13 @@ from app.db.models import (
     SystemLog,
     Trade,
 )
+from app.api.live_market import (
+    close_open_demo_position,
+    fetch_enriched_market_symbols,
+    fetch_live_account_summary,
+    fetch_live_candles_with_forming,
+    fetch_live_positions,
+)
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log
@@ -46,12 +53,19 @@ from app.safety import (
     REAL_MONEY_ENABLED,
     SafetyViolationError,
     assert_execution_mode_allowed,
+    assert_leverage_mode_allowed,
     assert_market_config,
+)
+from app.scanner.all_coin import (
+    ALL_MARKET_AI_SYMBOL,
+    run_all_market_ai_scan,
+    train_universal_cross_coin_model,
 )
 from app.scanner.service import SCANNER_BOT_SYMBOL
 from app.scanner.universe import fetch_top_usdtm_perpetuals
 
 DEFAULT_BOTS: tuple[tuple[str, str, int], ...] = (
+    (ALL_MARKET_AI_SYMBOL, MARKET_TYPE_FUTURES, 2),
     ("BTCUSDT", MARKET_TYPE_FUTURES, 2),
     ("BTCUSDT", MARKET_TYPE_SPOT, 1),
     ("XAUUSD", MARKET_TYPE_MT5_DEMO, 2),
@@ -65,6 +79,17 @@ class KillSwitchRequest(BaseModel):
 
 class LeverageUpdateRequest(BaseModel):
     leverage: int
+    leverage_mode: str | None = Field(default=None, pattern="^(auto|manual)$")
+
+
+class ManualCloseRequest(BaseModel):
+    reason: str = Field(default="manual_dashboard_emergency_close", min_length=1, max_length=256)
+
+
+class RunAiScanRequest(BaseModel):
+    collect_candles: bool = Field(default=True)
+    shortlist_n: int = Field(default=40, ge=5, le=60)
+    candle_limit: int = Field(default=60, ge=20, le=300)
 
 
 class ExecutionModeUpdateRequest(BaseModel):
@@ -198,6 +223,7 @@ def build_dashboard_router(
                     "symbol": b.symbol,
                     "market_type": b.market_type,
                     "leverage": b.leverage,
+                    "leverage_mode": b.leverage_mode,
                     "margin_mode": b.margin_mode,
                     "position_mode": b.position_mode,
                     "execution_mode": b.execution_mode,
@@ -223,6 +249,9 @@ def build_dashboard_router(
                     "market_type": t.market_type,
                     "broker": t.broker,
                     "leverage": t.leverage,
+                    "selected_leverage": t.selected_leverage or t.leverage,
+                    "coin_exchange_max_leverage": t.coin_exchange_max_leverage,
+                    "leverage_reason": t.leverage_reason,
                     "margin_mode": t.margin_mode,
                     "side": t.side,
                     "qty": t.qty,
@@ -263,6 +292,12 @@ def build_dashboard_router(
                     "take_profit": s.take_profit,
                     "max_hold_bars": s.max_hold_bars,
                     "correlation_max": s.correlation_max,
+                    "selected_leverage": s.selected_leverage,
+                    "coin_exchange_max_leverage": s.coin_exchange_max_leverage,
+                    "leverage_reason": s.leverage_reason,
+                    "confidence": s.confidence,
+                    "mtf_alignment": s.mtf_alignment,
+                    "margin_required_usdt": s.margin_required_usdt,
                     "action_taken": s.action_taken,
                     "reason": s.reason,
                     "created_at": s.created_at.isoformat() if s.created_at else None,
@@ -407,6 +442,82 @@ def build_dashboard_router(
             "safety_decision": decision.to_dict(),
         }
 
+    @router.get("/account/summary")
+    def get_live_account_summary(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Live Binance Demo USD-M Futures & Spot wallet balances + risk gauges (demo-only)."""
+        return fetch_live_account_summary(db)
+
+    @router.get("/market/symbols")
+    def get_live_market_symbols(
+        refresh: bool = Query(default=False),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """All scanned Binance Demo USDT-M perpetual coins enriched with AI scores & leverage."""
+        coins = fetch_enriched_market_symbols(db, force_refresh=refresh)
+        return {
+            "count": len(coins),
+            "eligible_count": sum(1 for c in coins if c.get("eligible")),
+            "shortlisted_count": sum(1 for c in coins if c.get("shortlisted")),
+            "symbols": coins,
+        }
+
+    @router.get("/market/candles/live")
+    def get_live_candles(
+        symbol: str = Query(default="BTCUSDT", min_length=3, max_length=24),
+        market_type: str = Query(default=MARKET_TYPE_FUTURES),
+        timeframe: str = Query(default="1h"),
+        limit: int = Query(default=200, ge=20, le=500),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Closed PostgreSQL candles + live forming candle from Binance Demo (never written to DB)."""
+        try:
+            return fetch_live_candles_with_forming(
+                db, symbol=symbol, market_type=market_type, timeframe=timeframe, limit=limit
+            )
+        except (ValueError, SafetyViolationError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.get("/positions/live")
+    def get_live_positions(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Open demo positions enriched with live Binance Demo mark price, PnL, ROI%, SL distance."""
+        positions = fetch_live_positions(db)
+        total_unrealized = sum(float(p["unrealized_pnl_usdt"]) for p in positions)
+        total_margin = sum(float(p["margin_used_usdt"]) for p in positions)
+        return {
+            "count": len(positions),
+            "total_unrealized_pnl_usdt": round(total_unrealized, 4),
+            "total_margin_used_usdt": round(total_margin, 4),
+            "positions": positions,
+        }
+
+    @router.post("/positions/{symbol}/{market_type}/close")
+    def api_manual_close_position(
+        symbol: str,
+        market_type: str,
+        body: ManualCloseRequest = ManualCloseRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Manual emergency close for an open demo position (audit log + alert)."""
+        try:
+            return close_open_demo_position(db, symbol=symbol, market_type=market_type, reason=body.reason)
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except SafetyViolationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.post("/scanner/run-now")
+    def api_run_all_coin_ai_scan(
+        body: RunAiScanRequest = RunAiScanRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Trigger an immediate two-stage ALL-COIN AI scan + dynamic leverage calculation."""
+        return run_all_market_ai_scan(
+            session=db,
+            collect_candles=body.collect_candles,
+            shortlist_n=body.shortlist_n,
+            candle_limit=body.candle_limit,
+        )
+
     @router.post("/models/train-now")
     def train_and_validate_model_now(
         body: TrainNowRequest = TrainNowRequest(),
@@ -414,12 +525,18 @@ def build_dashboard_router(
     ) -> dict[str, object]:
         """Run purged walk-forward LightGBM training & unseen-data evaluation on demand."""
         try:
-            mv = retrain_and_maybe_promote(
-                session=db,
-                symbol=body.symbol,
-                market_type=body.market_type,
-                timeframe=body.timeframe,
-            )
+            if body.symbol.upper().strip() == ALL_MARKET_AI_SYMBOL:
+                mv = train_universal_cross_coin_model(
+                    session=db,
+                    timeframe=body.timeframe,
+                )
+            else:
+                mv = retrain_and_maybe_promote(
+                    session=db,
+                    symbol=body.symbol,
+                    market_type=body.market_type,
+                    timeframe=body.timeframe,
+                )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -615,13 +732,22 @@ def build_dashboard_router(
             assert_market_config(
                 state.market_type, body.leverage, state.margin_mode, state.position_mode
             )
+            if body.leverage_mode is not None:
+                assert_leverage_mode_allowed(state.market_type, body.leverage_mode)
         except SafetyViolationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
         state.leverage = body.leverage
+        if body.leverage_mode is not None:
+            state.leverage_mode = body.leverage_mode
         state.updated_at = datetime.now(timezone.utc)
         db.commit()
-        return {"symbol": state.symbol, "market_type": state.market_type, "leverage": state.leverage}
+        return {
+            "symbol": state.symbol,
+            "market_type": state.market_type,
+            "leverage": state.leverage,
+            "leverage_mode": state.leverage_mode,
+        }
 
     @router.post("/bots/{symbol}/{market_type}/kill-switch")
     def api_trigger_kill_switch(

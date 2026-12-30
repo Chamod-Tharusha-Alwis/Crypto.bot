@@ -1,10 +1,20 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
+  type AccountSummary,
+  type BotItem,
+  type DashboardOverview,
+  type LivePosition,
+  type MarketSymbolItem,
   backfillHistoricalData,
+  closeLivePosition,
+  fetchAccountSummary,
+  fetchLivePositions,
+  fetchMarketSymbols,
   fetchOverview,
   login,
   resetKillSwitch,
   rollbackModel,
+  runAiScanNow,
   runSafetyFilterScan,
   sendTestAlert,
   setAuthToken,
@@ -14,50 +24,127 @@ import {
   stopBot,
   trainAndValidateModelNow,
   triggerKillSwitch,
-  type OverviewResponse,
 } from "./api";
-import { EquityChart } from "./components/EquityChart";
+import { LiveChart } from "./components/LiveChart";
 
-export default function App() {
-  const [data, setData] = useState<OverviewResponse | null>(null);
-  const [marketFilter, setMarketFilter] = useState<string>("all");
+type WorkspaceTab = "bots" | "scanner" | "models" | "history" | "system";
+
+function fmtUsd(val: number, signed = false): string {
+  if (!Number.isFinite(val)) return "$0.00";
+  const sign = signed && val > 0 ? "+" : val < 0 ? "-" : "";
+  return `${sign}$${Math.abs(val).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function fmtPrice(px: number | null | undefined): string {
+  if (px === null || px === undefined || !Number.isFinite(px) || px === 0) return "—";
+  if (px >= 1000) return px.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (px >= 1) return px.toLocaleString(undefined, { minimumFractionDigits: 3, maximumFractionDigits: 4 });
+  return px.toLocaleString(undefined, { minimumFractionDigits: 5, maximumFractionDigits: 6 });
+}
+
+function fmtCompactVol(v: number): string {
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(0)}K`;
+  return `$${v.toFixed(0)}`;
+}
+
+function fmtClock(date: Date, timeZone: string): string {
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+export function App() {
+  const [data, setData] = useState<DashboardOverview | null>(null);
+  const [account, setAccount] = useState<AccountSummary | null>(null);
+  const [livePositions, setLivePositions] = useState<LivePosition[]>([]);
+  const [marketSymbols, setMarketSymbols] = useState<MarketSymbolItem[]>([]);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("bots");
+  const [chartSymbol, setChartSymbol] = useState("BTCUSDT");
+  const [chartMarketType, setChartMarketType] = useState("usdtm_futures");
+  const [safetyExpanded, setSafetyExpanded] = useState(false);
+
+  const [scannerSearch, setScannerSearch] = useState("");
+  const [scannerOnlyShortlist, setScannerOnlyShortlist] = useState(true);
+  const [candleSearch, setCandleSearch] = useState("");
+
+  const [authRequired, setAuthRequired] = useState(false);
+  const [username, setUsername] = useState("admin");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [authRequired, setAuthRequired] = useState<boolean>(false);
-  const [username, setUsername] = useState<string>("admin");
-  const [password, setPassword] = useState<string>("");
-  const [busy, setBusy] = useState<boolean>(false);
+  const [busy, setBusy] = useState(false);
+  const [clock, setClock] = useState<Date>(() => new Date());
 
-  const load = useCallback(async () => {
+  // Live UTC & Asia/Colombo ticking clock
+  useEffect(() => {
+    const id = window.setInterval(() => setClock(new Date()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const loadAll = useCallback(async () => {
     try {
-      const res = await fetchOverview(marketFilter);
-      setData(res);
+      const [ov, acc, posRes, symRes] = await Promise.all([
+        fetchOverview(),
+        fetchAccountSummary().catch(() => null),
+        fetchLivePositions().catch(() => ({ count: 0, total_unrealized_pnl_usdt: 0, total_margin_used_usdt: 0, positions: [] })),
+        fetchMarketSymbols(false).catch(() => ({ count: 0, eligible_count: 0, shortlisted_count: 0, symbols: [] })),
+      ]);
+      setData(ov);
+      if (acc) setAccount(acc);
+      setLivePositions(posRes.positions);
+      if (symRes.symbols.length > 0) setMarketSymbols(symRes.symbols);
       setAuthRequired(false);
       setError(null);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "AUTH_REQUIRED") {
+      if (err instanceof Error && err.message === "AUTH_REQUIRED") {
         setAuthRequired(true);
       } else {
-        setError(msg);
+        setError(err instanceof Error ? err.message : "Failed to load dashboard");
       }
     }
-  }, [marketFilter]);
+  }, []);
 
   useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => void load(), 10_000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+    void loadAll();
+    // Refresh overview & account every 20s when visible
+    const ovTimer = window.setInterval(() => {
+      if (!document.hidden && !authRequired) void loadAll();
+    }, 20_000);
+    return () => window.clearInterval(ovTimer);
+  }, [loadAll, authRequired]);
 
-  async function handleLogin(e: React.FormEvent) {
+  // Fast 4s poll for live active positions & unrealized PnL (pauses when tab is hidden)
+  useEffect(() => {
+    if (authRequired) return;
+    const posTimer = window.setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetchLivePositions();
+        setLivePositions(res.positions);
+      } catch {
+        // silent background poll
+      }
+    }, 4000);
+    return () => window.clearInterval(posTimer);
+  }, [authRequired]);
+
+  async function handleLogin(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
     setError(null);
     try {
       await login(username, password);
       setPassword("");
-      await load();
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed");
     } finally {
@@ -65,161 +152,305 @@ export default function App() {
     }
   }
 
-  async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
+  async function runAction(fn: () => Promise<unknown>, successMsg?: string) {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       await fn();
-      if (okMsg) setNotice(okMsg);
-      await load();
+      if (successMsg) setNotice(successMsg);
+      await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : "Action failed");
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleBackfill() {
-    setBusy(true);
-    setError(null);
-    setNotice("Backfilling closed 1h BTCUSDT (futures + spot), funding rates, and top-30 futures...");
-    try {
-      const res = await backfillHistoricalData(500, true, 30);
-      setNotice(
-        `Backfill complete: BTCUSDT fut +${res.collection.btcusdt_futures_inserted}, ` +
-          `spot +${res.collection.btcusdt_spot_inserted}, funding +${res.collection.funding_inserted}, ` +
-          `top30=${res.collection.top30_symbols_collected} symbols (+${res.collection.top30_candles_inserted} bars). ` +
-          `Safety filter: ${res.safety_decision.decision}.`
-      );
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleTrainNow() {
-    setBusy(true);
-    setError(null);
-    setNotice("Running purged walk-forward LightGBM training & honest baseline evaluation...");
-    try {
-      const targetMarket = marketFilter === "spot" ? "spot" : "usdtm_futures";
-      const res = await trainAndValidateModelNow("BTCUSDT", targetMarket);
-      setNotice(
-        `Model ${res.version_tag} -> status=${res.status} (approved_for_auto=${res.approved_for_auto}). ` +
-          `${res.decision_reason || ""}`
-      );
-      await load();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleTestAlert() {
+  async function handleManualClose(pos: LivePosition) {
+    const confirmed = window.confirm(
+      `Confirm MANUAL DEMO CLOSE for ${pos.symbol} (${pos.side.toUpperCase()} ${pos.selected_leverage}x)?\n` +
+        `Entry: $${fmtPrice(pos.entry_price)} | Mark: $${fmtPrice(pos.mark_price)} | Est PnL: ${fmtUsd(pos.unrealized_pnl_usdt, true)}`
+    );
+    if (!confirmed) return;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await sendTestAlert();
-      if (res.delivered) {
-        setNotice(`Test alert delivered to ${res.recipient || "configured channel"} (id #${res.id}).`);
-      } else if (!res.email_configured) {
-        setNotice(`Test alert saved (id #${res.id}). Set RESEND_API_KEY and ALERT_EMAIL_TO to send emails.`);
-      } else {
-        setError(`Test alert failed: ${res.delivery_error || "unknown error"}`);
-      }
-      await load();
+      const res = await closeLivePosition(pos.symbol, pos.market_type);
+      setNotice(
+        `Closed ${res.symbol} @ $${fmtPrice(res.exit_price)} | Realized PnL: ${fmtUsd(res.pnl, true)}`
+      );
+      await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : "Manual close failed");
     } finally {
       setBusy(false);
     }
   }
 
+  const topPickSymbols = useMemo(() => {
+    const syms: string[] = [];
+    for (const s of data?.scanner_signals ?? []) {
+      if ((s.side === "long" || s.side === "short") && !syms.includes(s.symbol)) {
+        syms.push(s.symbol);
+      }
+    }
+    return syms;
+  }, [data?.scanner_signals]);
+
+  const sortedBots = useMemo(() => {
+    const list = [...(data?.bots ?? [])];
+    const order = (b: BotItem) => {
+      if (b.symbol === "ALL_MARKET_AI") return 0;
+      if (b.symbol === "BTCUSDT" && b.market_type === "usdtm_futures") return 1;
+      if (b.symbol === "BTCUSDT" && b.market_type === "spot") return 2;
+      if (b.symbol === "XAUUSD") return 3;
+      return 4;
+    };
+    return list.sort((a, b) => order(a) - order(b));
+  }, [data?.bots]);
+
+  const filteredMarketSymbols = useMemo(() => {
+    const q = scannerSearch.trim().toUpperCase();
+    return marketSymbols.filter((c) => {
+      if (scannerOnlyShortlist && !c.shortlisted) return false;
+      if (q && !c.symbol.includes(q) && !(c.reason || "").toUpperCase().includes(q)) return false;
+      return true;
+    });
+  }, [marketSymbols, scannerSearch, scannerOnlyShortlist]);
+
+  const filteredCandles = useMemo(() => {
+    const q = candleSearch.trim().toUpperCase();
+    return (data?.candle_counts ?? []).filter(
+      (c) => !q || c.symbol.includes(q) || c.market_type.toUpperCase().includes(q)
+    );
+  }, [data?.candle_counts, candleSearch]);
+
+  const closedTrades = useMemo(
+    () => (data?.trades ?? []).filter((t) => t.status === "closed"),
+    [data?.trades]
+  );
+
+  // Aggregate live unrealized PnL from fast-polled positions if exchange summary is 0/degraded
+  const livePosUnrealized = useMemo(
+    () => livePositions.reduce((acc, p) => acc + p.unrealized_pnl_usdt, 0),
+    [livePositions]
+  );
+  const displayUnrealized =
+    account && Math.abs(account.total_unrealized_pnl_usdt) > 0
+      ? account.total_unrealized_pnl_usdt
+      : livePosUnrealized;
+  const displayUnrealizedPct =
+    account && account.wallet_balance_usdt > 0
+      ? (displayUnrealized / account.wallet_balance_usdt) * 100
+      : 0;
+
   if (authRequired) {
     return (
       <div className="login-shell">
-        <div className="demo-banner">
-          DEMO / PAPER ONLY — REAL MONEY PERMANENTLY DISABLED
+        <div className="demo-ribbon">
+          <span>PAPER / DEMO ONLY — REAL MONEY EXECUTION PERMANENTLY DISABLED</span>
+          <span className="demo-ribbon-sub">demo-fapi.binance.com · demo-api.binance.com · MT5 Demo</span>
         </div>
-        <form className="card login-card" onSubmit={handleLogin}>
-          <h2>Operator Login</h2>
-          <p className="muted">Authenticate to control demo bots and inspect model metrics.</p>
-          {error && <div className="error-box">{error}</div>}
-          <label>
-            Username
-            <input value={username} onChange={(e) => setUsername(e.target.value)} required />
-          </label>
-          <label>
-            Password
-            <input
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-            />
-          </label>
-          <button type="submit" disabled={busy}>
-            {busy ? "Signing in..." : "Sign In"}
-          </button>
-        </form>
+        <div className="login-center">
+          <form className="login-card" onSubmit={handleLogin}>
+            <div className="brand-logo">
+              <div className="brand-mark">AQ</div>
+              <div>
+                <h1 className="brand-title">AegisQuant</h1>
+                <div className="brand-sub">Institutional Demo Trading Terminal</div>
+              </div>
+            </div>
+            {error && <div className="error-bar">{error}</div>}
+            <label>
+              Operator Username
+              <input value={username} onChange={(e) => setUsername(e.target.value)} required />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </label>
+            <button type="submit" className="btn-primary" disabled={busy}>
+              {busy ? "Authenticating..." : "Sign In to Demo Terminal"}
+            </button>
+          </form>
+        </div>
       </div>
     );
   }
 
+  const safety = data?.latest_safety_decision ?? null;
+  const safetyClass = safety ? safety.decision.toLowerCase() : "unknown";
+  const maxLev = data?.futures_max_leverage ?? 5;
+
+  const openCount = account?.open_positions_count ?? livePositions.length;
+  const maxOpen = account?.max_open_trades ?? 5;
+  const openRiskPct = (account?.total_open_risk_pct ?? 0) * 100;
+  const maxOpenRiskPct = (account?.max_total_open_risk_pct ?? 0.03) * 100;
+  const dailyLossPct = (account?.daily_loss_used_pct ?? 0) * 100;
+  const maxDailyLossPct = (account?.max_daily_loss_pct ?? 0.03) * 100;
+
   return (
-    <div className="app-shell">
-      <div className="demo-banner">
-        DEMO / PAPER ONLY — REAL MONEY PERMANENTLY DISABLED (1% Trade Risk · 3% Total Open Risk · 3% Daily Limit · Isolated Max 3x)
+    <div>
+      {/* 1. Slim Persistent DEMO-ONLY Safety Ribbon */}
+      <div className="demo-ribbon">
+        <span>PAPER / DEMO ONLY — REAL MONEY PERMANENTLY DISABLED</span>
+        <span className="demo-ribbon-sub tabular">
+          Isolated · One-Way · Dynamic 1x–{maxLev}x · ≤1% Risk/Trade · ≤3% Open Risk · ≤3% Daily Loss Limit · Max 5 Trades
+        </span>
       </div>
 
-      <header className="topbar">
-        <div>
-          <h1>BTCUSDT, XAUUSD &amp; Multi-Coin Futures Platform</h1>
-          <p className="muted">
-            Bots start STOPPED in Signal-Only mode. Auto-Demo blocked without an approved active model.
-          </p>
-        </div>
-        <div className="topbar-controls">
-          <select value={marketFilter} onChange={(e) => setMarketFilter(e.target.value)}>
-            <option value="all">All Markets</option>
-            <option value="usdtm_futures">USDT-M Futures</option>
-            <option value="spot">Spot (Long Only)</option>
-            <option value="mt5_demo">MT5 Demo (XAUUSD)</option>
-          </select>
-          <button onClick={() => void handleBackfill()} disabled={busy}>
-            Backfill Historical Data
-          </button>
-          <button onClick={() => void handleTrainNow()} disabled={busy}>
-            Train &amp; Validate Model Now
-          </button>
-          <button className="secondary" onClick={() => void handleTestAlert()} disabled={busy}>
-            Send Test Alert
-          </button>
+      {/* 2. Persistent AegisQuant Top Header */}
+      <header className="terminal-header">
+        <div className="brand-block">
+          <div className="brand-logo">
+            <div className="brand-mark">AQ</div>
+            <div>
+              <h1 className="brand-title">AegisQuant</h1>
+              <div className="brand-sub">All-Coin USDT-M Futures AI · Spot · XAUUSD Demo</div>
+            </div>
+          </div>
+
+          <div className="clock-group tabular">
+            <span className="clock-pill">
+              UTC <strong>{fmtClock(clock, "UTC")}</strong>
+            </span>
+            <span className="clock-pill">
+              LKT <strong>{fmtClock(clock, "Asia/Colombo")}</strong>
+            </span>
+          </div>
+
           <button
-            className="secondary"
-            onClick={() =>
-              void runAction(
-                () => runSafetyFilterScan("BTCUSDT", "usdtm_futures"),
-                "Market safety scan completed."
-              )
-            }
-            disabled={busy}
+            type="button"
+            className={`safety-badge-btn ${safetyClass}`}
+            onClick={() => setSafetyExpanded((v) => !v)}
+            title="Click to inspect Market Safety Filter reasons"
           >
-            Run Safety Scan
+            <span>SAFETY: {safety ? safety.decision : "UNSCANNED"}</span>
+            {safety && <span>({Math.round(safety.size_multiplier * 100)}%)</span>}
+            <span>{safetyExpanded ? "▴" : "▾"}</span>
           </button>
-          <button onClick={() => void load()} disabled={busy}>
+        </div>
+
+        <div className="header-actions">
+          <button
+            className="btn-primary"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              setNotice("Running 2-stage All-Coin AI scan across demo-fapi.binance.com...");
+              try {
+                const r = await runAiScanNow(true, 40);
+                setNotice(
+                  `AI Scan ${r.scan_batch_id}: screened ${r.total_perpetuals_screened} perps, shortlisted ${r.shortlisted_count}, scored ${r.signals_count} coins, +${r.candles_inserted} closed bars, Safety=${r.safety_decision.decision}.`
+                );
+                await fetchMarketSymbols(true).then((s) => setMarketSymbols(s.symbols)).catch(() => null);
+                await loadAll();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : "AI Scan failed");
+                setNotice(null);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Run AI Scan Now
+          </button>
+
+          <button
+            className="btn-ghost"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              setNotice("Backfilling 800 closed 1h BTCUSDT + top-30 futures candles & funding...");
+              try {
+                const r = await backfillHistoricalData(800, true, 30);
+                setNotice(
+                  `Backfilled BTC fut +${r.collection.btcusdt_futures_inserted}, spot +${r.collection.btcusdt_spot_inserted}, funding +${r.collection.funding_inserted}, top-30 (${r.collection.top30_symbols_collected} coins, +${r.collection.top30_candles_inserted} bars). Safety: ${r.safety_decision.decision}.`
+                );
+                await loadAll();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : "Backfill failed");
+                setNotice(null);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Backfill Data
+          </button>
+
+          <button
+            className="btn-ghost"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              setNotice("Training Universal Cross-Coin LightGBM model (purged walk-forward)...");
+              try {
+                const r = await trainAndValidateModelNow("ALL_MARKET_AI", "usdtm_futures");
+                setNotice(
+                  `Universal AI ${r.version_tag}: status=${r.status}, approved_for_auto=${r.approved_for_auto}. ${r.decision_reason || ""}`
+                );
+                await loadAll();
+              } catch (err) {
+                setError(err instanceof Error ? err.message : "Model training failed");
+                setNotice(null);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Train AI Model
+          </button>
+
+          <button
+            className="btn-ghost"
+            disabled={busy}
+            onClick={() =>
+              void runAction(async () => {
+                const r = await runSafetyFilterScan("BTCUSDT", "usdtm_futures");
+                setNotice(`Safety Filter: ${r.decision} (${(r.size_multiplier * 100).toFixed(0)}%) — ${r.reasons.join("; ")}`);
+              })
+            }
+          >
+            Safety Scan
+          </button>
+
+          <button
+            className="btn-ghost"
+            disabled={busy}
+            onClick={() =>
+              void runAction(async () => {
+                const r = await sendTestAlert();
+                setNotice(
+                  r.delivered
+                    ? `Test alert email sent to ${r.recipient || "configured recipient"}.`
+                    : `Alert logged (#${r.id}), not emailed: ${r.delivery_error || "Resend not configured"}`
+                );
+              })
+            }
+          >
+            Test Alert
+          </button>
+
+          <button className="btn-ghost" disabled={busy} onClick={() => void loadAll()}>
             Refresh
           </button>
+
           <button
-            className="secondary"
+            className="btn-ghost"
             onClick={() => {
               setAuthToken(null);
-              void load();
+              setAuthRequired(true);
             }}
           >
             Logout
@@ -227,416 +458,748 @@ export default function App() {
         </div>
       </header>
 
-      {error && <div className="error-box">{error}</div>}
-      {notice && <div className="card">{notice}</div>}
+      {/* Expandable Market Safety Filter Details */}
+      {safetyExpanded && safety && (
+        <div className="safety-drawer">
+          <div>
+            <strong>
+              Market Safety Filter: {safety.decision} (Size {(safety.size_multiplier * 100).toFixed(0)}%)
+            </strong>
+            <span className="muted" style={{ marginLeft: 10 }}>
+              Evaluated {safety.evaluated_at ? new Date(safety.evaluated_at).toLocaleString() : "—"} · Active Stop-Losses Preserved:{" "}
+              {safety.active_stop_losses_preserved ? "YES" : "NO"}
+            </span>
+            <ul>
+              {safety.reasons.map((r, i) => (
+                <li key={i} className="wrap-anywhere">
+                  {r}
+                </li>
+              ))}
+            </ul>
+          </div>
+          <button className="btn-ghost btn-sm" onClick={() => setSafetyExpanded(false)}>
+            Hide
+          </button>
+        </div>
+      )}
 
-      {!data ? (
-        <div className="card">Loading demo platform state...</div>
-      ) : (
-        <>
-          <section className="card">
-            <div className="bot-header">
-              <div>
-                <h2>Market Safety Filter (News · Macro Calendar · Volatility · Freshness)</h2>
-                <p className="muted">
-                  RSS news (CoinDesk, Decrypt, Federal Reserve) is read-only untrusted data; it cannot change settings or place orders.
-                </p>
-              </div>
-              {data.latest_safety_decision ? (
-                <span
-                  className={`status-pill ${
-                    data.latest_safety_decision.decision === "TRADE"
-                      ? "ok"
-                      : data.latest_safety_decision.decision === "PAUSE"
-                      ? "danger"
-                      : "idle"
-                  }`}
-                >
-                  {data.latest_safety_decision.decision} (size {(data.latest_safety_decision.size_multiplier * 100).toFixed(0)}%)
-                </span>
-              ) : (
-                <span className="status-pill idle">NOT SCANNED</span>
-              )}
+      <main className="workspace">
+        {error && (
+          <div className="error-bar">
+            <span className="wrap-anywhere">{error}</span>
+            <button className="btn-ghost btn-sm" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        {notice && (
+          <div className="notice-bar">
+            <span className="wrap-anywhere">{notice}</span>
+            <button className="btn-ghost btn-sm" onClick={() => setNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        {account?.degraded && account.degraded_reason && (
+          <div className="degraded-bar wrap-anywhere">
+            <strong>Demo Exchange Balance Notice:</strong> {account.degraded_reason}
+          </div>
+        )}
+
+        {/* 3. Account & Risk KPI Strip */}
+        <section className="kpi-strip tabular">
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>Available USDT &amp; Margin Balance</span>
+              <span className="pill info">DEMO FUTURES</span>
             </div>
-            {data.latest_safety_decision ? (
-              <div className="bot-meta">
-                <div>
-                  <strong>Stop-Losses:</strong>{" "}
-                  {data.latest_safety_decision.active_stop_losses_preserved
-                    ? "ACTIVE & PRESERVED (even during PAUSE)"
-                    : "CHECK REQUIRED"}
-                  {data.latest_safety_decision.macro_event && (
-                    <> · <strong>Macro Window:</strong> {data.latest_safety_decision.macro_event}</>
-                  )}
+            <div className="kpi-main">
+              {account ? fmtUsd(account.available_usdt) : "—"}
+            </div>
+            <div className="kpi-sub-row">
+              <span>Margin Bal: <strong>{account ? fmtUsd(account.margin_balance_usdt) : "—"}</strong></span>
+              <span>Wallet: <strong>{account ? fmtUsd(account.wallet_balance_usdt) : "—"}</strong></span>
+            </div>
+            <div className="kpi-sub-row">
+              <span>Spot Free: <strong>{account ? fmtUsd(account.spot_available_usdt) : "—"}</strong></span>
+              <span>Total Equity: <strong>{account ? fmtUsd(account.total_equity_usdt) : "—"}</strong></span>
+            </div>
+          </div>
+
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>Live Unrealized &amp; Realized PnL</span>
+              <span className={`pill ${displayUnrealized >= 0 ? "ok" : "danger"}`}>
+                {displayUnrealizedPct >= 0 ? "+" : ""}
+                {displayUnrealizedPct.toFixed(2)}%
+              </span>
+            </div>
+            <div className={`kpi-main ${displayUnrealized >= 0 ? "pos" : "neg"}`}>
+              {fmtUsd(displayUnrealized, true)}
+            </div>
+            <div className="kpi-sub-row">
+              <span>
+                Today Realized:{" "}
+                <strong className={(account?.today_realized_pnl_usdt ?? 0) >= 0 ? "pos" : "neg"}>
+                  {fmtUsd(account?.today_realized_pnl_usdt ?? 0, true)}
+                </strong>
+              </span>
+              <span>
+                All-Time:{" "}
+                <strong className={(data?.summary.realized_pnl ?? 0) >= 0 ? "pos" : "neg"}>
+                  {fmtUsd(data?.summary.realized_pnl ?? 0, true)}
+                </strong>
+              </span>
+            </div>
+            <div className="kpi-sub-row">
+              <span>Fees: {fmtUsd(data?.summary.total_fees ?? 0)}</span>
+              <span>Funding: {fmtUsd(data?.summary.total_funding_paid ?? 0)}</span>
+            </div>
+          </div>
+
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>Margin Used &amp; Performance</span>
+              <span className="pill idle">ISOLATED</span>
+            </div>
+            <div className="kpi-main">
+              {account ? fmtUsd(account.margin_used_usdt) : "—"}
+            </div>
+            <div className="kpi-sub-row">
+              <span>Free Margin: <strong>{account ? fmtUsd(account.free_margin_usdt) : "—"}</strong></span>
+              <span>
+                Win Rate: <strong>{((account?.win_rate ?? data?.summary.win_rate ?? 0) * 100).toFixed(1)}%</strong>
+              </span>
+            </div>
+            <div className="kpi-sub-row">
+              <span>Closed Trades: <strong>{account?.closed_trades_count ?? data?.summary.closed_trades ?? 0}</strong></span>
+              <span>
+                Max DD: <strong>{((account?.max_drawdown_pct ?? data?.summary.max_drawdown_pct ?? 0) * 100).toFixed(2)}%</strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="kpi-card">
+            <div className="kpi-label">
+              <span>Hard Risk Engine Gauges</span>
+              <span className="pill ok">LOCKED</span>
+            </div>
+            <div className="gauge-list">
+              <div className="gauge-item">
+                <div className="gauge-head">
+                  <span>Open Trades</span>
+                  <strong>
+                    {openCount} / {maxOpen}
+                  </strong>
                 </div>
-                <ul className="log-list" style={{ marginTop: 8 }}>
-                  {data.latest_safety_decision.reasons.map((r, i) => (
-                    <li key={i}>{r}</li>
-                  ))}
-                </ul>
+                <div className="gauge-track">
+                  <div
+                    className={`gauge-fill ${openCount >= maxOpen ? "danger" : openCount >= 4 ? "warn" : ""}`}
+                    style={{ width: `${Math.min(100, (openCount / maxOpen) * 100)}%` }}
+                  />
+                </div>
               </div>
-            ) : (
-              <p className="muted">Click &ldquo;Run Safety Scan&rdquo; to evaluate live RSS feeds, US FOMC/CPI/Jobs calendar, and data freshness.</p>
-            )}
-          </section>
 
-          <section className="kpi-grid">
-            <div className="card kpi">
-              <span className="muted">Realized PnL</span>
-              <strong className={data.summary.realized_pnl >= 0 ? "pos" : "neg"}>
-                ${data.summary.realized_pnl.toFixed(2)}
-              </strong>
-            </div>
-            <div className="card kpi">
-              <span className="muted">Max Drawdown</span>
-              <strong className="neg">{(data.summary.max_drawdown_pct * 100).toFixed(2)}%</strong>
-            </div>
-            <div className="card kpi">
-              <span className="muted">Win Rate (Closed)</span>
-              <strong>
-                {(data.summary.win_rate * 100).toFixed(1)}% ({data.summary.closed_trades})
-              </strong>
-            </div>
-            <div className="card kpi">
-              <span className="muted">Open Trades</span>
-              <strong>{data.summary.open_trades} / 5 max</strong>
-            </div>
-            <div className="card kpi">
-              <span className="muted">Email Alerts (Resend)</span>
-              <strong>
-                {data.alert_email_configured ? data.alert_email_to : "Not configured"}
-              </strong>
-            </div>
-            <div className="card kpi">
-              <span className="muted">Last Hourly Scan (UTC)</span>
-              <strong>
-                {data.last_hourly_scan_at
-                  ? data.last_hourly_scan_at.replace("T", " ").slice(0, 19)
-                  : "Not run yet"}
-              </strong>
-            </div>
-            <div className="card kpi">
-              <span className="muted">Active Closed Candles</span>
-              <strong>
-                {data.candle_counts.reduce((acc, c) => acc + c.count, 0).toLocaleString()} ({data.candle_counts.length} series)
-              </strong>
-            </div>
-          </section>
+              <div className="gauge-item">
+                <div className="gauge-head">
+                  <span>Total Open Risk</span>
+                  <strong>
+                    {openRiskPct.toFixed(2)}% / {maxOpenRiskPct.toFixed(0)}%
+                  </strong>
+                </div>
+                <div className="gauge-track">
+                  <div
+                    className={`gauge-fill ${openRiskPct >= 2.5 ? "danger" : openRiskPct >= 1.8 ? "warn" : ""}`}
+                    style={{ width: `${Math.min(100, (openRiskPct / maxOpenRiskPct) * 100)}%` }}
+                  />
+                </div>
+              </div>
 
-          {data.candle_counts.length > 0 && (
-            <section className="card">
-              <h2>Stored Closed Candles &amp; 24/7 Worker Status</h2>
+              <div className="gauge-item">
+                <div className="gauge-head">
+                  <span>UTC Daily Loss Used</span>
+                  <strong>
+                    {dailyLossPct.toFixed(2)}% / {maxDailyLossPct.toFixed(0)}%
+                  </strong>
+                </div>
+                <div className="gauge-track">
+                  <div
+                    className={`gauge-fill ${dailyLossPct >= 2.2 ? "danger" : dailyLossPct >= 1.5 ? "warn" : ""}`}
+                    style={{ width: `${Math.min(100, (dailyLossPct / maxDailyLossPct) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 4. Interactive TradingView Lightweight-Charts v5 Live Candlestick Chart */}
+        <LiveChart
+          symbol={chartSymbol}
+          marketType={chartMarketType}
+          onSelectSymbol={(sym, mt) => {
+            setChartSymbol(sym);
+            setChartMarketType(mt);
+          }}
+          activePositions={livePositions}
+          marketSymbols={marketSymbols}
+          topPickSymbols={topPickSymbols}
+        />
+
+        {/* 5. Prominent Live Active Trades Panel */}
+        <section className="panel">
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">
+                Live Active Positions ({livePositions.length} / {maxOpen})
+              </h2>
+              <span className="muted">
+                Click any row to focus chart with Entry / SL / TP / Est Liq overlays. Polls every 4s.
+              </span>
+            </div>
+            <div className="tabular">
+              <span className="muted" style={{ marginRight: 12 }}>
+                Unrealized:{" "}
+                <strong className={livePosUnrealized >= 0 ? "pos" : "neg"}>
+                  {fmtUsd(livePosUnrealized, true)}
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="table-scroll">
+            <table className="tabular">
+              <thead>
+                <tr>
+                  <th>Symbol</th>
+                  <th>Side</th>
+                  <th>Auto Leverage</th>
+                  <th>Size</th>
+                  <th>Entry</th>
+                  <th>Live Mark</th>
+                  <th>Unrealized PnL</th>
+                  <th>Margin Used</th>
+                  <th>SL / TP / Est Liq</th>
+                  <th>Dist to SL</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {livePositions.map((pos) => (
+                  <tr
+                    key={pos.id}
+                    className="clickable-row"
+                    onClick={() => {
+                      setChartSymbol(pos.symbol);
+                      setChartMarketType(pos.market_type);
+                    }}
+                  >
+                    <td>
+                      <strong>{pos.symbol}</strong>
+                      <span className="lev-sub">{pos.market_type}</span>
+                    </td>
+                    <td>
+                      <span className={`pill ${pos.side === "long" ? "ok" : "danger"}`}>
+                        {pos.side}
+                      </span>
+                    </td>
+                    <td>
+                      <strong>
+                        {pos.selected_leverage}x
+                        {pos.coin_exchange_max_leverage ? ` / ${pos.coin_exchange_max_leverage}x max` : ""}
+                      </strong>
+                      {pos.leverage_reason && (
+                        <span className="lev-sub" title={pos.leverage_reason}>
+                          {pos.leverage_reason}
+                        </span>
+                      )}
+                    </td>
+                    <td>{pos.qty.toFixed(4)}</td>
+                    <td>${fmtPrice(pos.entry_price)}</td>
+                    <td>
+                      <strong>${fmtPrice(pos.mark_price)}</strong>
+                    </td>
+                    <td className={pos.unrealized_pnl_usdt >= 0 ? "pos" : "neg"}>
+                      <strong>{fmtUsd(pos.unrealized_pnl_usdt, true)}</strong>
+                      <span className="lev-sub">
+                        ROI {pos.unrealized_pnl_pct >= 0 ? "+" : ""}
+                        {(pos.unrealized_pnl_pct * 100).toFixed(2)}%
+                      </span>
+                    </td>
+                    <td>{fmtUsd(pos.margin_used_usdt)}</td>
+                    <td>
+                      <div>SL ${fmtPrice(pos.stop_loss)}</div>
+                      <div className="lev-sub">
+                        TP {pos.take_profit ? `$${fmtPrice(pos.take_profit)}` : "—"} · Liq{" "}
+                        {pos.liquidation_price ? `$${fmtPrice(pos.liquidation_price)}` : "—"}
+                      </div>
+                    </td>
+                    <td>{(pos.distance_to_sl_pct * 100).toFixed(2)}%</td>
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <button
+                        className="btn-danger btn-sm"
+                        disabled={busy}
+                        onClick={() => void handleManualClose(pos)}
+                      >
+                        Close Position
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {livePositions.length === 0 && (
+                  <tr>
+                    <td colSpan={11} className="muted" style={{ textAlign: "center", padding: 18 }}>
+                      No active open positions. Bots start STOPPED in Signal-Only mode — no trades is normal and valid.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        {/* 6. Organized 5-Tab Bottom Workspace */}
+        <section className="panel">
+          <div className="tabs-bar">
+            <button
+              className={`tab-btn ${activeTab === "bots" ? "active" : ""}`}
+              onClick={() => setActiveTab("bots")}
+            >
+              1. Bot Controls &amp; Kill Switches ({sortedBots.length})
+            </button>
+            <button
+              className={`tab-btn ${activeTab === "scanner" ? "active" : ""}`}
+              onClick={() => setActiveTab("scanner")}
+            >
+              2. All-Coin AI Scanner &amp; Safety Log ({marketSymbols.length || data?.scanner_signals.length || 0})
+            </button>
+            <button
+              className={`tab-btn ${activeTab === "models" ? "active" : ""}`}
+              onClick={() => setActiveTab("models")}
+            >
+              3. Models &amp; Walk-Forward OOS ({data?.models.length ?? 0})
+            </button>
+            <button
+              className={`tab-btn ${activeTab === "history" ? "active" : ""}`}
+              onClick={() => setActiveTab("history")}
+            >
+              4. Closed Trade History ({closedTrades.length})
+            </button>
+            <button
+              className={`tab-btn ${activeTab === "system" ? "active" : ""}`}
+              onClick={() => setActiveTab("system")}
+            >
+              5. Stored Candles &amp; 24/7 Worker ({data?.candle_counts.length ?? 0})
+            </button>
+          </div>
+
+          {/* TAB 1: BOT CONTROLS */}
+          {activeTab === "bots" && (
+            <div className="bot-grid">
+              {sortedBots.map((bot) => {
+                const isPrimary = bot.symbol === "ALL_MARKET_AI";
+                const isSpot = bot.market_type === "spot";
+                const levSelectValue =
+                  !isSpot && bot.leverage_mode === "auto" ? "auto" : String(bot.leverage);
+
+                return (
+                  <div
+                    key={`${bot.symbol}-${bot.market_type}`}
+                    className={`bot-card ${isPrimary ? "primary-bot" : ""}`}
+                  >
+                    <div className="bot-card-top">
+                      <div>
+                        <strong style={{ fontSize: 14 }}>
+                          {bot.symbol === "ALL_MARKET_AI"
+                            ? "ALL_MARKET_AI (Primary)"
+                            : bot.symbol}
+                        </strong>
+                        <div className="muted">
+                          {bot.market_type} · {bot.margin_mode} · {bot.position_mode}
+                        </div>
+                      </div>
+                      <span
+                        className={`pill ${
+                          bot.kill_switch_triggered ? "danger" : bot.running ? "ok" : "idle"
+                        }`}
+                      >
+                        {bot.kill_switch_triggered
+                          ? "KILL SWITCH"
+                          : bot.running
+                          ? "RUNNING"
+                          : "STOPPED"}
+                      </span>
+                    </div>
+
+                    <div className="bot-meta tabular">
+                      <div>
+                        Execution:{" "}
+                        <span
+                          className={`pill ${bot.execution_mode === "auto_demo" ? "warn" : "info"}`}
+                        >
+                          {bot.execution_mode}
+                        </span>
+                      </div>
+                      <div>
+                        Leverage:{" "}
+                        <strong>
+                          {isSpot
+                            ? "1x (Spot Cash)"
+                            : bot.leverage_mode === "auto"
+                            ? `Auto (AI Dynamic 1x–${maxLev}x)`
+                            : `Manual Cap ${bot.leverage}x (Max ${maxLev}x)`}
+                        </strong>
+                      </div>
+                      <div className="wrap-anywhere">
+                        Active Model:{" "}
+                        <strong>{bot.active_model_tag || "None trained"}</strong>{" "}
+                        {bot.active_model_tag && (
+                          <span className={`pill ${bot.active_model_approved ? "ok" : "warn"}`}>
+                            {bot.active_model_approved ? "APPROVED" : "UNAPPROVED"}
+                          </span>
+                        )}
+                      </div>
+                      {bot.kill_switch_reason && (
+                        <div className="neg wrap-anywhere">Kill reason: {bot.kill_switch_reason}</div>
+                      )}
+                    </div>
+
+                    <div className="bot-controls-row">
+                      <button
+                        className="btn-emerald btn-sm"
+                        disabled={busy || bot.running || bot.kill_switch_triggered}
+                        onClick={() => void runAction(() => startBot(bot.symbol, bot.market_type))}
+                      >
+                        Start
+                      </button>
+                      <button
+                        className="btn-ghost btn-sm"
+                        disabled={busy || !bot.running}
+                        onClick={() => void runAction(() => stopBot(bot.symbol, bot.market_type))}
+                      >
+                        Stop
+                      </button>
+
+                      <select
+                        value={bot.execution_mode}
+                        disabled={busy}
+                        onChange={(e) =>
+                          void runAction(() =>
+                            setBotExecutionMode(
+                              bot.symbol,
+                              bot.market_type,
+                              e.target.value as "signal_only" | "auto_demo"
+                            )
+                          )
+                        }
+                      >
+                        <option value="signal_only">Signal-Only</option>
+                        <option value="auto_demo" disabled={!bot.active_model_approved}>
+                          Auto-Demo {bot.active_model_approved ? "" : "(Needs Approved Model)"}
+                        </option>
+                      </select>
+
+                      {!isSpot && (
+                        <select
+                          value={levSelectValue}
+                          disabled={busy}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "auto") {
+                              void runAction(() =>
+                                setBotLeverage(bot.symbol, bot.market_type, bot.leverage, "auto")
+                              );
+                            } else {
+                              void runAction(() =>
+                                setBotLeverage(bot.symbol, bot.market_type, Number(val), "manual")
+                              );
+                            }
+                          }}
+                        >
+                          <option value="auto">Auto (AI Dynamic 1x–{maxLev}x)</option>
+                          {[1, 2, 3, 4, 5].filter((n) => n <= maxLev).map((n) => (
+                            <option key={n} value={String(n)}>
+                              Manual Cap {n}x
+                            </option>
+                          ))}
+                        </select>
+                      )}
+
+                      {!bot.kill_switch_triggered ? (
+                        <button
+                          className="btn-danger btn-sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(() =>
+                              triggerKillSwitch(bot.symbol, bot.market_type, "manual_dashboard_kill")
+                            )
+                          }
+                        >
+                          Kill Switch
+                        </button>
+                      ) : (
+                        <button
+                          className="btn-ghost btn-sm"
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(() => resetKillSwitch(bot.symbol, bot.market_type))
+                          }
+                        >
+                          Reset Kill
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* TAB 2: ALL-COIN AI SCANNER & SAFETY LOG */}
+          {activeTab === "scanner" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div className="panel-header" style={{ marginBottom: 0 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    placeholder="Filter coin or reason..."
+                    value={scannerSearch}
+                    onChange={(e) => setScannerSearch(e.target.value)}
+                    style={{ width: 220 }}
+                  />
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={scannerOnlyShortlist}
+                      onChange={(e) => setScannerOnlyShortlist(e.target.checked)}
+                    />
+                    Shortlisted Top-40 only
+                  </label>
+                </div>
+                <button
+                  className="btn-primary btn-sm"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await fetchMarketSymbols(true);
+                      setMarketSymbols(res.symbols);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Refresh Universe
+                </button>
+              </div>
+
               <div className="table-scroll">
-                <table>
+                <table className="tabular">
                   <thead>
                     <tr>
-                      <th>Symbol</th>
-                      <th>Market Type</th>
-                      <th>TF</th>
-                      <th>Closed Candles</th>
-                      <th>Latest Closed Bar (UTC)</th>
+                      <th>Coin</th>
+                      <th>Mark Price</th>
+                      <th>24h Chg</th>
+                      <th>24h Vol</th>
+                      <th>Spread / Fund</th>
+                      <th>AI Signal</th>
+                      <th>Net Edge / Conf</th>
+                      <th>Auto Leverage</th>
+                      <th>Margin Req</th>
+                      <th>Why Picked / Skipped</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {data.candle_counts.slice(0, 12).map((c) => (
-                      <tr key={`${c.symbol}_${c.market_type}_${c.timeframe}`}>
-                        <td><strong>{c.symbol}</strong></td>
-                        <td>{c.market_type}</td>
-                        <td>{c.timeframe}</td>
-                        <td>{c.count}</td>
-                        <td>{c.latest_close_time || "-"}</td>
+                    {filteredMarketSymbols.slice(0, 80).map((c) => (
+                      <tr
+                        key={c.symbol}
+                        className="clickable-row"
+                        onClick={() => {
+                          setChartSymbol(c.symbol);
+                          setChartMarketType("usdtm_futures");
+                        }}
+                      >
+                        <td>
+                          <strong>{c.symbol}</strong>
+                          <span className="lev-sub">
+                            {c.shortlisted ? "Top-40 AI" : c.eligible ? "Eligible" : c.exclusion_reason || "Excluded"}
+                          </span>
+                        </td>
+                        <td>${fmtPrice(c.mark_price)}</td>
+                        <td className={c.price_change_pct_24h >= 0 ? "pos" : "neg"}>
+                          {c.price_change_pct_24h >= 0 ? "+" : ""}
+                          {c.price_change_pct_24h.toFixed(2)}%
+                        </td>
+                        <td>{fmtCompactVol(c.quote_volume_24h)}</td>
+                        <td>
+                          {c.spread_bps.toFixed(1)} bps
+                          <span className="lev-sub">{(c.funding_rate_8h * 100).toFixed(4)}%</span>
+                        </td>
+                        <td>
+                          <span
+                            className={`pill ${
+                              c.signal === "long"
+                                ? "ok"
+                                : c.signal === "short"
+                                ? "danger"
+                                : "idle"
+                            }`}
+                          >
+                            {c.signal}
+                          </span>
+                          <span className="lev-sub">{c.action_taken}</span>
+                        </td>
+                        <td>
+                          {c.ai_score !== null ? `${(c.ai_score * 100).toFixed(2)}%` : "—"}
+                          <span className="lev-sub">
+                            {c.confidence !== null ? `Conf ${(c.confidence * 100).toFixed(0)}%` : ""}
+                          </span>
+                        </td>
+                        <td>
+                          <strong>
+                            {c.selected_leverage ? `${c.selected_leverage}x` : "—"}
+                            {c.coin_exchange_max_leverage ? ` / ${c.coin_exchange_max_leverage}x max` : ""}
+                          </strong>
+                          {c.leverage_reason && (
+                            <span className="lev-sub" title={c.leverage_reason}>
+                              {c.leverage_reason}
+                            </span>
+                          )}
+                        </td>
+                        <td>{c.margin_required_usdt ? fmtUsd(c.margin_required_usdt) : "—"}</td>
+                        <td className="reason-cell">{c.reason || "—"}</td>
                       </tr>
                     ))}
+                    {filteredMarketSymbols.length === 0 && (
+                      <tr>
+                        <td colSpan={10} className="muted" style={{ textAlign: "center", padding: 16 }}>
+                          No scanned coins loaded yet. Click <strong>Run AI Scan Now</strong> above.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
-            </section>
-          )}
 
-          <section className="bot-grid">
-            {data.bots.map((bot) => (
-              <div className="card bot-card" key={`${bot.symbol}_${bot.market_type}`}>
-                <div className="bot-header">
-                  <div>
-                    <h3>{bot.symbol}</h3>
-                    <span className="tag">{bot.market_type}</span>
-                    <span className="tag">{bot.margin_mode}</span>
-                    <span className="tag">{bot.leverage}x</span>
-                    <span className="tag">
-                      {bot.execution_mode === "signal_only" ? "SIGNAL ONLY" : "AUTO DEMO"}
-                    </span>
-                  </div>
-                  <span
-                    className={`status-pill ${
-                      bot.kill_switch_triggered
-                        ? "danger"
-                        : bot.running
-                        ? "ok"
-                        : "idle"
-                    }`}
-                  >
-                    {bot.kill_switch_triggered
-                      ? "KILL SWITCH"
-                      : bot.running
-                      ? "RUNNING"
-                      : "STOPPED"}
-                  </span>
-                </div>
-
-                <div className="bot-meta">
-                  <div>
-                    Active Model: <code>{bot.active_model_tag || "none"}</code>{" "}
-                    {bot.active_model_tag && (
-                      <span className="tag">
-                        {bot.active_model_approved ? "approved" : "unapproved"}
-                      </span>
-                    )}
-                  </div>
-                  {bot.kill_switch_reason && (
-                    <div className="neg">Kill Reason: {bot.kill_switch_reason}</div>
-                  )}
-                </div>
-
-                <div className="bot-actions">
-                  {bot.running ? (
-                    <button
-                      className="secondary"
-                      disabled={busy}
-                      onClick={() => void runAction(() => stopBot(bot.symbol, bot.market_type))}
-                    >
-                      Stop Bot
-                    </button>
-                  ) : (
-                    <button
-                      disabled={busy || bot.kill_switch_triggered}
-                      onClick={() => void runAction(() => startBot(bot.symbol, bot.market_type))}
-                    >
-                      Start Bot
-                    </button>
-                  )}
-
-                  <select
-                    aria-label={`Execution mode ${bot.symbol}`}
-                    value={bot.execution_mode}
-                    disabled={busy}
-                    onChange={(e) =>
-                      void runAction(() =>
-                        setBotExecutionMode(
-                          bot.symbol,
-                          bot.market_type,
-                          e.target.value as "signal_only" | "auto_demo"
-                        )
-                      )
-                    }
-                  >
-                    <option value="signal_only">Signal Only (Default)</option>
-                    <option value="auto_demo" disabled={!bot.active_model_approved}>
-                      Auto Demo (Approved Model Only)
-                    </option>
-                  </select>
-
-                  {bot.market_type !== "spot" && (
-                    <select
-                      aria-label={`Leverage ${bot.symbol}`}
-                      value={bot.leverage}
-                      disabled={busy}
-                      onChange={(e) =>
-                        void runAction(() =>
-                          setBotLeverage(bot.symbol, bot.market_type, Number(e.target.value))
-                        )
-                      }
-                    >
-                      <option value={1}>1x</option>
-                      <option value={2}>2x (Default)</option>
-                      <option value={3}>3x (Hard Max)</option>
-                    </select>
-                  )}
-
-                  {bot.kill_switch_triggered ? (
-                    <button
-                      className="secondary"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(() => resetKillSwitch(bot.symbol, bot.market_type))
-                      }
-                    >
-                      Reset Kill Switch
-                    </button>
-                  ) : (
-                    <button
-                      className="danger-btn"
-                      disabled={busy}
-                      onClick={() =>
-                        void runAction(() =>
-                          triggerKillSwitch(bot.symbol, bot.market_type, "manual_dashboard_halt")
-                        )
-                      }
-                    >
-                      Kill Switch
-                    </button>
-                  )}
+              <div>
+                <h3 className="panel-title" style={{ marginBottom: 8 }}>
+                  Recent Scanner Signals &amp; Market Safety Decisions
+                </h3>
+                <div className="table-scroll">
+                  <table className="tabular">
+                    <thead>
+                      <tr>
+                        <th>Time</th>
+                        <th>Symbol</th>
+                        <th>Side</th>
+                        <th>Net Edge</th>
+                        <th>Auto Leverage</th>
+                        <th>Action</th>
+                        <th>Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(data?.scanner_signals ?? []).slice(0, 20).map((s) => (
+                        <tr
+                          key={s.id}
+                          className="clickable-row"
+                          onClick={() => {
+                            setChartSymbol(s.symbol);
+                            setChartMarketType(s.market_type);
+                          }}
+                        >
+                          <td>{s.created_at ? new Date(s.created_at).toLocaleTimeString() : "—"}</td>
+                          <td><strong>{s.symbol}</strong></td>
+                          <td>
+                            <span className={`pill ${s.side === "long" ? "ok" : s.side === "short" ? "danger" : "idle"}`}>
+                              {s.side}
+                            </span>
+                          </td>
+                          <td className={s.expected_net_return > 0 ? "pos" : "neg"}>
+                            {(s.expected_net_return * 100).toFixed(2)}%
+                          </td>
+                          <td>
+                            {s.selected_leverage ? `${s.selected_leverage}x` : "—"}
+                            {s.coin_exchange_max_leverage ? ` / ${s.coin_exchange_max_leverage}x max` : ""}
+                          </td>
+                          <td><span className="pill info">{s.action_taken}</span></td>
+                          <td className="reason-cell">{s.reason || "—"}</td>
+                        </tr>
+                      ))}
+                      {(data?.safety_decisions ?? []).slice(0, 8).map((sd) => (
+                        <tr key={`sd-${sd.id}`}>
+                          <td>{sd.evaluated_at ? new Date(sd.evaluated_at).toLocaleTimeString() : "—"}</td>
+                          <td><strong>SAFETY:{sd.symbol}</strong></td>
+                          <td>
+                            <span className={`pill ${sd.decision === "TRADE" ? "ok" : sd.decision === "PAUSE" ? "danger" : "warn"}`}>
+                              {sd.decision}
+                            </span>
+                          </td>
+                          <td>{(sd.size_multiplier * 100).toFixed(0)}% size</td>
+                          <td>{sd.decision === "REDUCE" ? "Forced 1x" : "Dynamic"}</td>
+                          <td>{sd.macro_event || "safety_filter"}</td>
+                          <td className="reason-cell">{sd.reasons.join("; ")}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               </div>
-            ))}
-          </section>
-
-          <section className="card">
-            <h2>Equity &amp; Drawdown</h2>
-            <EquityChart points={data.equity_curve} />
-          </section>
-
-          <section className="card">
-            <h2>Multi-Coin Futures Scanner Signals (Top 30 Universe)</h2>
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Symbol</th>
-                    <th>Side</th>
-                    <th>Gross Exp.</th>
-                    <th>Cost</th>
-                    <th>Net Edge</th>
-                    <th>Spread (bps)</th>
-                    <th>SL / TP</th>
-                    <th>Max Corr</th>
-                    <th>Action</th>
-                    <th>Reason</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.scanner_signals.length === 0 ? (
-                    <tr>
-                      <td colSpan={10} className="muted">
-                        No scanner signals recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    data.scanner_signals.map((s) => (
-                      <tr key={s.id}>
-                        <td><strong>{s.symbol}</strong></td>
-                        <td>{s.side}</td>
-                        <td>{(s.expected_gross_return * 100).toFixed(2)}%</td>
-                        <td>{(s.estimated_cost * 100).toFixed(2)}%</td>
-                        <td className={s.expected_net_return > 0 ? "pos" : "neg"}>
-                          {(s.expected_net_return * 100).toFixed(2)}%
-                        </td>
-                        <td>{s.spread_bps.toFixed(2)}</td>
-                        <td>
-                          {s.stop_loss?.toFixed(2) ?? "-"} / {s.take_profit?.toFixed(2) ?? "-"}
-                        </td>
-                        <td>{s.correlation_max.toFixed(2)}</td>
-                        <td><span className="tag">{s.action_taken}</span></td>
-                        <td>{s.reason || "-"}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
             </div>
-          </section>
+          )}
 
-          <section className="card">
-            <h2>Trades</h2>
+          {/* TAB 3: MODELS & WALK-FORWARD OOS */}
+          {activeTab === "models" && (
             <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>ID</th>
-                    <th>Symbol</th>
-                    <th>Market</th>
-                    <th>Side / Lev</th>
-                    <th>Qty</th>
-                    <th>Entry</th>
-                    <th>Exit</th>
-                    <th>SL / TP</th>
-                    <th>Liq Px</th>
-                    <th>Fee / Fund</th>
-                    <th>PnL</th>
-                    <th>Status / Reason</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.trades.length === 0 ? (
-                    <tr>
-                      <td colSpan={12} className="muted">
-                        No demo trades recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    data.trades.map((t) => (
-                      <tr key={t.id}>
-                        <td>{t.id}</td>
-                        <td>{t.symbol}</td>
-                        <td>{t.market_type}</td>
-                        <td>
-                          {t.side} ({t.leverage}x)
-                        </td>
-                        <td>{t.qty.toFixed(4)}</td>
-                        <td>{t.entry_price.toFixed(2)}</td>
-                        <td>{t.exit_price !== null ? t.exit_price.toFixed(2) : "-"}</td>
-                        <td>
-                          {t.stop_loss.toFixed(2)} / {t.take_profit !== null ? t.take_profit.toFixed(2) : "-"}
-                        </td>
-                        <td>{t.liquidation_price !== null ? t.liquidation_price.toFixed(2) : "-"}</td>
-                        <td>
-                          ${t.fee.toFixed(2)} / ${t.funding_paid.toFixed(2)}
-                        </td>
-                        <td className={(t.pnl ?? 0) >= 0 ? "pos" : "neg"}>
-                          {t.pnl !== null ? `$${t.pnl.toFixed(2)}` : "-"}
-                        </td>
-                        <td>
-                          {t.status} {t.reason ? `(${t.reason})` : ""}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          <section className="card">
-            <h2>Model Versions &amp; Honest Baseline Comparisons</h2>
-            <div className="table-scroll">
-              <table>
+              <table className="tabular">
                 <thead>
                   <tr>
                     <th>Version</th>
-                    <th>Symbol / Market</th>
-                    <th>Status / Auto</th>
-                    <th>Honest Assessment / Decision</th>
-                    <th>Action</th>
+                    <th>Target</th>
+                    <th>Status</th>
+                    <th>Auto Gate</th>
+                    <th>OOS Net Return</th>
+                    <th>Sharpe / PF</th>
+                    <th>Max DD</th>
+                    <th>Honest Assessment</th>
+                    <th>Rollback</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {data.models.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="muted">
-                        No model versions trained yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    data.models.map((m) => (
+                  {(data?.models ?? []).map((m) => {
+                    const ret = Number(m.metrics.total_return_pct ?? 0);
+                    const sharpe = Number(m.metrics.sharpe ?? 0);
+                    const pf = Number(m.metrics.profit_factor ?? 0);
+                    const dd = Number(m.metrics.max_drawdown_pct ?? 0);
+                    const assess =
+                      String(m.baseline_comparison.honest_assessment || m.decision_reason || "—");
+                    return (
                       <tr key={m.id}>
-                        <td><code>{m.version_tag}</code></td>
-                        <td>{m.symbol} ({m.market_type})</td>
+                        <td><strong>{m.version_tag}</strong></td>
                         <td>
-                          <span className="tag">{m.status}</span>
-                          <span className="tag">{m.approved_for_auto ? "approved" : "unapproved"}</span>
+                          {m.symbol}
+                          <span className="lev-sub">{m.market_type} · {m.timeframe}</span>
                         </td>
                         <td>
-                          {m.decision_reason ||
-                            String(m.baseline_comparison?.honest_assessment || "-")}
+                          <span className={`pill ${m.status === "active" ? "ok" : "idle"}`}>
+                            {m.status}
+                          </span>
                         </td>
                         <td>
-                          {m.status === "retired" && (
+                          <span className={`pill ${m.approved_for_auto ? "ok" : "warn"}`}>
+                            {m.approved_for_auto ? "APPROVED" : "BLOCKED"}
+                          </span>
+                        </td>
+                        <td className={ret >= 0 ? "pos" : "neg"}>{(ret * 100).toFixed(2)}%</td>
+                        <td>{sharpe.toFixed(2)} / {pf.toFixed(2)}</td>
+                        <td>{(dd * 100).toFixed(2)}%</td>
+                        <td className="reason-cell">{assess}</td>
+                        <td>
+                          {m.status === "active" && (
                             <button
-                              className="secondary"
+                              className="btn-ghost btn-sm"
                               disabled={busy}
                               onClick={() =>
-                                void runAction(() =>
-                                  rollbackModel(m.symbol, m.market_type, m.id)
-                                )
+                                void runAction(() => rollbackModel(m.symbol, m.market_type))
                               }
                             >
                               Rollback
@@ -644,52 +1207,227 @@ export default function App() {
                           )}
                         </td>
                       </tr>
-                    ))
+                    );
+                  })}
+                  {(data?.models.length ?? 0) === 0 && (
+                    <tr>
+                      <td colSpan={9} className="muted" style={{ textAlign: "center", padding: 16 }}>
+                        No models trained yet. Click <strong>Backfill Data</strong> then <strong>Train AI Model</strong>.
+                      </td>
+                    </tr>
                   )}
                 </tbody>
               </table>
             </div>
-          </section>
+          )}
 
-          <section className="two-col">
-            <div className="card">
-              <h2>Recent Alerts</h2>
-              {data.alerts.length === 0 ? (
-                <p className="muted">No alerts triggered.</p>
-              ) : (
-                <ul className="log-list">
-                  {data.alerts.map((a) => (
-                    <li key={a.id}>
-                      <span className="tag">{a.severity}</span> [{a.category}] {a.message}{" "}
-                      <span className="muted">({a.delivered ? "delivered" : a.delivery_error || "stored"})</span>
-                    </li>
+          {/* TAB 4: CLOSED TRADE HISTORY */}
+          {activeTab === "history" && (
+            <div className="table-scroll">
+              <table className="tabular">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th>Leverage</th>
+                    <th>Entry → Exit</th>
+                    <th>SL / TP</th>
+                    <th>Fees / Funding</th>
+                    <th>Net PnL</th>
+                    <th>Reason</th>
+                    <th>Closed At</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {closedTrades.map((t) => (
+                    <tr key={t.id}>
+                      <td>#{t.id}</td>
+                      <td>
+                        <strong>{t.symbol}</strong>
+                        <span className="lev-sub">{t.market_type}</span>
+                      </td>
+                      <td>
+                        <span className={`pill ${t.side === "long" ? "ok" : "danger"}`}>{t.side}</span>
+                      </td>
+                      <td>
+                        {t.selected_leverage || t.leverage}x
+                        {t.coin_exchange_max_leverage ? `/${t.coin_exchange_max_leverage}x` : ""}
+                      </td>
+                      <td>
+                        ${fmtPrice(t.entry_price)} → ${fmtPrice(t.exit_price)}
+                      </td>
+                      <td>
+                        ${fmtPrice(t.stop_loss)} / {t.take_profit ? `$${fmtPrice(t.take_profit)}` : "—"}
+                      </td>
+                      <td>
+                        {fmtUsd(t.fee)} / {fmtUsd(t.funding_paid)}
+                      </td>
+                      <td className={(t.pnl ?? 0) >= 0 ? "pos" : "neg"}>
+                        <strong>{fmtUsd(t.pnl ?? 0, true)}</strong>
+                      </td>
+                      <td className="reason-cell">{t.reason || "—"}</td>
+                      <td>{t.closed_at ? new Date(t.closed_at).toLocaleString() : "—"}</td>
+                    </tr>
                   ))}
-                </ul>
-              )}
+                  {closedTrades.length === 0 && (
+                    <tr>
+                      <td colSpan={10} className="muted" style={{ textAlign: "center", padding: 16 }}>
+                        No closed demo trades recorded yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
-            <div className="card">
-              <h2>Data Quality &amp; System Logs</h2>
-              {data.data_quality.length === 0 && data.logs.length === 0 ? (
-                <p className="muted">No logs yet.</p>
-              ) : (
-                <ul className="log-list">
-                  {data.data_quality.slice(0, 6).map((dq) => (
-                    <li key={`dq-${dq.id}`}>
-                      [DQ] {dq.symbol}/{dq.market_type} ({dq.timeframe}): +{dq.rows_inserted} rows,{" "}
-                      {dq.duplicates_found} dups, {dq.gaps_found} gaps
-                    </li>
+          )}
+
+          {/* TAB 5: STORED CANDLES & 24/7 WORKER STATUS */}
+          {activeTab === "system" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div className="info-grid">
+                <div className="info-box">
+                  <h4>24/7 Runtime Workers &amp; Reconciliation</h4>
+                  {(data?.heartbeats ?? []).map((hb) => (
+                    <div key={hb.worker_name} style={{ marginBottom: 8 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <strong>{hb.worker_name}</strong>
+                        <span className={`pill ${hb.status === "running" ? "ok" : "warn"}`}>
+                          {hb.status}
+                        </span>
+                      </div>
+                      <div className="muted tabular">
+                        Cycles: {hb.cycle_count} · Last:{" "}
+                        {hb.last_heartbeat_at ? new Date(hb.last_heartbeat_at).toLocaleString() : "—"} ·
+                        Reconciled:{" "}
+                        {hb.last_reconciled_at ? new Date(hb.last_reconciled_at).toLocaleString() : "—"}
+                      </div>
+                      {hb.last_error && <div className="neg wrap-anywhere">{hb.last_error}</div>}
+                    </div>
                   ))}
-                  {data.logs.slice(0, 8).map((l) => (
-                    <li key={`log-${l.id}`}>
-                      [{l.level}] {l.module}: {l.message}
-                    </li>
-                  ))}
-                </ul>
-              )}
+                  {(data?.heartbeats.length ?? 0) === 0 && (
+                    <div className="muted">No worker heartbeat recorded yet.</div>
+                  )}
+                </div>
+
+                <div className="info-box">
+                  <h4>Resend Email Alerts &amp; Hourly Schedule</h4>
+                  <div className="muted" style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    <div>
+                      Email Alerts:{" "}
+                      <span className={`pill ${data?.alert_email_configured ? "ok" : "warn"}`}>
+                        {data?.alert_email_configured ? "CONFIGURED" : "NOT SET"}
+                      </span>
+                    </div>
+                    <div className="wrap-anywhere">
+                      Recipient: <strong>{data?.alert_email_to || "Not configured"}</strong>
+                    </div>
+                    <div className="tabular">
+                      Last Hourly Scan:{" "}
+                      <strong>
+                        {data?.last_hourly_scan_at
+                          ? new Date(data.last_hourly_scan_at).toLocaleString()
+                          : "Pending (:01 UTC)"}
+                      </strong>
+                    </div>
+                    <div>Daily Summary Email: 20:00 Asia/Colombo (always sent, even with 0 trades)</div>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <div className="panel-header" style={{ marginBottom: 8 }}>
+                  <h3 className="panel-title">Stored Closed UTC Candles ({filteredCandles.length})</h3>
+                  <input
+                    placeholder="Search symbol or market..."
+                    value={candleSearch}
+                    onChange={(e) => setCandleSearch(e.target.value)}
+                    style={{ width: 220 }}
+                  />
+                </div>
+                <div className="table-scroll">
+                  <table className="tabular">
+                    <thead>
+                      <tr>
+                        <th>Symbol</th>
+                        <th>Market</th>
+                        <th>Timeframe</th>
+                        <th>Closed Bars</th>
+                        <th>Latest Close (UTC)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredCandles.map((c) => (
+                        <tr
+                          key={`${c.symbol}-${c.market_type}-${c.timeframe}`}
+                          className="clickable-row"
+                          onClick={() => {
+                            setChartSymbol(c.symbol);
+                            setChartMarketType(c.market_type);
+                          }}
+                        >
+                          <td><strong>{c.symbol}</strong></td>
+                          <td>{c.market_type}</td>
+                          <td>{c.timeframe}</td>
+                          <td>{c.count.toLocaleString()}</td>
+                          <td>{c.latest_close_time ? new Date(c.latest_close_time).toLocaleString() : "—"}</td>
+                        </tr>
+                      ))}
+                      {filteredCandles.length === 0 && (
+                        <tr>
+                          <td colSpan={5} className="muted" style={{ textAlign: "center", padding: 14 }}>
+                            No candles matching filter.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div>
+                <h3 className="panel-title" style={{ marginBottom: 8 }}>Recent Audit Logs</h3>
+                <div className="table-scroll">
+                  <table className="tabular">
+                    <thead>
+                      <tr>
+                        <th>Time</th>
+                        <th>Level</th>
+                        <th>Module</th>
+                        <th>Message</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(data?.logs ?? []).slice(0, 15).map((l) => (
+                        <tr key={l.id}>
+                          <td>{l.created_at ? new Date(l.created_at).toLocaleTimeString() : "—"}</td>
+                          <td>
+                            <span
+                              className={`pill ${
+                                l.level === "CRITICAL" || l.level === "ERROR"
+                                  ? "danger"
+                                  : l.level === "WARNING"
+                                  ? "warn"
+                                  : "idle"
+                              }`}
+                            >
+                              {l.level}
+                            </span>
+                          </td>
+                          <td>{l.module}</td>
+                          <td className="reason-cell">{l.message}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
-          </section>
-        </>
-      )}
+          )}
+        </section>
+      </main>
     </div>
   );
 }
+
+export default App;

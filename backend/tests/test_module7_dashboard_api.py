@@ -123,7 +123,7 @@ def test_dashboard_overview_controls_leverage_and_rollback(
             body = r.json()
             assert body["mode"] == "paper_demo"
             assert body["real_money_enabled"] is False
-            assert len(body["bots"]) == 4
+            assert len(body["bots"]) == 5
             assert all(b["running"] is False for b in body["bots"])
             assert all(b["execution_mode"] == "signal_only" for b in body["bots"])
             assert body["summary"]["realized_pnl"] == 94.0
@@ -144,11 +144,11 @@ def test_dashboard_overview_controls_leverage_and_rollback(
                 is False
             )
 
-            # 3. Leverage update: 3x allowed, 4x blocked, spot 2x blocked
+            # 3. Leverage update: 5x allowed, 6x blocked, spot 2x blocked
             assert (
                 client.post(
                     "/api/bots/BTCUSDT/usdtm_futures/leverage",
-                    json={"leverage": 3},
+                    json={"leverage": 5},
                     headers=headers,
                 ).status_code
                 == 200
@@ -156,7 +156,7 @@ def test_dashboard_overview_controls_leverage_and_rollback(
             assert (
                 client.post(
                     "/api/bots/BTCUSDT/usdtm_futures/leverage",
-                    json={"leverage": 4},
+                    json={"leverage": 6},
                     headers=headers,
                 ).status_code
                 == 400

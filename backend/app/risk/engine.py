@@ -69,8 +69,12 @@ class RiskDecision:
     qty: float = 0.0
     entry_price: float = 0.0
     stop_loss: float = 0.0
+    take_profit: float | None = None
     liquidation_price: float | None = None
     leverage: int = 1
+    selected_leverage: int | None = None
+    coin_exchange_max_leverage: int | None = None
+    leverage_reason: str | None = None
     margin_mode: str = "cash"
     risk_amount: float = 0.0
     kill_switch_tripped: bool = False
@@ -88,6 +92,7 @@ def get_or_create_bot_state(
     symbol: str,
     market_type: str,
     leverage: int | None = None,
+    leverage_mode: str | None = None,
 ) -> BotState:
     sym = symbol.upper().strip()
     state = session.get(BotState, (sym, market_type))
@@ -97,15 +102,18 @@ def get_or_create_bot_state(
     if market_type == MARKET_TYPE_SPOT:
         eff_lev = 1
         eff_margin = "cash"
+        eff_lev_mode = "manual"
     else:
         eff_lev = leverage if leverage is not None else 2
         eff_margin = "isolated"
+        eff_lev_mode = leverage_mode or ("auto" if sym == "ALL_MARKET_AI" else "manual")
 
     assert_market_config(market_type, eff_lev, eff_margin, "one_way")
     state = BotState(
         symbol=sym,
         market_type=market_type,
         leverage=eff_lev,
+        leverage_mode=eff_lev_mode,
         margin_mode=eff_margin,
         position_mode="one_way",
         running=False,
@@ -170,6 +178,10 @@ class RiskEngine:
         account: AccountState,
         market: MarketSnapshot,
         now_utc: datetime | None = None,
+        leverage_override: int | None = None,
+        coin_exchange_max_leverage: int | None = None,
+        leverage_reason: str | None = None,
+        take_profit: float | None = None,
     ) -> RiskDecision:
         assert_paper_demo_mode(get_settings().trading_mode)
 
@@ -179,11 +191,16 @@ class RiskEngine:
         today_str = now.strftime("%Y-%m-%d")
 
         state = get_or_create_bot_state(session, sym, intent.market_type)
+        eff_leverage = (
+            int(leverage_override)
+            if (leverage_override is not None and state.market_type != MARKET_TYPE_SPOT)
+            else state.leverage
+        )
 
         # 1. Enforce market/leverage/margin/position-mode/side locks.
         try:
             assert_market_config(
-                state.market_type, state.leverage, state.margin_mode, state.position_mode
+                state.market_type, eff_leverage, state.margin_mode, state.position_mode
             )
             assert_entry_side_allowed(state.market_type, side)
         except SafetyViolationError as exc:
@@ -193,7 +210,10 @@ class RiskEngine:
                 symbol=sym,
                 market_type=state.market_type,
                 side=side,
-                leverage=state.leverage,
+                leverage=eff_leverage,
+                selected_leverage=eff_leverage,
+                coin_exchange_max_leverage=coin_exchange_max_leverage,
+                leverage_reason=leverage_reason,
                 margin_mode=state.margin_mode,
                 model_version_id=intent.model_version_id,
             )
@@ -283,7 +303,7 @@ class RiskEngine:
             liq_price = estimate_isolated_liquidation_price(
                 side=side,
                 entry_price=market.price,
-                leverage=state.leverage,
+                leverage=eff_leverage,
                 maintenance_margin_rate=market.maintenance_margin_rate,
             )
             # Clamp stop distance to at most 45% of distance to liquidation (well before liq).
@@ -296,7 +316,7 @@ class RiskEngine:
                 side=side,
                 entry_price=market.price,
                 stop_loss=stop_loss,
-                leverage=state.leverage,
+                leverage=eff_leverage,
                 maintenance_margin_rate=market.maintenance_margin_rate,
             )
         elif stop_loss <= 0 or stop_loss >= market.price:
@@ -306,7 +326,7 @@ class RiskEngine:
                 symbol=sym,
                 market_type=state.market_type,
                 side=side,
-                leverage=state.leverage,
+                leverage=eff_leverage,
                 margin_mode=state.margin_mode,
                 model_version_id=intent.model_version_id,
             )
@@ -315,8 +335,8 @@ class RiskEngine:
         max_risk_dollars = account.equity * self._max_risk_per_trade_pct
         raw_qty_by_risk = max_risk_dollars / abs(market.price - stop_loss)
 
-        # Buying power cap: never exceed equity * leverage * 0.98.
-        max_notional = account.equity * state.leverage * 0.98
+        # Buying power cap: never exceed equity * eff_leverage * 0.98.
+        max_notional = account.equity * eff_leverage * 0.98
         qty = _floor_to_step(min(raw_qty_by_risk, max_notional / market.price), market.qty_step)
 
         if qty < market.min_qty or (qty * market.price) < market.min_notional:
@@ -326,7 +346,7 @@ class RiskEngine:
                 symbol=sym,
                 market_type=state.market_type,
                 side=side,
-                leverage=state.leverage,
+                leverage=eff_leverage,
                 margin_mode=state.margin_mode,
                 model_version_id=intent.model_version_id,
             )
@@ -346,8 +366,12 @@ class RiskEngine:
             qty=qty,
             entry_price=market.price,
             stop_loss=stop_loss,
+            take_profit=take_profit,
             liquidation_price=liq_price,
-            leverage=state.leverage,
+            leverage=eff_leverage,
+            selected_leverage=eff_leverage,
+            coin_exchange_max_leverage=coin_exchange_max_leverage,
+            leverage_reason=leverage_reason,
             margin_mode=state.margin_mode,
             risk_amount=actual_risk,
             kill_switch_tripped=False,

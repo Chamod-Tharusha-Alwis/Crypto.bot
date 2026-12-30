@@ -123,14 +123,14 @@ class Trade(Base):
             "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
             name="ck_trades_market_type",
         ),
-        CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_trades_leverage_bounds"),
+        CheckConstraint("leverage >= 1 AND leverage <= 5", name="ck_trades_leverage_bounds"),
         CheckConstraint(
             "market_type != 'spot' OR (side = 'long' AND leverage = 1 AND margin_mode = 'cash')",
             name="ck_trades_spot_rules",
         ),
         CheckConstraint(
             "market_type NOT IN ('usdtm_futures', 'mt5_demo') OR "
-            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3)",
+            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 5)",
             name="ck_trades_futures_rules",
         ),
     )
@@ -140,6 +140,9 @@ class Trade(Base):
     broker: Mapped[str] = mapped_column(String(32), nullable=False)
     market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
     leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    selected_leverage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    coin_exchange_max_leverage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    leverage_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
     broker_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
@@ -196,13 +199,17 @@ class BotState(Base):
             name="ck_bot_state_market_type",
         ),
         CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
-        CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_bot_state_leverage_bounds"),
+        CheckConstraint("leverage >= 1 AND leverage <= 5", name="ck_bot_state_leverage_bounds"),
         CheckConstraint(
             "execution_mode IN ('signal_only', 'auto_demo')",
             name="ck_bot_state_execution_mode",
         ),
         CheckConstraint(
-            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3) "
+            "leverage_mode IN ('auto', 'manual')",
+            name="ck_bot_state_leverage_mode",
+        ),
+        CheckConstraint(
+            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 5) "
             "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
             name="ck_bot_state_market_rules",
         ),
@@ -213,6 +220,7 @@ class BotState(Base):
         String(20), primary_key=True, default="usdtm_futures"
     )
     leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    leverage_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
     position_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="one_way")
     execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="signal_only")
@@ -313,6 +321,12 @@ class ScannerSignal(Base):
     take_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_hold_bars: Mapped[int] = mapped_column(Integer, nullable=False, default=12)
     correlation_max: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    selected_leverage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    coin_exchange_max_leverage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    leverage_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mtf_alignment: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    margin_required_usdt: Mapped[float | None] = mapped_column(Float, nullable=True)
     action_taken: Mapped[str] = mapped_column(String(32), nullable=False)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(

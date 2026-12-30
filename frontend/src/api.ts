@@ -1,7 +1,8 @@
 export interface BotItem {
   symbol: string;
-  market_type: "usdtm_futures" | "spot" | "mt5_demo";
+  market_type: string;
   leverage: number;
+  leverage_mode: "auto" | "manual";
   margin_mode: string;
   position_mode: string;
   execution_mode: "signal_only" | "auto_demo";
@@ -21,6 +22,9 @@ export interface TradeItem {
   market_type: string;
   broker: string;
   leverage: number;
+  selected_leverage: number | null;
+  coin_exchange_max_leverage: number | null;
+  leverage_reason: string | null;
   margin_mode: string;
   side: string;
   qty: number;
@@ -59,19 +63,15 @@ export interface ScannerSignalItem {
   take_profit: number | null;
   max_hold_bars: number;
   correlation_max: number;
+  selected_leverage: number | null;
+  coin_exchange_max_leverage: number | null;
+  leverage_reason: string | null;
+  confidence: number | null;
+  mtf_alignment: number | null;
+  margin_required_usdt: number | null;
   action_taken: string;
   reason: string | null;
   created_at: string | null;
-}
-
-export interface EquityPoint {
-  symbol: string;
-  market_type: string;
-  timestamp: string;
-  equity: number;
-  balance: number;
-  daily_pnl: number;
-  drawdown_pct: number;
 }
 
 export interface ModelItem {
@@ -89,7 +89,54 @@ export interface ModelItem {
   created_at: string | null;
 }
 
-export interface OverviewResponse {
+export interface SafetyDecisionItem {
+  id: number;
+  symbol: string;
+  decision: "TRADE" | "REDUCE" | "PAUSE";
+  size_multiplier: number;
+  reasons: string[];
+  active_stop_losses_preserved: boolean;
+  macro_event: string | null;
+  severe_headlines: Array<{
+    source: string;
+    severity: string;
+    title: string;
+    published_utc: string;
+  }>;
+  volatility_metrics: Record<string, number> | null;
+  data_freshness: Record<string, unknown> | null;
+  evaluated_at: string | null;
+}
+
+export interface HeartbeatItem {
+  worker_name: string;
+  status: string;
+  last_heartbeat_at: string | null;
+  last_reconciled_at: string | null;
+  last_decision: string | null;
+  cycle_count: number;
+  last_error: string | null;
+}
+
+export interface EquityPoint {
+  symbol: string;
+  market_type: string;
+  timestamp: string;
+  equity: number;
+  balance: number;
+  daily_pnl: number;
+  drawdown_pct: number;
+}
+
+export interface CandleCountItem {
+  symbol: string;
+  market_type: string;
+  timeframe: string;
+  count: number;
+  latest_close_time: string | null;
+}
+
+export interface DashboardOverview {
   mode: string;
   real_money_enabled: boolean;
   futures_max_leverage: number;
@@ -119,6 +166,13 @@ export interface OverviewResponse {
     gaps_found: number;
     checked_at: string | null;
   }>;
+  logs: Array<{
+    id: number;
+    level: string;
+    module: string;
+    message: string;
+    created_at: string | null;
+  }>;
   alerts: Array<{
     id: number;
     severity: string;
@@ -128,52 +182,114 @@ export interface OverviewResponse {
     delivery_error: string | null;
     created_at: string | null;
   }>;
-  logs: Array<{
-    id: number;
-    level: string;
-    module: string;
-    message: string;
-    created_at: string | null;
-  }>;
-  latest_safety_decision: {
-    id: number;
-    symbol: string;
-    decision: "TRADE" | "REDUCE" | "PAUSE";
-    size_multiplier: number;
-    reasons: string[];
-    active_stop_losses_preserved: boolean;
-    macro_event: string | null;
-    severe_headlines: Array<{
-      source: string;
-      severity: string;
-      title: string;
-      published_utc: string;
-    }>;
-    volatility_metrics: Record<string, number>;
-    data_freshness: Record<string, unknown>;
-    evaluated_at: string;
-  } | null;
-  runtime_heartbeats: Array<{
-    worker_name: string;
-    status: string;
-    last_heartbeat_at: string;
-    last_reconciled_at: string | null;
-    last_decision: string | null;
-    cycle_count: number;
-    last_error: string | null;
-  }>;
+  latest_safety_decision: SafetyDecisionItem | null;
+  safety_decisions: SafetyDecisionItem[];
+  heartbeats: HeartbeatItem[];
   last_hourly_scan_at: string | null;
-  candle_counts: Array<{
-    symbol: string;
-    market_type: string;
-    timeframe: string;
-    count: number;
-    latest_close_time: string | null;
-  }>;
+  candle_counts: CandleCountItem[];
 }
 
-const TOKEN_KEY = "demo_trading_jwt";
-const API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL || "").replace(/\/+$/, "");
+export interface AccountSummary {
+  available_usdt: number;
+  wallet_balance_usdt: number;
+  margin_balance_usdt: number;
+  margin_used_usdt: number;
+  free_margin_usdt: number;
+  total_unrealized_pnl_usdt: number;
+  total_unrealized_pnl_pct: number;
+  spot_available_usdt: number;
+  spot_total_usdt: number;
+  total_equity_usdt: number;
+  today_realized_pnl_usdt: number;
+  open_positions_count: number;
+  max_open_trades: number;
+  total_open_risk_pct: number;
+  max_total_open_risk_pct: number;
+  daily_loss_used_pct: number;
+  max_daily_loss_pct: number;
+  win_rate: number;
+  closed_trades_count: number;
+  max_drawdown_pct: number;
+  degraded: boolean;
+  degraded_reason: string | null;
+  fetched_at_utc: string;
+}
+
+export interface LivePosition {
+  id: number;
+  symbol: string;
+  market_type: string;
+  side: "long" | "short";
+  qty: number;
+  entry_price: number;
+  mark_price: number;
+  leverage: number;
+  selected_leverage: number;
+  coin_exchange_max_leverage: number | null;
+  leverage_reason: string | null;
+  margin_mode: string;
+  margin_used_usdt: number;
+  notional_usdt: number;
+  unrealized_pnl_usdt: number;
+  unrealized_pnl_pct: number;
+  stop_loss: number;
+  take_profit: number | null;
+  liquidation_price: number | null;
+  distance_to_sl_pct: number;
+  stop_order_id: string | null;
+  opened_at: string | null;
+}
+
+export interface LiveCandleBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  is_closed: boolean;
+}
+
+export interface LiveCandlesResponse {
+  symbol: string;
+  market_type: string;
+  timeframe: string;
+  candles: LiveCandleBar[];
+  last_price: number;
+  server_time_utc: string;
+  candle_close_time_utc: string | null;
+  seconds_to_close: number | null;
+}
+
+export interface MarketSymbolItem {
+  symbol: string;
+  status: string;
+  quote_volume_24h: number;
+  price_change_pct_24h: number;
+  last_price: number;
+  mark_price: number;
+  spread_bps: number;
+  funding_rate_8h: number;
+  eligible: boolean;
+  shortlisted: boolean;
+  exclusion_reason: string | null;
+  activity_score: number;
+  ai_score: number | null;
+  confidence: number | null;
+  signal: string;
+  action_taken: string;
+  selected_leverage: number | null;
+  coin_exchange_max_leverage: number | null;
+  leverage_reason: string | null;
+  margin_required_usdt: number | null;
+  reason: string | null;
+  mtf_alignment: number | null;
+}
+
+const TOKEN_KEY = "trading_bot_jwt";
+const API_BASE = String(
+  ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL ?? "")
+).replace(/\/+$/, "");
 
 export function getAuthToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -187,38 +303,105 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
-async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(init?.headers as Record<string, string> | undefined),
+    ...(options.headers as Record<string, string> | undefined),
   };
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  const resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
-  if (resp.status === 401) {
+  const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  if (res.status === 401) {
+    setAuthToken(null);
     throw new Error("AUTH_REQUIRED");
   }
-  if (!resp.ok) {
-    const errBody = await resp.json().catch(() => ({ detail: resp.statusText }));
-    throw new Error(errBody.detail || `HTTP ${resp.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(body.detail || `HTTP ${res.status}`);
   }
-  return resp.json() as Promise<T>;
+  return (await res.json()) as T;
 }
 
 export async function login(username: string, password: string): Promise<string> {
-  const res = await apiRequest<{ access_token: string }>("/api/auth/login", {
+  const data = await apiRequest<{ access_token: string }>("/api/auth/login", {
     method: "POST",
     body: JSON.stringify({ username, password }),
   });
-  setAuthToken(res.access_token);
-  return res.access_token;
+  setAuthToken(data.access_token);
+  return data.access_token;
 }
 
-export function fetchOverview(marketType?: string): Promise<OverviewResponse> {
-  const qs = marketType && marketType !== "all" ? `?market_type=${encodeURIComponent(marketType)}` : "";
-  return apiRequest<OverviewResponse>(`/api/dashboard/overview${qs}`);
+export function fetchOverview(marketType?: string): Promise<DashboardOverview> {
+  const q = marketType && marketType !== "all" ? `?market_type=${encodeURIComponent(marketType)}` : "";
+  return apiRequest<DashboardOverview>(`/api/dashboard/overview${q}`);
+}
+
+export function fetchAccountSummary(): Promise<AccountSummary> {
+  return apiRequest<AccountSummary>("/api/account/summary");
+}
+
+export function fetchLivePositions(): Promise<{
+  count: number;
+  total_unrealized_pnl_usdt: number;
+  total_margin_used_usdt: number;
+  positions: LivePosition[];
+}> {
+  return apiRequest("/api/positions/live");
+}
+
+export function closeLivePosition(
+  symbol: string,
+  marketType: string,
+  reason = "manual_dashboard_emergency_close"
+): Promise<{ trade_id: number; symbol: string; status: string; pnl: number; exit_price: number }> {
+  return apiRequest(`/api/positions/${encodeURIComponent(symbol)}/${encodeURIComponent(marketType)}/close`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export function fetchLiveCandles(
+  symbol: string,
+  marketType = "usdtm_futures",
+  timeframe: "15m" | "1h" | "4h" = "1h",
+  limit = 200
+): Promise<LiveCandlesResponse> {
+  const params = new URLSearchParams({
+    symbol,
+    market_type: marketType,
+    timeframe,
+    limit: String(limit),
+  });
+  return apiRequest<LiveCandlesResponse>(`/api/market/candles/live?${params.toString()}`);
+}
+
+export function fetchMarketSymbols(refresh = false): Promise<{
+  count: number;
+  eligible_count: number;
+  shortlisted_count: number;
+  symbols: MarketSymbolItem[];
+}> {
+  return apiRequest(`/api/market/symbols?refresh=${refresh ? "true" : "false"}`);
+}
+
+export function runAiScanNow(
+  collectCandles = true,
+  shortlistN = 40
+): Promise<{
+  scan_batch_id: string;
+  total_perpetuals_screened: number;
+  shortlisted_count: number;
+  candles_inserted: number;
+  signals_count: number;
+  executed_trade_ids: number[];
+  safety_decision: { decision: string; reasons: string[] };
+}> {
+  return apiRequest("/api/scanner/run-now", {
+    method: "POST",
+    body: JSON.stringify({ collect_candles: collectCandles, shortlist_n: shortlistN, candle_limit: 60 }),
+  });
 }
 
 export function sendTestAlert(): Promise<{
@@ -231,7 +414,10 @@ export function sendTestAlert(): Promise<{
   return apiRequest("/api/alerts/test", { method: "POST" });
 }
 
-export function runSafetyFilterScan(symbol = "BTCUSDT", marketType = "usdtm_futures"): Promise<{
+export function runSafetyFilterScan(
+  symbol = "BTCUSDT",
+  marketType = "usdtm_futures"
+): Promise<{
   id: number;
   decision: "TRADE" | "REDUCE" | "PAUSE";
   size_multiplier: number;
@@ -252,10 +438,7 @@ export function backfillHistoricalData(limit = 800, includeTop30 = true, topN = 
     top30_symbols_collected: number;
     top30_candles_inserted: number;
   };
-  safety_decision: {
-    decision: string;
-    reasons: string[];
-  };
+  safety_decision: { decision: string; reasons: string[] };
 }> {
   return apiRequest("/api/data/backfill", {
     method: "POST",
@@ -264,7 +447,7 @@ export function backfillHistoricalData(limit = 800, includeTop30 = true, topN = 
 }
 
 export function trainAndValidateModelNow(
-  symbol = "BTCUSDT",
+  symbol = "ALL_MARKET_AI",
   marketType = "usdtm_futures"
 ): Promise<{
   version_tag: string;
@@ -286,10 +469,15 @@ export function stopBot(symbol: string, marketType: string): Promise<unknown> {
   return apiRequest(`/api/bots/${symbol}/${marketType}/stop`, { method: "POST" });
 }
 
-export function setBotLeverage(symbol: string, marketType: string, leverage: number): Promise<unknown> {
+export function setBotLeverage(
+  symbol: string,
+  marketType: string,
+  leverage: number,
+  leverageMode?: "auto" | "manual"
+): Promise<unknown> {
   return apiRequest(`/api/bots/${symbol}/${marketType}/leverage`, {
     method: "POST",
-    body: JSON.stringify({ leverage }),
+    body: JSON.stringify(leverageMode ? { leverage, leverage_mode: leverageMode } : { leverage }),
   });
 }
 
@@ -315,9 +503,9 @@ export function resetKillSwitch(symbol: string, marketType: string): Promise<unk
   return apiRequest(`/api/bots/${symbol}/${marketType}/kill-switch/reset`, { method: "POST" });
 }
 
-export function rollbackModel(symbol: string, marketType: string, targetModelId: number): Promise<unknown> {
+export function rollbackModel(symbol: string, marketType: string): Promise<unknown> {
   return apiRequest(`/api/models/${symbol}/${marketType}/rollback`, {
     method: "POST",
-    body: JSON.stringify({ target_model_id: targetModelId }),
+    body: JSON.stringify({}),
   });
 }

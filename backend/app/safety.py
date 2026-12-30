@@ -17,12 +17,17 @@ ALLOWED_MARKET_TYPES: frozenset[str] = frozenset(
     {MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT, MARKET_TYPE_MT5_DEMO}
 )
 
-# Futures & MT5 demo hard limits (isolated margin, one-way mode, max 3x leverage).
+# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, hard max 5x).
 FUTURES_DEFAULT_LEVERAGE: int = 2
 FUTURES_MIN_LEVERAGE: int = 1
-FUTURES_MAX_LEVERAGE: int = 3
+FUTURES_MAX_LEVERAGE: int = 5
 FUTURES_REQUIRED_MARGIN_MODE: str = "isolated"
 FUTURES_REQUIRED_POSITION_MODE: str = "one_way"
+
+# Leverage selection modes (auto = dynamic per-coin AI 1x..5x; manual = fixed/capped 1x..5x).
+LEVERAGE_MODE_AUTO: str = "auto"
+LEVERAGE_MODE_MANUAL: str = "manual"
+ALLOWED_LEVERAGE_MODES: frozenset[str] = frozenset({LEVERAGE_MODE_AUTO, LEVERAGE_MODE_MANUAL})
 
 # Spot hard limits (long only, no leverage).
 SPOT_REQUIRED_LEVERAGE: int = 1
@@ -265,3 +270,13 @@ def assert_execution_mode_allowed(
             raise SafetyViolationError(
                 "Auto demo trading is blocked: requires an active model with approved_for_auto=True."
             )
+
+
+def assert_leverage_mode_allowed(market_type: str, leverage_mode: str) -> None:
+    """Validate bot leverage mode (spot stays manual 1x; futures/mt5_demo allow auto or manual)."""
+    if leverage_mode not in ALLOWED_LEVERAGE_MODES:
+        raise SafetyViolationError(
+            f"Invalid leverage_mode={leverage_mode!r}. Allowed: {sorted(ALLOWED_LEVERAGE_MODES)}"
+        )
+    if market_type == MARKET_TYPE_SPOT and leverage_mode != LEVERAGE_MODE_MANUAL:
+        raise SafetyViolationError("Spot market does not support auto leverage (locked at 1x).")
