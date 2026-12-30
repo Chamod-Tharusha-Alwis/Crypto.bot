@@ -2,12 +2,14 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   type AccountSummary,
   type BotItem,
+  type BotPerformanceResponse,
   type DashboardOverview,
   type LivePosition,
   type MarketSymbolItem,
   backfillHistoricalData,
   closeLivePosition,
   fetchAccountSummary,
+  fetchBotPerformance,
   fetchLivePositions,
   fetchMarketSymbols,
   fetchOverview,
@@ -81,6 +83,8 @@ export function App() {
   const [scannerSearch, setScannerSearch] = useState("");
   const [scannerOnlyShortlist, setScannerOnlyShortlist] = useState(true);
   const [candleSearch, setCandleSearch] = useState("");
+  const [profitRange, setProfitRange] = useState<"1d" | "7d" | "30d" | "90d" | "all">("30d");
+  const [profitWindow, setProfitWindow] = useState<BotPerformanceResponse | null>(null);
 
   const [authRequired, setAuthRequired] = useState(false);
   const [username, setUsername] = useState("admin");
@@ -142,6 +146,19 @@ export function App() {
     }, 4000);
     return () => window.clearInterval(posTimer);
   }, [authRequired]);
+
+  // Date-filtered total bot profit after fees on KPI strip
+  useEffect(() => {
+    if (authRequired || profitRange === "all") {
+      setProfitWindow(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    fetchBotPerformance({ range: profitRange, account_env: "demo", mode: "all" }, ctrl.signal)
+      .then((res) => setProfitWindow(res))
+      .catch(() => null);
+    return () => ctrl.abort();
+  }, [authRequired, profitRange, data?.summary.closed_trades]);
 
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
@@ -310,7 +327,7 @@ export function App() {
     return (
       <div className="login-shell">
         <div className="demo-ribbon">
-          <span>PAPER / DEMO ONLY — REAL MONEY EXECUTION PERMANENTLY DISABLED</span>
+          <span>DEMO MODE ACTIVE — REAL ACCOUNT OFF BY DEFAULT (6-GATE LOCK)</span>
           <span className="demo-ribbon-sub">demo-fapi.binance.com · demo-api.binance.com · MT5 Demo</span>
         </div>
         <div className="login-center">
@@ -356,11 +373,33 @@ export function App() {
   const dailyLossPct = (account?.daily_loss_used_pct ?? 0) * 100;
   const maxDailyLossPct = (account?.max_daily_loss_pct ?? 0.03) * 100;
 
+  const realGate = data?.real_account_gate ?? null;
+  const whyNoTrades = data?.why_no_trades ?? null;
+  const ribbonText =
+    realGate?.status_label ?? "DEMO MODE — REAL ACCOUNT OFF BY DEFAULT (6-GATE LOCK)";
+
+  const filteredNetProfit =
+    profitRange === "all"
+      ? (data?.summary.realized_pnl ?? 0)
+      : (profitWindow?.summary.realized_pnl_net_usdt ?? 0);
+  const filteredFees =
+    profitRange === "all"
+      ? (data?.summary.total_fees ?? 0)
+      : (profitWindow?.summary.total_fees_usdt ?? 0);
+  const filteredFunding =
+    profitRange === "all"
+      ? (data?.summary.total_funding_paid ?? 0)
+      : (profitWindow?.summary.total_funding_usdt ?? 0);
+  const filteredClosedCount =
+    profitRange === "all"
+      ? (data?.summary.closed_trades ?? 0)
+      : (profitWindow?.summary.closed_trade_count ?? 0);
+
   return (
     <div>
-      {/* 1. Slim Persistent DEMO-ONLY Safety Ribbon */}
+      {/* 1. Slim Persistent Safety Ribbon showing TRUE Real Account Gate status */}
       <div className="demo-ribbon">
-        <span>PAPER / DEMO ONLY — REAL MONEY PERMANENTLY DISABLED</span>
+        <span>{ribbonText}</span>
         <span className="demo-ribbon-sub tabular">
           Isolated · One-Way · Dynamic 1x–{maxLev}x · ≤1% Risk/Trade · ≤3% Open Risk · ≤3% Daily Loss Limit · Max 5 Trades
         </span>
@@ -621,32 +660,37 @@ export function App() {
 
           <div className="kpi-card">
             <div className="kpi-label">
-              <span>Live Unrealized &amp; Realized PnL</span>
-              <span className={`pill ${displayUnrealized >= 0 ? "ok" : "danger"}`}>
-                {displayUnrealizedPct >= 0 ? "+" : ""}
-                {displayUnrealizedPct.toFixed(2)}%
-              </span>
+              <span>Bot Profit After Fees ({profitRange.toUpperCase()})</span>
+              <div style={{ display: "inline-flex", gap: 3 }}>
+                {(["1d", "7d", "30d", "90d", "all"] as const).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    className={`seg-btn ${profitRange === r ? "active" : ""}`}
+                    style={{ padding: "1px 5px", fontSize: 10 }}
+                    onClick={() => setProfitRange(r)}
+                  >
+                    {r === "all" ? "All" : r}
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className={`kpi-main ${displayUnrealized >= 0 ? "pos" : "neg"}`}>
-              {fmtUsd(displayUnrealized, true)}
+            <div className={`kpi-main ${filteredNetProfit >= 0 ? "pos" : "neg"}`}>
+              {fmtUsd(filteredNetProfit, true)}
             </div>
             <div className="kpi-sub-row">
               <span>
-                Today Realized:{" "}
-                <strong className={(account?.today_realized_pnl_usdt ?? 0) >= 0 ? "pos" : "neg"}>
-                  {fmtUsd(account?.today_realized_pnl_usdt ?? 0, true)}
+                Unrealized:{" "}
+                <strong className={displayUnrealized >= 0 ? "pos" : "neg"}>
+                  {fmtUsd(displayUnrealized, true)} ({displayUnrealizedPct >= 0 ? "+" : ""}
+                  {displayUnrealizedPct.toFixed(2)}%)
                 </strong>
               </span>
-              <span>
-                All-Time:{" "}
-                <strong className={(data?.summary.realized_pnl ?? 0) >= 0 ? "pos" : "neg"}>
-                  {fmtUsd(data?.summary.realized_pnl ?? 0, true)}
-                </strong>
-              </span>
+              <span>Closed: <strong>{filteredClosedCount}</strong></span>
             </div>
             <div className="kpi-sub-row">
-              <span>Fees: {fmtUsd(data?.summary.total_fees ?? 0)}</span>
-              <span>Funding: {fmtUsd(data?.summary.total_funding_paid ?? 0)}</span>
+              <span>Fees: {fmtUsd(filteredFees)}</span>
+              <span>Funding: {fmtUsd(filteredFunding)}</span>
             </div>
           </div>
 
@@ -738,6 +782,72 @@ export function App() {
           marketSymbols={marketSymbols}
           topPickSymbols={topPickSymbols}
         />
+
+        {/* 4b. "Why No Trades?" Live Diagnostics Banner */}
+        {whyNoTrades && (
+          <section className="panel" style={{ padding: "12px 16px" }}>
+            <div className="panel-header" style={{ marginBottom: 8 }}>
+              <div>
+                <h2 className="panel-title">
+                  {livePositions.length === 0
+                    ? "Why No Trades? — Live Bot Diagnostics"
+                    : "Bot Entry Gate & Skip Diagnostics"}
+                </h2>
+                <span className="muted">
+                  Bot: <strong>{whyNoTrades.primary_bot_symbol || "ALL_MARKET_AI"}</strong>{" "}
+                  ({whyNoTrades.primary_bot_running ? "RUNNING" : "STOPPED"} ·{" "}
+                  <code>{whyNoTrades.primary_bot_mode}</code>) · Safety:{" "}
+                  <strong>{whyNoTrades.safety_decision}</strong>
+                  {whyNoTrades.paused_symbols.length > 0 && (
+                    <> · Coin-Paused: <strong>{whyNoTrades.paused_symbols.join(", ")}</strong></>
+                  )}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <span className={`pill ${whyNoTrades.primary_bot_running ? "ok" : "idle"}`}>
+                  {whyNoTrades.primary_bot_running ? "RUNNING" : "STOPPED"}
+                </span>
+                <span className="pill info">{whyNoTrades.primary_bot_mode}</span>
+                <span
+                  className={`pill ${
+                    whyNoTrades.safety_decision === "TRADE"
+                      ? "ok"
+                      : whyNoTrades.safety_decision === "PAUSE"
+                      ? "danger"
+                      : "warn"
+                  }`}
+                >
+                  {whyNoTrades.safety_decision}
+                </span>
+              </div>
+            </div>
+
+            {whyNoTrades.top_reasons.length > 0 && (
+              <ul style={{ margin: "0 0 8px 18px", padding: 0, fontSize: 12, color: "var(--muted)" }}>
+                {whyNoTrades.top_reasons.map((r, i) => (
+                  <li key={i} className="wrap-anywhere" style={{ marginBottom: 2 }}>
+                    {r}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {Object.keys(whyNoTrades.skip_counts).length > 0 && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  Latest scan ({whyNoTrades.last_scan_signals_total} coins) skips:
+                </span>
+                {Object.entries(whyNoTrades.skip_counts)
+                  .sort((a, b) => b[1] - a[1])
+                  .map(([k, cnt]) => (
+                    <span key={k} className="pill idle">
+                      {k}: {cnt}
+                    </span>
+                  ))}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* 5. Prominent Live Active Trades Panel */}
         <section className="panel">
@@ -871,10 +981,46 @@ export function App() {
                     </td>
                     <td>{fmtUsd(pos.margin_used_usdt)}</td>
                     <td>
-                      <div>SL ${fmtPrice(pos.stop_loss)}</div>
+                      <div>
+                        SL {pos.stop_loss > 0 ? `$${fmtPrice(pos.stop_loss)}` : "—"}{" "}
+                        {pos.exchange_orders_checked && (
+                          <span
+                            className={`pill ${pos.sl_verified_on_exchange ? "ok" : "danger"}`}
+                            style={{ fontSize: 9, padding: "1px 5px" }}
+                            title={
+                              pos.sl_verified_on_exchange
+                                ? `Exchange SL verified (${pos.stop_order_id || "active"})`
+                                : "No active SL order found on Binance Demo!"
+                            }
+                          >
+                            {pos.sl_verified_on_exchange ? "SL OK" : "NO EXCH SL"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="lev-sub" style={{ marginTop: 2 }}>
+                        TP {pos.take_profit ? `$${fmtPrice(pos.take_profit)}` : "—"}{" "}
+                        {pos.exchange_orders_checked && (
+                          <span
+                            className={`pill ${pos.tp_verified_on_exchange ? "ok" : "warn"}`}
+                            style={{ fontSize: 9, padding: "1px 5px" }}
+                            title={
+                              pos.tp_verified_on_exchange
+                                ? `Exchange TP verified (${pos.tp_order_id || "active"})`
+                                : pos.take_profit
+                                ? "TP price is in DB only — no matching TP order found on exchange"
+                                : "No take-profit order found on exchange"
+                            }
+                          >
+                            {pos.tp_verified_on_exchange
+                              ? "TP EXCH"
+                              : pos.take_profit
+                              ? "TP NOT ON EXCH"
+                              : "NO TP"}
+                          </span>
+                        )}
+                      </div>
                       <div className="lev-sub">
-                        TP {pos.take_profit ? `$${fmtPrice(pos.take_profit)}` : "—"} · Liq{" "}
-                        {pos.liquidation_price ? `$${fmtPrice(pos.liquidation_price)}` : "—"}
+                        Liq {pos.liquidation_price ? `$${fmtPrice(pos.liquidation_price)}` : "—"}
                       </div>
                     </td>
                     <td>{(pos.distance_to_sl_pct * 100).toFixed(2)}%</td>
@@ -1322,9 +1468,22 @@ export function App() {
                     const dd = Number(m.metrics.max_drawdown_pct ?? 0);
                     const assess =
                       String(m.baseline_comparison.honest_assessment || m.decision_reason || "—");
+                    const audit = m.integrity_audit;
                     return (
                       <tr key={m.id}>
-                        <td><strong>{m.version_tag}</strong></td>
+                        <td>
+                          <strong>{m.version_tag}</strong>
+                          {audit?.suspicious && (
+                            <div style={{ marginTop: 3 }}>
+                              <span
+                                className="pill warn"
+                                title={audit.flags.join(" | ")}
+                              >
+                                AUDIT WARNING
+                              </span>
+                            </div>
+                          )}
+                        </td>
                         <td>
                           {m.symbol}
                           <span className="lev-sub">{m.market_type} · {m.timeframe}</span>

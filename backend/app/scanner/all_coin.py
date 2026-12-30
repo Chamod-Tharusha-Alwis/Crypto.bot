@@ -35,6 +35,7 @@ from app.analysis.safety_filter import (
     evaluate_market_safety,
     persist_and_notify_safety_decision,
 )
+from app.backtest.engine import bars_per_year_for_timeframe
 from app.collector.binance_public import fetch_binance_klines
 from app.collector.service import ingest_candles, load_candles_df, load_funding_rates_df
 from app.config import get_settings
@@ -329,6 +330,113 @@ def build_cross_coin_features(
     return out.reset_index(drop=True)
 
 
+_TIMEFRAME_TO_SECONDS: dict[str, int] = {
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+
+def audit_demo_candles_quality(
+    df: pd.DataFrame,
+    max_single_bar_jump: float = 0.25,
+    max_bar_range_ratio: float = 1.35,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Detect and strip corrupted Binance Demo candles (non-positive OHLC, bad H/L, glitch spikes).
+
+    Binance Futures Demo (demo-fapi.binance.com) frequently prints synthetic flash spikes that
+    immediately mean-revert, creating fake ML alpha if left uncleaned.
+    """
+    if df.empty:
+        return df.copy(), {
+            "total_bars": 0,
+            "dropped_bars": 0,
+            "bad_ohlc_bars": 0,
+            "spike_bars": 0,
+            "bad_bar_ratio": 0.0,
+        }
+
+    work = df.sort_values("open_time").reset_index(drop=True).copy()
+    o = work["open"].astype(float)
+    h = work["high"].astype(float)
+    l = work["low"].astype(float)
+    c = work["close"].astype(float)
+
+    bad_ohlc = (o <= 0) | (h <= 0) | (l <= 0) | (c <= 0) | (h < l) | (h < np.maximum(o, c) * 0.999) | (l > np.minimum(o, c) * 1.001)
+    ret_1 = c.pct_change().abs().fillna(0.0)
+    bar_range = (h / l.replace(0.0, np.nan)).fillna(1.0)
+    spike_bar = (ret_1 > max_single_bar_jump) | (bar_range > max_bar_range_ratio)
+
+    bad_mask = bad_ohlc | spike_bar
+    clean = work.loc[~bad_mask].reset_index(drop=True)
+    total = int(len(work))
+    dropped = int(bad_mask.sum())
+    return clean, {
+        "total_bars": total,
+        "dropped_bars": dropped,
+        "bad_ohlc_bars": int(bad_ohlc.sum()),
+        "spike_bars": int(spike_bar.sum()),
+        "bad_bar_ratio": round(dropped / total, 6) if total > 0 else 0.0,
+    }
+
+
+def audit_model_metrics(
+    metrics_json: dict[str, Any] | None,
+    val_start: datetime | None = None,
+    val_end: datetime | None = None,
+) -> dict[str, Any]:
+    """Audit stored or newly trained model metrics for leakage, overlap, short-window Sharpe
+    inflation, or bad Binance Demo data artifacts."""
+    m = metrics_json or {}
+    flags: list[str] = []
+
+    sharpe = float(m.get("sharpe") or 0.0)
+    total_ret = float(m.get("total_return_pct", m.get("net_return_pct", 0.0)) or 0.0)
+    oos_trades = int(m.get("oos_trades", m.get("total_trades", 0)) or 0)
+    bad_ratio = float(m.get("bad_demo_bar_ratio") or 0.0)
+
+    oos_days = 0.0
+    if val_start is not None and val_end is not None:
+        vs = val_start.replace(tzinfo=timezone.utc) if val_start.tzinfo is None else val_start
+        ve = val_end.replace(tzinfo=timezone.utc) if val_end.tzinfo is None else val_end
+        oos_days = max(0.0, (ve - vs).total_seconds() / 86400.0)
+
+    if sharpe > 4.0:
+        flags.append(
+            f"Unrealistic Sharpe ({sharpe:.2f} > 4.0): indicates short-window annualization inflation, "
+            "bad Binance Demo glitch spikes, overlapping periods, or label leakage."
+        )
+    if total_ret > 0.50 and oos_days < 60.0:
+        flags.append(
+            f"Suspicious OOS return ({total_ret:.1%}) over short {oos_days:.1f}d span (<60d): "
+            "high overfitting or demo testnet data-spike artifact risk."
+        )
+    if oos_trades < 30:
+        flags.append(
+            f"Low OOS trade count ({oos_trades} < 30): insufficient sample size for reliable validation."
+        )
+    if bad_ratio > 0.02:
+        flags.append(
+            f"High bad demo candle ratio ({bad_ratio:.1%} > 2%): Binance Demo feed had synthetic spikes."
+        )
+    if not m.get("execution_lag_verified") or not m.get("non_overlapping_verified"):
+        flags.append(
+            "Legacy validation run (before strict next-bar-open, +1 purge bar, wall-clock non-overlap, "
+            "5-slot portfolio cap & demo-spike filter): retrain recommended."
+        )
+
+    return {
+        "suspicious": len(flags) > 0,
+        "flags": flags,
+        "oos_days": round(oos_days, 2),
+        "sharpe": round(sharpe, 4),
+        "total_return_pct": round(total_ret, 6),
+        "oos_trades": oos_trades,
+    }
+
+
 def train_universal_cross_coin_model(
     session: Session,
     symbols: list[str] | None = None,
@@ -339,9 +447,15 @@ def train_universal_cross_coin_model(
 ) -> ModelVersion:
     """Train ONE universal cross-coin LightGBM model with purged walk-forward validation.
 
-    Strictly prevents look-ahead bias & cross-coin timestamp leakage by splitting across
-    global UTC timestamps with a `horizon`-bar purge gap between train and validation folds.
-    Reports honest OOS metrics (Sharpe, profit factor, max drawdown, net return vs baselines).
+    Hard anti-leakage & hygiene invariants:
+    1. Strips bad Binance Demo candles (non-positive OHLC, >25% glitch spikes) before features/labels.
+    2. Next-bar-open execution lag: `fwd_ret = close[t+h] / open[t+1] - 1` (never same-bar close!).
+    3. Strict purge gap (`train_end_i = val_start_i - horizon - 1`) so ZERO training label exit bar
+       touches any validation bar.
+    4. Strict wall-clock non-overlapping trade periods (`next_entry >= prev_entry + horizon*tf`)
+       capped at `MAX_OPEN_TRADES = 5` equal 20% portfolio slots.
+    5. Timeframe-accurate Sharpe annualization + `audit_model_metrics` blocking auto-approval on
+       suspicious / short-window / bad-demo-data inflation.
     """
     assert_paper_demo_mode(get_settings().trading_mode)
 
@@ -360,29 +474,49 @@ def train_universal_cross_coin_model(
             "Run 'Backfill Historical Data' first."
         )
 
-    btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, timeframe)
-    if btc_df.empty:
-        btc_df = None
+    raw_btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, timeframe)
+    btc_df: pd.DataFrame | None = None
+    if not raw_btc_df.empty:
+        btc_clean, _ = audit_demo_candles_quality(raw_btc_df)
+        btc_df = btc_clean if not btc_clean.empty else None
 
     panels: list[pd.DataFrame] = []
+    total_raw_bars = 0
+    total_dropped_bars = 0
+    total_spike_bars = 0
+    total_outlier_labels_dropped = 0
+
     for sym in symbols:
-        df = load_candles_df(session, sym, MARKET_TYPE_FUTURES, timeframe)
-        if len(df) < min_bars_per_coin:
+        raw_df = load_candles_df(session, sym, MARKET_TYPE_FUTURES, timeframe)
+        if len(raw_df) < min_bars_per_coin:
             continue
+        clean_df, q_stats = audit_demo_candles_quality(raw_df)
+        total_raw_bars += q_stats["total_bars"]
+        total_dropped_bars += q_stats["dropped_bars"]
+        total_spike_bars += q_stats["spike_bars"]
+        if len(clean_df) < min_bars_per_coin:
+            continue
+
         fr_df = load_funding_rates_df(session, sym)
         feat = build_cross_coin_features(
-            df, btc_df=(None if sym == "BTCUSDT" else btc_df), funding_df=fr_df
+            clean_df, btc_df=(None if sym == "BTCUSDT" else btc_df), funding_df=fr_df
         )
         feat["symbol"] = sym
-        feat["fwd_ret"] = feat["close"].shift(-horizon) / feat["close"] - 1.0
+        # Strict next-bar-open execution lag (prevents same-bar close look-ahead!)
+        next_open = feat["open"].astype(float).shift(-1).replace(0.0, np.nan)
+        exit_close = feat["close"].astype(float).shift(-horizon)
+        feat["fwd_ret"] = (exit_close / next_open) - 1.0
+        # Drop corrupted extreme demo return glitches (>50% over a single horizon)
+        outlier_mask = feat["fwd_ret"].abs() > 0.50
+        total_outlier_labels_dropped += int(outlier_mask.sum())
+        feat.loc[outlier_mask, "fwd_ret"] = np.nan
         feat["target"] = (feat["fwd_ret"] > 0.0020).astype(int)
-        # Drop warm-up NaNs and trailing unlabelled horizon rows
         feat = feat.dropna(subset=list(UNIVERSAL_FEATURE_COLS) + ["fwd_ret"])
         if len(feat) >= 80:
             panels.append(feat)
 
     if not panels:
-        raise ValueError("Insufficient clean cross-coin feature rows after indicator warmup.")
+        raise ValueError("Insufficient clean cross-coin feature rows after demo-data hygiene & indicator warmup.")
 
     panel = pd.concat(panels, ignore_index=True).sort_values(["open_time", "symbol"]).reset_index(drop=True)
     unique_times = np.sort(panel["open_time"].unique())
@@ -391,7 +525,7 @@ def train_universal_cross_coin_model(
             f"Need >= 120 common UTC timestamps across coins for purged walk-forward; got {len(unique_times)}."
         )
 
-    # Purged expanding walk-forward folds on global UTC timestamps (zero cross-coin leakage!)
+    # Purged expanding walk-forward folds on global UTC timestamps (strict +1 bar purge gap!)
     n_folds = 3
     min_train_ts = max(60, int(len(unique_times) * 0.50))
     remaining_ts = len(unique_times) - min_train_ts
@@ -404,7 +538,8 @@ def train_universal_cross_coin_model(
     for f_idx in range(n_folds):
         val_start_i = min_train_ts + f_idx * step_ts
         val_end_i = min(val_start_i + step_ts, len(unique_times))
-        train_end_i = val_start_i - horizon
+        # Strict purge: last training row's exit bar (train_end_i + horizon) MUST be strictly < val_start_i
+        train_end_i = val_start_i - horizon - 1
         if train_end_i < 40 or val_end_i <= val_start_i:
             continue
 
@@ -439,7 +574,6 @@ def train_universal_cross_coin_model(
 
         for row_idx, prob in zip(va.index, probs):
             r = panel.loc[row_idx]
-            # Evaluate non-overlapping horizon trades (every `horizon`-th bar) for honest PnL
             signal = 1 if prob >= 0.56 else (-1 if prob <= 0.44 else 0)
             net_r = (signal * float(r["fwd_ret"]) - round_trip_cost) if signal != 0 else 0.0
             bh_r = float(r["fwd_ret"])
@@ -447,9 +581,10 @@ def train_universal_cross_coin_model(
             ma_r = (ma_sig * float(r["fwd_ret"]) - round_trip_cost) if ma_sig != 0 else 0.0
             oos_records.append(
                 {
-                    "open_time": r["open_time"],
+                    "open_time": pd.Timestamp(r["open_time"]),
                     "symbol": r["symbol"],
                     "prob": float(prob),
+                    "conviction": abs(float(prob) - 0.5),
                     "signal": signal,
                     "net_ret": net_r,
                     "bh_ret": bh_r,
@@ -461,33 +596,49 @@ def train_universal_cross_coin_model(
         raise ValueError("Purged walk-forward produced zero OOS evaluation rows.")
 
     oos_df = pd.DataFrame(oos_records)
-    # Sample every `horizon`-th timestamp so returns are non-overlapping!
-    oos_ts = sorted(oos_df["open_time"].unique())
-    sampled_ts = set(oos_ts[:: max(1, horizon)])
+    # Strict wall-clock non-overlapping period spacing: next entry >= prev entry + horizon * bar_seconds
+    bar_sec = _TIMEFRAME_TO_SECONDS.get(timeframe.lower(), 3600)
+    horizon_delta = pd.Timedelta(seconds=max(1, horizon) * bar_sec)
+    sampled_ts: list[pd.Timestamp] = []
+    next_allowed: pd.Timestamp | None = None
+    for ts in sorted(oos_df["open_time"].unique()):
+        ts_pd = pd.Timestamp(ts)
+        if next_allowed is None or ts_pd >= next_allowed:
+            sampled_ts.append(ts_pd)
+            next_allowed = ts_pd + horizon_delta
+
     oos_nonoverlap = oos_df[oos_df["open_time"].isin(sampled_ts)]
 
-    # Equal-weight portfolio return per non-overlapping period across active signals
-    per_period = oos_nonoverlap.groupby("open_time").agg(
-        model_ret=("net_ret", "mean"),
-        bh_ret=("bh_ret", "mean"),
-        ma_ret=("ma_ret", "mean"),
-        trades=("signal", lambda s: int((s != 0).sum())),
-    )
+    # Portfolio sleeve return per non-overlapping period: cap at MAX_OPEN_TRADES (5) top-conviction coins,
+    # each allocated 1/MAX_OPEN_TRADES of portfolio capital (matching real live risk constraint!)
+    period_rows: list[dict[str, float]] = []
+    selected_trade_rets: list[float] = []
+    for ts, grp in oos_nonoverlap.groupby("open_time", sort=True):
+        active = grp[grp["signal"] != 0].sort_values("conviction", ascending=False).head(MAX_OPEN_TRADES)
+        model_r = float(active["net_ret"].sum() / MAX_OPEN_TRADES) if not active.empty else 0.0
+        selected_trade_rets.extend(active["net_ret"].astype(float).tolist())
 
-    trade_rets = oos_nonoverlap.loc[oos_nonoverlap["signal"] != 0, "net_ret"]
+        ma_active = grp[grp["ma_ret"] != 0.0].head(MAX_OPEN_TRADES)
+        ma_r = float(ma_active["ma_ret"].sum() / MAX_OPEN_TRADES) if not ma_active.empty else 0.0
+        bh_r = float(grp["bh_ret"].mean())
+        period_rows.append({"model_ret": model_r, "bh_ret": bh_r, "ma_ret": ma_r})
+
+    per_period = pd.DataFrame(period_rows)
+    trade_rets = pd.Series(selected_trade_rets, dtype=float)
     n_trades = int(len(trade_rets))
     win_rate = float((trade_rets > 0).mean()) if n_trades > 0 else 0.0
     gross_profit = float(trade_rets[trade_rets > 0].sum()) if n_trades > 0 else 0.0
     gross_loss = float(abs(trade_rets[trade_rets < 0].sum())) if n_trades > 0 else 0.0
     profit_factor = (gross_profit / gross_loss) if gross_loss > 1e-12 else (gross_profit if gross_profit > 0 else 0.0)
 
+    periods_per_year = float(bars_per_year_for_timeframe(timeframe)) / max(1, horizon)
+
     def _portfolio_stats(series: pd.Series) -> dict[str, float]:
         eq = (1.0 + series.fillna(0.0)).cumprod()
         total_ret = float(eq.iloc[-1] - 1.0) if len(eq) else 0.0
         peak = eq.cummax()
         dd = float(((peak - eq) / peak.replace(0, np.nan)).max()) if len(eq) else 0.0
-        std = float(series.std(ddof=0))
-        periods_per_year = (365.0 * 24.0) / max(1, horizon)
+        std = float(series.std(ddof=1)) if len(series) > 1 else 0.0
         sharpe = float((series.mean() / std) * math.sqrt(periods_per_year)) if std > 1e-12 else 0.0
         return {
             "total_return_pct": round(total_ret, 6),
@@ -514,7 +665,6 @@ def train_universal_cross_coin_model(
         "num_threads": 2,
     }
     if panel["target"].nunique() < 2:
-        # Degenerate label safety: still save valid trivial model, NEVER approve for auto_demo
         y_fit = panel["target"].copy()
         y_fit.iloc[0] = 1 - int(y_fit.iloc[0])
         final_booster = lgb.train(final_params, lgb.Dataset(panel[feature_cols], label=y_fit), num_boost_round=10)
@@ -528,12 +678,40 @@ def train_universal_cross_coin_model(
     out_dir = artifacts_dir or get_settings().model_artifacts_dir
     tag = f"v{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_allcoin_{uuid.uuid4().hex[:6]}"
 
+    val_start_dt = pd.Timestamp(unique_times[min_train_ts]).to_pydatetime()
+    val_end_dt = pd.Timestamp(unique_times[-1]).to_pydatetime()
+    bad_bar_ratio = round(total_dropped_bars / total_raw_bars, 6) if total_raw_bars > 0 else 0.0
+
+    metrics_json: dict[str, Any] = {
+        **m_stats,
+        "profit_factor": round(profit_factor, 4),
+        "win_rate": round(win_rate, 4),
+        "oos_trades": n_trades,
+        "oos_periods": int(len(per_period)),
+        "coins_trained": len(panels),
+        "symbols_trained": sorted(panel["symbol"].unique().tolist()),
+        "feature_cols": feature_cols,
+        "horizon_bars": horizon,
+        "horizon_hours": round((horizon * bar_sec) / 3600.0, 2),
+        "purge_gap_bars": horizon + 1,
+        "execution_lag_verified": True,
+        "non_overlapping_verified": True,
+        "max_concurrent_slots": MAX_OPEN_TRADES,
+        "bad_demo_bars_dropped": total_dropped_bars,
+        "bad_demo_spike_bars": total_spike_bars,
+        "bad_demo_outlier_labels_dropped": total_outlier_labels_dropped,
+        "bad_demo_bar_ratio": bad_bar_ratio,
+    }
+    integrity_audit = audit_model_metrics(metrics_json, val_start=val_start_dt, val_end=val_end_dt)
+    metrics_json["integrity_audit"] = integrity_audit
+
     beats_bh = m_stats["total_return_pct"] > bh_stats["total_return_pct"]
     beats_ma = m_stats["total_return_pct"] > ma_stats["total_return_pct"]
     approved = bool(
-        n_trades >= 10
+        not integrity_audit["suspicious"]
+        and n_trades >= 30
         and m_stats["total_return_pct"] > 0.0
-        and m_stats["sharpe"] > 0.3
+        and 0.3 < m_stats["sharpe"] <= 4.0
         and beats_bh
         and beats_ma
     )
@@ -542,26 +720,22 @@ def train_universal_cross_coin_model(
         assessment = (
             f"Universal model beat Buy-and-Hold ({bh_stats['total_return_pct']:.2%}) and "
             f"MA baseline ({ma_stats['total_return_pct']:.2%}) with OOS net return "
-            f"{m_stats['total_return_pct']:.2%} and Sharpe {m_stats['sharpe']:.2f}."
+            f"{m_stats['total_return_pct']:.2%} and Sharpe {m_stats['sharpe']:.2f} "
+            f"(verified non-overlapping, next-bar-open, demo spikes cleaned)."
         )
     else:
+        flag_note = (
+            f" Integrity flags: {'; '.join(integrity_audit['flags'])}"
+            if integrity_audit["flags"]
+            else ""
+        )
         assessment = (
             f"HONEST OOS REPORT: Model did NOT pass auto-approval gate "
             f"(OOS net={m_stats['total_return_pct']:.2%}, Sharpe={m_stats['sharpe']:.2f}, "
             f"PF={profit_factor:.2f}, trades={n_trades}; Buy-Hold={bh_stats['total_return_pct']:.2%}, "
-            f"MA={ma_stats['total_return_pct']:.2%}). Auto-demo remains BLOCKED."
+            f"MA={ma_stats['total_return_pct']:.2%}).{flag_note} Auto-demo remains BLOCKED."
         )
 
-    metrics_json = {
-        **m_stats,
-        "profit_factor": round(profit_factor, 4),
-        "win_rate": round(win_rate, 4),
-        "oos_trades": n_trades,
-        "coins_trained": len(panels),
-        "symbols_trained": sorted(panel["symbol"].unique().tolist()),
-        "feature_cols": feature_cols,
-        "horizon_hours": horizon,
-    }
     baseline_json = {
         "buy_and_hold": bh_stats,
         "ma_crossover": ma_stats,
@@ -970,6 +1144,12 @@ def run_all_market_ai_scan(
         if coin_blocked:
             action = "skipped_by_trading_settings"
             reason = f"Skipped by Trading Settings: {filter_reason}"
+        elif sym in safety_decision.paused_symbols:
+            action = "paused_single_coin_hack"
+            c_reasons = safety_decision.paused_symbol_reasons.get(sym) or [
+                f"Single-coin hack alert paused {sym}"
+            ]
+            reason = f"Coin paused (single-coin hack): {'; '.join(c_reasons)}"
         elif direction == "no_trade" or item["expected_net"] < eff_min_edge or item["confidence"] < eff_min_conf:
             action = "no_trade_below_min_edge"
             reason = (

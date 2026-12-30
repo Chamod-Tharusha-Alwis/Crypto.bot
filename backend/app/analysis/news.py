@@ -29,11 +29,55 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 # Deterministic severity patterns (no LLM execution -> immune to prompt injection)
 SEVERE_HACK_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(exchange|binance|coinbase|bybit|okx|kraken|bridge|protocol)\b.*\b(hack|hacked|exploit|exploited|drained|breach)\b", re.I),
-    re.compile(r"\b(hack|hacked|exploit|drained)\b.*\b(million|billion|stolen|halt|withdrawals)\b", re.I),
+    re.compile(r"\b(exchange|binance|coinbase|bybit|okx|kraken|bridge|protocol|network|chain|wallet|defi)\b.*\b(hack|hacked|exploit|exploited|drained|breach)\b", re.I),
+    re.compile(r"\b(hack|hacked|exploit|exploited|drained|breach)\b.*\b(million|billion|stolen|halt|withdrawals|protocol|bridge|network|token|coin)\b", re.I),
     re.compile(r"\b(withdrawals?\s+halted|halted\s+withdrawals?|insolvent|insolvency|bankrupt|bankruptcy|chapter\s+11)\b", re.I),
     re.compile(r"\b(usdt|tether|usdc|stablecoin)\b.*\b(depeg|de-peg|frozen|collapse|insolvent)\b", re.I),
 )
+
+# Systemic/market-wide keywords that MUST pause ALL coins (never narrowed to a single coin)
+_GLOBAL_SYSTEMIC_RE = re.compile(
+    r"\b(exchange|binance|coinbase|bybit|okx|kraken|ftx|usdt|tether|usdc|stablecoin|"
+    r"withdrawals?\s+halted|halted\s+withdrawals?|insolvent|insolvency|bankrupt|bankruptcy|"
+    r"chapter\s+11|sec|cftc|doj|treasury|ofac|federal\s+reserve|fomc|crypto\s+ban|"
+    r"bans?\s+crypto|outlaws?\s+crypto)\b",
+    re.I,
+)
+
+# Known coin names / tickers -> Binance USDT-M symbol (for single-coin hack scoping)
+_COIN_ALIASES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(bitcoin|btc|btcusdt)\b", re.I), "BTCUSDT"),
+    (re.compile(r"\b(ethereum|ether|eth|ethusdt)\b", re.I), "ETHUSDT"),
+    (re.compile(r"\b(solana|sol|solusdt)\b", re.I), "SOLUSDT"),
+    (re.compile(r"\b(ripple|xrp|xrpusdt)\b", re.I), "XRPUSDT"),
+    (re.compile(r"\b(bnb|bnbusdt)\b", re.I), "BNBUSDT"),
+    (re.compile(r"\b(dogecoin|doge|dogeusdt)\b", re.I), "DOGEUSDT"),
+    (re.compile(r"\b(cardano|ada|adausdt)\b", re.I), "ADAUSDT"),
+    (re.compile(r"\b(avalanche|avax|avaxusdt)\b", re.I), "AVAXUSDT"),
+    (re.compile(r"\b(chainlink|linkusdt)\b", re.I), "LINKUSDT"),
+    (re.compile(r"\b(polkadot|dotusdt)\b", re.I), "DOTUSDT"),
+    (re.compile(r"\b(litecoin|ltc|ltcusdt)\b", re.I), "LTCUSDT"),
+    (re.compile(r"\b(uniswap|uniusdt)\b", re.I), "UNIUSDT"),
+    (re.compile(r"\b(arbitrum|arb|arbusdt)\b", re.I), "ARBUSDT"),
+    (re.compile(r"\b(optimism|opusdt)\b", re.I), "OPUSDT"),
+    (re.compile(r"\b(sui|suiusdt)\b", re.I), "SUIUSDT"),
+    (re.compile(r"\b(aptos|apt|aptusdt)\b", re.I), "APTUSDT"),
+    (re.compile(r"\b(nearusdt|near\s+protocol)\b", re.I), "NEARUSDT"),
+    (re.compile(r"\b(cosmos|atomusdt)\b", re.I), "ATOMUSDT"),
+    (re.compile(r"\b(aave|aaveusdt)\b", re.I), "AAVEUSDT"),
+    (re.compile(r"\b(toncoin|tonusdt)\b", re.I), "TONUSDT"),
+    (re.compile(r"\b(pepe|pepeusdt)\b", re.I), "PEPEUSDT"),
+    (re.compile(r"\b(shiba|shib|shibusdt)\b", re.I), "SHIBUSDT"),
+    (re.compile(r"\b(tron|trx|trxusdt)\b", re.I), "TRXUSDT"),
+    (re.compile(r"\b(polygon|matic|polusdt)\b", re.I), "POLUSDT"),
+    (re.compile(r"\b(fantom|ftm|ftmusdt)\b", re.I), "FTMUSDT"),
+    (re.compile(r"\b(injective|inj|injusdt)\b", re.I), "INJUSDT"),
+    (re.compile(r"\b(celestia|tia|tiausdt)\b", re.I), "TIAUSDT"),
+    (re.compile(r"\b(filecoin|fil|filusdt)\b", re.I), "FILUSDT"),
+    (re.compile(r"\b(hedera|hbar|hbarusdt)\b", re.I), "HBARUSDT"),
+    (re.compile(r"\b(stellar|xlm|xlmusdt)\b", re.I), "XLMUSDT"),
+)
+_EXPLICIT_TICKER_RE = re.compile(r"(?:\$([A-Z]{2,10})\b|\b([A-Z]{2,10}USDT)\b)")
 
 SEVERE_REGULATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(sec|cftc|doj|treasury|ofac)\b.*\b(sues|sued|charges|charged|indicts|indicted|seizes|sanctions|enforcement\s+action|ban)\b", re.I),
@@ -55,6 +99,8 @@ class UntrustedNewsItem:
     published_utc: datetime | None
     severity: str  # "SEVERE_HACK", "SEVERE_REGULATION", "CAUTION", "INFO"
     matched_rule: str | None = None
+    scope: str = "global"  # "global" (market-wide) | "coin" (single-coin hack only)
+    affected_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,6 +134,38 @@ def _parse_rss_datetime(raw: str | None) -> datetime | None:
         return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     except Exception:
         return None
+
+
+def extract_affected_coins_and_scope(
+    title: str, summary: str = "", severity: str = "INFO"
+) -> tuple[str, tuple[str, ...]]:
+    """Determine whether a severe hack headline is market-wide ('global') or coin-specific ('coin').
+
+    - Systemic/exchange/stablecoin/regulatory headlines ALWAYS return ('global', ()).
+    - A SEVERE_HACK naming 1–2 specific coins without systemic keywords returns ('coin', (SYM, ...))
+      so ONLY those coin(s) are paused instead of halting the entire market.
+    """
+    combined = f"{title} {summary}".strip()
+    if severity != "SEVERE_HACK":
+        return "global", ()
+    if _GLOBAL_SYSTEMIC_RE.search(combined):
+        return "global", ()
+
+    found: list[str] = []
+    for pat, sym in _COIN_ALIASES:
+        if pat.search(combined) and sym not in found:
+            found.append(sym)
+    for m in _EXPLICIT_TICKER_RE.finditer(combined):
+        raw = m.group(1) or m.group(2) or ""
+        if raw in ("USD", "USDT", "USDC", "SEC", "CFTC", "DOJ", "FED", "CPI", "FOMC"):
+            continue
+        sym = raw if raw.endswith("USDT") else f"{raw}USDT"
+        if sym not in found:
+            found.append(sym)
+
+    if 1 <= len(found) <= 2:
+        return "coin", tuple(found)
+    return "global", ()
 
 
 def classify_untrusted_headline(title: str, summary: str = "") -> tuple[str, str | None]:
@@ -142,6 +220,7 @@ def parse_rss_xml(source: str, xml_bytes: bytes, max_items: int = 25) -> list[Un
 
         pub_dt = _parse_rss_datetime(pub_el.text if pub_el is not None else None)
         sev, rule = classify_untrusted_headline(title, summary)
+        scope, affected = extract_affected_coins_and_scope(title, summary, sev)
         items.append(
             UntrustedNewsItem(
                 source=source,
@@ -150,6 +229,8 @@ def parse_rss_xml(source: str, xml_bytes: bytes, max_items: int = 25) -> list[Un
                 published_utc=pub_dt,
                 severity=sev,
                 matched_rule=rule,
+                scope=scope,
+                affected_symbols=affected,
             )
         )
     return items

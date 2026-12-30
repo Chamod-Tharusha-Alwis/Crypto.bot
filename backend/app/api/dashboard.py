@@ -78,6 +78,7 @@ from app.safety import (
 )
 from app.scanner.all_coin import (
     ALL_MARKET_AI_SYMBOL,
+    audit_model_metrics,
     run_all_market_ai_scan,
     train_universal_cross_coin_model,
 )
@@ -261,9 +262,108 @@ def build_dashboard_router(
         total_fees = sum(float(t.fee or 0.0) for t in trades)
         total_funding = sum(float(t.funding_paid or 0.0) for t in trades)
 
+        # Live Real Account Gate status (accurate banner status instead of "permanently disabled")
+        real_gate_raw = evaluate_real_account_eligibility(db)
+        real_gates = real_gate_raw.get("gates") or {}
+        gates_passed = sum(1 for g in real_gates.values() if isinstance(g, dict) and g.get("passed"))
+        gates_total = len(real_gates)
+        if real_gate_raw.get("kill_switch_triggered"):
+            gate_label = "REAL ACCOUNT GATE: KILL SWITCH ACTIVE (DEMO ONLY)"
+        elif real_gate_raw.get("is_live_ready"):
+            gate_label = "REAL ACCOUNT GATE: ENABLED (MAX $100 CAP)"
+        elif real_gate_raw.get("enabled"):
+            gate_label = f"REAL ACCOUNT GATE: LOCKED ({gates_passed}/{gates_total} GATES PASSED)"
+        else:
+            gate_label = f"DEMO MODE — REAL ACCOUNT OFF ({gates_passed}/{gates_total} GATES PASSED)"
+
+        # "Why no trades" live diagnostic summary (bot mode, safety reason, skip counts)
+        primary_bot = next(
+            (b for b in bots if b.symbol == ALL_MARKET_AI_SYMBOL and b.market_type == MARKET_TYPE_FUTURES),
+            bots[0] if bots else None,
+        )
+        latest_safety = safety_decisions[0] if safety_decisions else None
+        latest_freshness = (latest_safety.data_freshness_json or {}) if latest_safety else {}
+        paused_syms = list(latest_freshness.get("paused_symbols") or [])
+
+        latest_batch_id = scanner_signals[0].scan_batch_id if scanner_signals else None
+        batch_signals = (
+            [s for s in scanner_signals if s.scan_batch_id == latest_batch_id]
+            if latest_batch_id
+            else []
+        )
+        skip_counts: dict[str, int] = {}
+        for s in batch_signals:
+            if s.action_taken not in ("executed", "executed_demo", "executed_auto_demo"):
+                skip_counts[s.action_taken] = skip_counts.get(s.action_taken, 0) + 1
+
+        why_reasons: list[str] = []
+        if primary_bot is not None:
+            if primary_bot.kill_switch_triggered:
+                why_reasons.append(f"Kill switch active on {primary_bot.symbol}: {primary_bot.kill_switch_reason or 'triggered'}")
+            if not primary_bot.running:
+                why_reasons.append(f"{primary_bot.symbol} bot is STOPPED (click Start to run).")
+            if primary_bot.execution_mode == "signal_only":
+                why_reasons.append("Execution mode is signal_only (logs signals only; no orders sent).")
+            elif primary_bot.execution_mode == "auto_demo":
+                act_m = model_map.get(primary_bot.active_model_id) if primary_bot.active_model_id else None
+                if act_m is None or not act_m.approved_for_auto:
+                    why_reasons.append(
+                        "Active model is NOT approved_for_auto (auto_demo blocked; switch demo bot to Experimental Demo Auto or train an approved model)."
+                    )
+        if latest_safety is not None:
+            if latest_safety.decision == "PAUSE":
+                why_reasons.append(
+                    f"Market Safety Filter = PAUSE: {'; '.join(latest_safety.reasons_json or [])}"
+                )
+            elif latest_safety.decision == "REDUCE":
+                why_reasons.append(
+                    f"Market Safety Filter = REDUCE (50% size, 1x lev): {'; '.join(latest_safety.reasons_json or [])}"
+                )
+            if paused_syms:
+                why_reasons.append(f"Single-coin hack pause active for: {', '.join(paused_syms)}")
+        if skip_counts:
+            top_skips = ", ".join(
+                f"{k}={v}" for k, v in sorted(skip_counts.items(), key=lambda kv: -kv[1])[:4]
+            )
+            why_reasons.append(f"Latest scan ({len(batch_signals)} coins) skips: {top_skips}")
+        elif not batch_signals:
+            why_reasons.append("No AI scan signals recorded yet (click Run AI Scan Now or wait for 30m cycle).")
+
         return {
             "mode": LOCKED_TRADING_MODE,
             "real_money_enabled": REAL_MONEY_ENABLED,
+            "real_account_gate": {
+                "enabled": bool(real_gate_raw.get("enabled", False)),
+                "is_live_ready": bool(real_gate_raw.get("is_live_ready", False)),
+                "gates_passed": gates_passed,
+                "gates_total": gates_total,
+                "kill_switch_triggered": bool(real_gate_raw.get("kill_switch_triggered", False)),
+                "status_label": gate_label,
+            },
+            "why_no_trades": {
+                "open_trades_count": sum(1 for t in trades if t.status == "open"),
+                "primary_bot_symbol": primary_bot.symbol if primary_bot else None,
+                "primary_bot_running": bool(primary_bot.running) if primary_bot else False,
+                "primary_bot_mode": primary_bot.execution_mode if primary_bot else "signal_only",
+                "primary_bot_kill_switch": bool(primary_bot.kill_switch_triggered) if primary_bot else False,
+                "active_model_approved": (
+                    bool(model_map[primary_bot.active_model_id].approved_for_auto)
+                    if (primary_bot and primary_bot.active_model_id in model_map)
+                    else False
+                ),
+                "safety_decision": latest_safety.decision if latest_safety else "UNSCANNED",
+                "safety_reasons": list(latest_safety.reasons_json or []) if latest_safety else [],
+                "paused_symbols": paused_syms,
+                "last_scan_batch_id": latest_batch_id,
+                "last_scan_at": (
+                    batch_signals[0].created_at.isoformat()
+                    if (batch_signals and batch_signals[0].created_at)
+                    else None
+                ),
+                "last_scan_signals_total": len(batch_signals),
+                "skip_counts": skip_counts,
+                "top_reasons": why_reasons,
+            },
             "futures_max_leverage": FUTURES_MAX_LEVERAGE,
             "alert_email_configured": bool(settings.resend_api_key and settings.alert_email_to),
             "alert_email_to": settings.alert_email_to or None,
@@ -386,6 +486,10 @@ def build_dashboard_router(
                     "decision_reason": m.decision_reason,
                     "metrics": m.metrics_json,
                     "baseline_comparison": m.baseline_comparison_json,
+                    "integrity_audit": (
+                        (m.metrics_json or {}).get("integrity_audit")
+                        or audit_model_metrics(m.metrics_json, m.val_start, m.val_end)
+                    ),
                     "promoted_at": m.promoted_at.isoformat() if m.promoted_at else None,
                     "created_at": m.created_at.isoformat() if m.created_at else None,
                 }
@@ -438,6 +542,12 @@ def build_dashboard_router(
                     "severe_headlines": safety_decisions[0].severe_headlines_json or [],
                     "volatility_metrics": safety_decisions[0].volatility_metrics_json or {},
                     "data_freshness": safety_decisions[0].data_freshness_json or {},
+                    "paused_symbols": list(
+                        (safety_decisions[0].data_freshness_json or {}).get("paused_symbols") or []
+                    ),
+                    "paused_symbol_reasons": dict(
+                        (safety_decisions[0].data_freshness_json or {}).get("paused_symbol_reasons") or {}
+                    ),
                     "evaluated_at": safety_decisions[0].evaluated_at.isoformat(),
                 }
                 if safety_decisions

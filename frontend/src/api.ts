@@ -85,6 +85,14 @@ export interface ModelItem {
   decision_reason: string | null;
   metrics: Record<string, unknown>;
   baseline_comparison: Record<string, unknown>;
+  integrity_audit?: {
+    suspicious: boolean;
+    flags: string[];
+    oos_days: number;
+    sharpe: number;
+    total_return_pct: number;
+    oos_trades: number;
+  };
   promoted_at: string | null;
   created_at: string | null;
 }
@@ -100,11 +108,15 @@ export interface SafetyDecisionItem {
   severe_headlines: Array<{
     source: string;
     severity: string;
+    scope?: string;
+    affected_symbols?: string;
     title: string;
     published_utc: string;
   }>;
   volatility_metrics: Record<string, number> | null;
   data_freshness: Record<string, unknown> | null;
+  paused_symbols?: string[];
+  paused_symbol_reasons?: Record<string, string[]>;
   evaluated_at: string | null;
 }
 
@@ -139,6 +151,30 @@ export interface CandleCountItem {
 export interface DashboardOverview {
   mode: string;
   real_money_enabled: boolean;
+  real_account_gate?: {
+    enabled: boolean;
+    is_live_ready: boolean;
+    gates_passed: number;
+    gates_total: number;
+    kill_switch_triggered: boolean;
+    status_label: string;
+  };
+  why_no_trades?: {
+    open_trades_count: number;
+    primary_bot_symbol: string | null;
+    primary_bot_running: boolean;
+    primary_bot_mode: string;
+    primary_bot_kill_switch: boolean;
+    active_model_approved: boolean;
+    safety_decision: string;
+    safety_reasons: string[];
+    paused_symbols: string[];
+    last_scan_batch_id: string | null;
+    last_scan_at: string | null;
+    last_scan_signals_total: number;
+    skip_counts: Record<string, number>;
+    top_reasons: string[];
+  };
   futures_max_leverage: number;
   alert_email_configured: boolean;
   alert_email_to: string | null;
@@ -237,6 +273,10 @@ export interface LivePosition {
   liquidation_price: number | null;
   distance_to_sl_pct: number;
   stop_order_id: string | null;
+  tp_order_id?: string | null;
+  tp_verified_on_exchange?: boolean;
+  sl_verified_on_exchange?: boolean;
+  exchange_orders_checked?: boolean;
   opened_at: string | null;
   source?: "db+exchange" | "exchange_only" | "db_only";
 }

@@ -712,11 +712,13 @@ def fetch_live_demo_exchange_positions(
                 "timestamp_ms": ts_ms if ts_ms > 0 else None,
             }
 
-        # Best-effort fetch of open SL / TP orders on Binance Demo
+        # Best-effort fetch of open SL / TP orders on Binance Demo (verify TP & SL exist on exchange)
         orders_map: dict[str, dict[str, Any]] = {}
+        orders_checked = False
         if pos_map and hasattr(ex, "fetch_open_orders"):
             try:
                 open_orders = ex.fetch_open_orders() or []
+                orders_checked = True
                 for o in open_orders:
                     if not isinstance(o, dict):
                         continue
@@ -725,18 +727,46 @@ def fetch_live_demo_exchange_positions(
                     if sym not in pos_map:
                         continue
                     otype = str(o.get("type") or o_info.get("type") or "").upper()
-                    stop_px = _safe_float(o.get("stopPrice"), _safe_float(o_info.get("stopPrice"), 0.0))
-                    if stop_px <= 0:
-                        continue
+                    reduce_only = bool(
+                        o.get("reduceOnly")
+                        or str(o_info.get("reduceOnly", "")).lower() == "true"
+                        or str(o_info.get("closePosition", "")).lower() == "true"
+                    )
+                    trigger_px = _safe_float(
+                        o.get("triggerPrice"),
+                        _safe_float(
+                            o.get("stopPrice"),
+                            _safe_float(o_info.get("stopPrice"), 0.0),
+                        ),
+                    )
+                    limit_px = _safe_float(o.get("price"), _safe_float(o_info.get("price"), 0.0))
+                    oid = str(o.get("id") or o_info.get("orderId") or "")
                     slot = orders_map.setdefault(sym, {})
-                    if "TAKE_PROFIT" in otype:
-                        slot["take_profit"] = stop_px
-                        slot["tp_order_id"] = str(o.get("id") or o_info.get("orderId") or "")
-                    elif "STOP" in otype:
-                        slot["stop_loss"] = stop_px
-                        slot["stop_order_id"] = str(o.get("id") or o_info.get("orderId") or "")
+                    if "TAKE_PROFIT" in otype and (trigger_px > 0 or limit_px > 0):
+                        slot["take_profit"] = trigger_px if trigger_px > 0 else limit_px
+                        slot["tp_order_id"] = oid
+                        slot["tp_verified_on_exchange"] = True
+                    elif "STOP" in otype and trigger_px > 0:
+                        slot["stop_loss"] = trigger_px
+                        slot["stop_order_id"] = oid
+                        slot["sl_verified_on_exchange"] = True
+                    elif otype == "LIMIT" and reduce_only and limit_px > 0 and "take_profit" not in slot:
+                        # Reduce-only limit exit on profit side counts as exchange TP order
+                        pos_side = pos_map[sym]["side"]
+                        pos_entry = pos_map[sym]["entry_price"]
+                        is_tp_side = (pos_side == "long" and limit_px > pos_entry) or (
+                            pos_side == "short" and limit_px < pos_entry
+                        )
+                        if is_tp_side:
+                            slot["take_profit"] = limit_px
+                            slot["tp_order_id"] = oid
+                            slot["tp_verified_on_exchange"] = True
             except Exception:
-                pass
+                orders_checked = False
+
+        if orders_checked:
+            for sym in pos_map:
+                orders_map.setdefault(sym, {})["_orders_checked"] = True
 
         return pos_map, orders_map, True
     except Exception:
@@ -829,6 +859,10 @@ def fetch_live_positions(
             sl = float(ex_ord.get("stop_loss") or t.stop_loss or 0.0)
             tp = ex_ord.get("take_profit") or t.take_profit
             stop_order_id = ex_ord.get("stop_order_id") or t.stop_order_id
+            tp_order_id = ex_ord.get("tp_order_id")
+            tp_verified = bool(ex_ord.get("tp_verified_on_exchange", False))
+            sl_verified = bool(ex_ord.get("sl_verified_on_exchange", False))
+            orders_checked = bool(ex_ord.get("_orders_checked", False))
             margin_mode = ex_pos["margin_mode"] or t.margin_mode
         else:
             source = "db_only"
@@ -850,6 +884,10 @@ def fetch_live_positions(
             sl = float(t.stop_loss or 0.0)
             tp = t.take_profit
             stop_order_id = t.stop_order_id
+            tp_order_id = None
+            tp_verified = False
+            sl_verified = False
+            orders_checked = False
             margin_mode = t.margin_mode
 
         roi_pct = (unrealized / margin_used) if margin_used > 0 else 0.0
@@ -887,6 +925,10 @@ def fetch_live_positions(
                 "liquidation_price": round(liq, 6) if liq is not None else None,
                 "distance_to_sl_pct": round(dist_to_sl, 6),
                 "stop_order_id": stop_order_id,
+                "tp_order_id": tp_order_id,
+                "tp_verified_on_exchange": tp_verified,
+                "sl_verified_on_exchange": sl_verified,
+                "exchange_orders_checked": orders_checked,
                 "opened_at": t.opened_at.isoformat() if t.opened_at else None,
                 "source": source,
             }
@@ -913,6 +955,10 @@ def fetch_live_positions(
         sl = float(ex_ord.get("stop_loss") or 0.0)
         tp = ex_ord.get("take_profit")
         stop_order_id = ex_ord.get("stop_order_id")
+        tp_order_id = ex_ord.get("tp_order_id")
+        tp_verified = bool(ex_ord.get("tp_verified_on_exchange", False))
+        sl_verified = bool(ex_ord.get("sl_verified_on_exchange", False))
+        orders_checked = bool(ex_ord.get("_orders_checked", False))
         if mark > 0 and sl > 0:
             dist_to_sl = ((mark - sl) / mark) if side == "long" else ((sl - mark) / mark)
         else:
@@ -952,6 +998,10 @@ def fetch_live_positions(
                 "liquidation_price": round(liq, 6) if liq is not None else None,
                 "distance_to_sl_pct": round(dist_to_sl, 6),
                 "stop_order_id": stop_order_id,
+                "tp_order_id": tp_order_id,
+                "tp_verified_on_exchange": tp_verified,
+                "sl_verified_on_exchange": sl_verified,
+                "exchange_orders_checked": orders_checked,
                 "opened_at": opened_iso,
                 "source": "exchange_only",
             }

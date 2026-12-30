@@ -14,7 +14,11 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.analysis.macro_calendar import check_macro_release_window
-from app.analysis.news import NewsFeedSnapshot, filter_recent_items
+from app.analysis.news import (
+    NewsFeedSnapshot,
+    extract_affected_coins_and_scope,
+    filter_recent_items,
+)
 from app.db.models import MarketSafetyDecision
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log
@@ -47,6 +51,8 @@ class SafetyFilterDecision:
     severe_headlines: list[dict[str, str]] = field(default_factory=list)
     volatility_metrics: dict[str, float] = field(default_factory=dict)
     data_freshness: dict[str, object] = field(default_factory=dict)
+    paused_symbols: list[str] = field(default_factory=list)
+    paused_symbol_reasons: dict[str, list[str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -59,6 +65,8 @@ class SafetyFilterDecision:
             "severe_headlines": self.severe_headlines,
             "volatility_metrics": self.volatility_metrics,
             "data_freshness": self.data_freshness,
+            "paused_symbols": self.paused_symbols,
+            "paused_symbol_reasons": self.paused_symbol_reasons,
         }
 
 
@@ -72,12 +80,20 @@ def evaluate_market_safety(
     mtf_trend_bias: int | None = None,
     proposed_side: str | None = None,
     thresholds: SafetyFilterThresholds = SafetyFilterThresholds(),
+    target_symbol: str | None = None,
 ) -> SafetyFilterDecision:
-    """Evaluate macro calendar, untrusted RSS news, extreme volatility, and data freshness."""
+    """Evaluate macro calendar, untrusted RSS news, extreme volatility, and data freshness.
+
+    Single-coin hack headlines pause ONLY the affected coin(s) (`paused_symbols`) instead of
+    halting the entire market; systemic exchange/stablecoin/regulatory headlines still pause globally.
+    """
     now = now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
     pause_reasons: list[str] = []
     reduce_reasons: list[str] = []
     severe_headlines: list[dict[str, str]] = []
+    global_severe_headlines: list[dict[str, str]] = []
+    paused_symbol_reasons: dict[str, list[str]] = {}
+    norm_target = target_symbol.upper().strip() if target_symbol else None
 
     # 1. Market data staleness check -> PAUSE if stale or missing
     market_age_min: float | None = None
@@ -136,19 +152,36 @@ def evaluate_market_safety(
         recent = filter_recent_items(news_snapshot, now, lookback_hours=thresholds.news_lookback_hours)
         for item in recent:
             if item.severity in ("SEVERE_HACK", "SEVERE_REGULATION"):
-                severe_headlines.append(
-                    {
-                        "source": item.source,
-                        "severity": item.severity,
-                        "title": item.title,
-                        "published_utc": item.published_utc.isoformat() if item.published_utc else "",
-                    }
-                )
-        if severe_headlines:
-            top = severe_headlines[0]
+                # Resolve scope/affected coins even if UntrustedNewsItem was constructed directly
+                item_scope = item.scope
+                item_syms = item.affected_symbols
+                if item.severity == "SEVERE_HACK" and item_scope == "global" and not item_syms:
+                    item_scope, item_syms = extract_affected_coins_and_scope(
+                        item.title, item.summary, item.severity
+                    )
+                entry = {
+                    "source": item.source,
+                    "severity": item.severity,
+                    "scope": item_scope,
+                    "affected_symbols": ",".join(item_syms),
+                    "title": item.title,
+                    "published_utc": item.published_utc.isoformat() if item.published_utc else "",
+                }
+                severe_headlines.append(entry)
+                if item_scope == "coin" and item_syms:
+                    coin_reason = f"Single-coin hack ({item.source}): {item.title}"
+                    for c_sym in item_syms:
+                        paused_symbol_reasons.setdefault(c_sym, []).append(coin_reason)
+                else:
+                    global_severe_headlines.append(entry)
+
+        if global_severe_headlines:
+            top = global_severe_headlines[0]
             pause_reasons.append(
                 f"Severe news ({top['severity']} from {top['source']}): {top['title']}"
             )
+        elif norm_target and norm_target in paused_symbol_reasons:
+            pause_reasons.append(paused_symbol_reasons[norm_target][0])
         else:
             caution_items = [it for it in recent if it.severity == "CAUTION"]
             if caution_items:
@@ -193,11 +226,14 @@ def evaluate_market_safety(
                 f"Higher-timeframe (4h/daily) trend conflict: bias={mtf_trend_bias:+d} vs side={proposed_side}."
             )
 
+    paused_symbols = sorted(paused_symbol_reasons.keys())
     freshness = {
         "market_age_minutes": round(market_age_min, 2) if market_age_min is not None else None,
         "news_age_minutes": round(news_age_min, 2) if news_age_min is not None else None,
         "feeds_succeeded": feeds_ok,
         "feeds_failed": feeds_failed,
+        "paused_symbols": paused_symbols,
+        "paused_symbol_reasons": paused_symbol_reasons,
     }
 
     if pause_reasons:
@@ -211,6 +247,8 @@ def evaluate_market_safety(
             severe_headlines=severe_headlines[:5],
             volatility_metrics=vol_metrics,
             data_freshness=freshness,
+            paused_symbols=paused_symbols,
+            paused_symbol_reasons=paused_symbol_reasons,
         )
     if reduce_reasons:
         return SafetyFilterDecision(
@@ -223,17 +261,26 @@ def evaluate_market_safety(
             severe_headlines=severe_headlines[:5],
             volatility_metrics=vol_metrics,
             data_freshness=freshness,
+            paused_symbols=paused_symbols,
+            paused_symbol_reasons=paused_symbol_reasons,
+        )
+    trade_reasons = ["All macro, news, volatility, and data freshness checks passed."]
+    if paused_symbols:
+        trade_reasons.append(
+            f"Single-coin hack pause active ONLY for: {', '.join(paused_symbols)} (other coins unaffected)."
         )
     return SafetyFilterDecision(
         decision=DECISION_TRADE,
         size_multiplier=1.0,
-        reasons=["All macro, news, volatility, and data freshness checks passed."],
+        reasons=trade_reasons,
         active_stop_losses_preserved=True,
         evaluated_at_utc=now,
         macro_event=macro.event.title if macro.event else None,
-        severe_headlines=[],
+        severe_headlines=severe_headlines[:5],
         volatility_metrics=vol_metrics,
         data_freshness=freshness,
+        paused_symbols=paused_symbols,
+        paused_symbol_reasons=paused_symbol_reasons,
     )
 
 
