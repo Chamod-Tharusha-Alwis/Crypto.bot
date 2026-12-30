@@ -22,6 +22,16 @@ from app.safety import (
 )
 
 
+def normalize_database_url(url: str) -> str:
+    """Normalize Render/Heroku postgres:// or postgresql:// URLs to SQLAlchemy psycopg3 driver."""
+    trimmed = url.strip()
+    if trimmed.startswith("postgres://"):
+        return "postgresql+psycopg://" + trimmed[len("postgres://") :]
+    if trimmed.startswith("postgresql://"):
+        return "postgresql+psycopg://" + trimmed[len("postgresql://") :]
+    return trimmed
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -47,7 +57,7 @@ class Settings(BaseSettings):
         default=FUTURES_REQUIRED_POSITION_MODE, alias="BINANCE_FUTURES_POSITION_MODE"
     )
 
-    # Database
+    # Database (Render managed Postgres or local Docker Postgres)
     database_url: str = Field(
         default="postgresql+psycopg://trader:change_me_local_only@localhost:5432/trading_bot",
         alias="DATABASE_URL",
@@ -63,11 +73,30 @@ class Settings(BaseSettings):
     # Artifacts
     model_artifacts_dir: Path = Field(default=Path("./artifacts/models"), alias="MODEL_ARTIFACTS_DIR")
 
-    # Auth & Alerts
+    # Auth & CORS
     jwt_secret_key: str = Field(default="dev-only-override-in-env", alias="JWT_SECRET_KEY")
     admin_username: str = Field(default="admin", alias="ADMIN_USERNAME")
     admin_password: str = Field(default="", alias="ADMIN_PASSWORD")
+    cors_allow_origins: str = Field(
+        default="http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173",
+        alias="CORS_ALLOW_ORIGINS",
+    )
+
+    # Alerts: Resend HTTPS API + optional webhook
+    resend_api_key: str = Field(default="", alias="RESEND_API_KEY")
+    alert_email_to: str = Field(default="", alias="ALERT_EMAIL_TO")
+    alert_email_from: str = Field(
+        default="Trading Bot Demo <onboarding@resend.dev>", alias="ALERT_EMAIL_FROM"
+    )
     alert_webhook_url: str = Field(default="", alias="ALERT_WEBHOOK_URL")
+
+    @property
+    def normalized_database_url(self) -> str:
+        return normalize_database_url(self.database_url)
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
 
     @model_validator(mode="after")
     def _enforce_safety_locks(self) -> Settings:

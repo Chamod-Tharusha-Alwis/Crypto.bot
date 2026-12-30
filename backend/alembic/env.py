@@ -7,7 +7,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from app.config import get_settings
+from app.config import get_settings, normalize_database_url
 from app.db.base import Base
 import app.db.models  # noqa: F401 — ensure all ORM models are registered
 
@@ -22,8 +22,8 @@ target_metadata = Base.metadata
 def _get_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
     if configured:
-        return configured
-    return get_settings().database_url
+        return normalize_database_url(configured)
+    return get_settings().normalized_database_url
 
 
 def run_migrations_offline() -> None:

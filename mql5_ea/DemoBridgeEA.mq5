@@ -4,13 +4,13 @@
 //|  NEVER ALLOWS REAL-MONEY ACCOUNTS (ACCOUNT_TRADE_MODE_DEMO ONLY) |
 //+------------------------------------------------------------------+
 #property copyright "Algo Trading Platform (DEMO ONLY)"
-#property version   "1.10"
+#property version   "1.20"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-input string InpBackendBaseUrl   = "http://127.0.0.1:8000"; // Whitelist in MT5 Tools->Options->Expert Advisors
-input string InpBridgeToken      = "";                      // Match MT5_EA_BRIDGE_TOKEN in .env (never commit)
+input string InpBackendBaseUrl   = "https://trading-bot-backend.onrender.com"; // Configurable HTTPS Render URL or http://127.0.0.1:8000 (whitelist in MT5 Options->Expert Advisors)
+input string InpBridgeToken      = "";                      // Match MT5_EA_BRIDGE_TOKEN in Render/.env (never commit)
 input string InpSymbol           = "XAUUSD";                // Gold symbol on demo broker
 input ENUM_TIMEFRAMES InpTF      = PERIOD_H1;               // Primary timeframe
 input int    InpHistoryBars      = 500;                     // Closed bars to sync on startup
@@ -19,6 +19,29 @@ input int    InpBrokerUtcOffsetH = 0;                       // Optional override
 
 CTrade   g_trade;
 datetime g_lastUploadedBarTime = 0;
+string   g_normalizedBaseUrl   = "";
+
+//+------------------------------------------------------------------+
+//| Validate & normalize configurable HTTPS (or localhost) base URL  |
+//+------------------------------------------------------------------+
+bool NormalizeAndValidateBaseUrl(string rawUrl, string &outUrl)
+{
+   string trimmed = rawUrl;
+   StringTrimLeft(trimmed);
+   StringTrimRight(trimmed);
+   while(StringLen(trimmed) > 0 && StringSubstr(trimmed, StringLen(trimmed) - 1, 1) == "/")
+      trimmed = StringSubstr(trimmed, 0, StringLen(trimmed) - 1);
+
+   bool isHttps = (StringFind(trimmed, "https://") == 0);
+   bool isLocalHttp = (StringFind(trimmed, "http://127.0.0.1") == 0 || StringFind(trimmed, "http://localhost") == 0);
+   if(!isHttps && !isLocalHttp)
+   {
+      Print("DemoBridgeEA ERROR: InpBackendBaseUrl must use https:// (or local http://127.0.0.1 / localhost).");
+      return false;
+   }
+   outUrl = trimmed;
+   return true;
+}
 
 //+------------------------------------------------------------------+
 //| Hard non-overridable DEMO account lock                           |
@@ -75,7 +98,7 @@ int SendBridgeRequest(string method, string path, string jsonBody, string &respo
    if(!AssertDemoAccountOnly())
       return -1;
 
-   string url = InpBackendBaseUrl + path;
+   string url = g_normalizedBaseUrl + path;
    string headers = "Content-Type: application/json\r\nX-MT5-Bridge-Token: " + InpBridgeToken + "\r\n";
 
    char postData[];
@@ -313,6 +336,10 @@ int OnInit()
    {
       ExpertRemove();
       return INIT_FAILED;
+   }
+   if(!NormalizeAndValidateBaseUrl(InpBackendBaseUrl, g_normalizedBaseUrl))
+   {
+      return INIT_PARAMETERS_INCORRECT;
    }
    if(StringLen(InpBridgeToken) == 0)
    {

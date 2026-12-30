@@ -33,6 +33,7 @@ def _known_secret_values() -> list[str]:
         settings.mt5_ea_bridge_token,
         settings.jwt_secret_key,
         settings.admin_password,
+        settings.resend_api_key,
     ]
     return [c for c in candidates if c and len(c) >= 4]
 
