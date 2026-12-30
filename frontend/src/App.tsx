@@ -4,7 +4,9 @@ import {
   login,
   resetKillSwitch,
   rollbackModel,
+  sendTestAlert,
   setAuthToken,
+  setBotExecutionMode,
   setBotLeverage,
   startBot,
   stopBot,
@@ -17,6 +19,7 @@ export default function App() {
   const [data, setData] = useState<OverviewResponse | null>(null);
   const [marketFilter, setMarketFilter] = useState<string>("all");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState<boolean>(false);
   const [username, setUsername] = useState<string>("admin");
   const [password, setPassword] = useState<string>("");
@@ -59,11 +62,34 @@ export default function App() {
     }
   }
 
-  async function runAction(fn: () => Promise<unknown>) {
+  async function runAction(fn: () => Promise<unknown>, okMsg?: string) {
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
       await fn();
+      if (okMsg) setNotice(okMsg);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestAlert() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await sendTestAlert();
+      if (res.delivered) {
+        setNotice(`Test alert delivered to ${res.recipient || "configured channel"} (id #${res.id}).`);
+      } else if (!res.email_configured) {
+        setNotice(`Test alert saved (id #${res.id}). Set RESEND_API_KEY and ALERT_EMAIL_TO to send emails.`);
+      } else {
+        setError(`Test alert failed: ${res.delivery_error || "unknown error"}`);
+      }
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -106,14 +132,14 @@ export default function App() {
   return (
     <div className="app-shell">
       <div className="demo-banner">
-        DEMO / PAPER ONLY — REAL MONEY PERMANENTLY DISABLED (1% Trade Risk · 3% Daily Limit · Isolated Max 3x)
+        DEMO / PAPER ONLY — REAL MONEY PERMANENTLY DISABLED (1% Trade Risk · 3% Total Open Risk · 3% Daily Limit · Isolated Max 3x)
       </div>
 
       <header className="topbar">
         <div>
-          <h1>BTCUSDT &amp; XAUUSD Algorithmic Trading Platform</h1>
+          <h1>BTCUSDT, XAUUSD &amp; Multi-Coin Futures Platform</h1>
           <p className="muted">
-            Separated USDT-M Futures (default), Spot (long-only), and MT5 Demo Gold (MQL5 EA)
+            Bots start STOPPED in Signal-Only mode. Auto-Demo blocked without an approved active model.
           </p>
         </div>
         <div className="topbar-controls">
@@ -123,6 +149,9 @@ export default function App() {
             <option value="spot">Spot (Long Only)</option>
             <option value="mt5_demo">MT5 Demo (XAUUSD)</option>
           </select>
+          <button className="secondary" onClick={() => void handleTestAlert()} disabled={busy}>
+            Send Test Alert
+          </button>
           <button onClick={() => void load()} disabled={busy}>
             Refresh
           </button>
@@ -139,6 +168,7 @@ export default function App() {
       </header>
 
       {error && <div className="error-box">{error}</div>}
+      {notice && <div className="card">{notice}</div>}
 
       {!data ? (
         <div className="card">Loading demo platform state...</div>
@@ -163,12 +193,12 @@ export default function App() {
             </div>
             <div className="card kpi">
               <span className="muted">Open Trades</span>
-              <strong>{data.summary.open_trades}</strong>
+              <strong>{data.summary.open_trades} / 5 max</strong>
             </div>
             <div className="card kpi">
-              <span className="muted">Fees / Funding Paid</span>
+              <span className="muted">Email Alerts (Resend)</span>
               <strong>
-                ${data.summary.total_fees.toFixed(2)} / ${data.summary.total_funding_paid.toFixed(2)}
+                {data.alert_email_configured ? data.alert_email_to : "Not configured"}
               </strong>
             </div>
           </section>
@@ -181,8 +211,10 @@ export default function App() {
                     <h3>{bot.symbol}</h3>
                     <span className="tag">{bot.market_type}</span>
                     <span className="tag">{bot.margin_mode}</span>
-                    <span className="tag">{bot.position_mode}</span>
                     <span className="tag">{bot.leverage}x</span>
+                    <span className="tag">
+                      {bot.execution_mode === "signal_only" ? "SIGNAL ONLY" : "AUTO DEMO"}
+                    </span>
                   </div>
                   <span
                     className={`status-pill ${
@@ -202,7 +234,14 @@ export default function App() {
                 </div>
 
                 <div className="bot-meta">
-                  <div>Active Model: <code>{bot.active_model_tag || "none"}</code></div>
+                  <div>
+                    Active Model: <code>{bot.active_model_tag || "none"}</code>{" "}
+                    {bot.active_model_tag && (
+                      <span className="tag">
+                        {bot.active_model_approved ? "approved" : "unapproved"}
+                      </span>
+                    )}
+                  </div>
                   {bot.kill_switch_reason && (
                     <div className="neg">Kill Reason: {bot.kill_switch_reason}</div>
                   )}
@@ -225,6 +264,26 @@ export default function App() {
                       Start Bot
                     </button>
                   )}
+
+                  <select
+                    aria-label={`Execution mode ${bot.symbol}`}
+                    value={bot.execution_mode}
+                    disabled={busy}
+                    onChange={(e) =>
+                      void runAction(() =>
+                        setBotExecutionMode(
+                          bot.symbol,
+                          bot.market_type,
+                          e.target.value as "signal_only" | "auto_demo"
+                        )
+                      )
+                    }
+                  >
+                    <option value="signal_only">Signal Only (Default)</option>
+                    <option value="auto_demo" disabled={!bot.active_model_approved}>
+                      Auto Demo (Approved Model Only)
+                    </option>
+                  </select>
 
                   {bot.market_type !== "spot" && (
                     <select
@@ -277,6 +336,56 @@ export default function App() {
           </section>
 
           <section className="card">
+            <h2>Multi-Coin Futures Scanner Signals (Top 30 Universe)</h2>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th>Gross Exp.</th>
+                    <th>Cost</th>
+                    <th>Net Edge</th>
+                    <th>Spread (bps)</th>
+                    <th>SL / TP</th>
+                    <th>Max Corr</th>
+                    <th>Action</th>
+                    <th>Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.scanner_signals.length === 0 ? (
+                    <tr>
+                      <td colSpan={10} className="muted">
+                        No scanner signals recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    data.scanner_signals.map((s) => (
+                      <tr key={s.id}>
+                        <td><strong>{s.symbol}</strong></td>
+                        <td>{s.side}</td>
+                        <td>{(s.expected_gross_return * 100).toFixed(2)}%</td>
+                        <td>{(s.estimated_cost * 100).toFixed(2)}%</td>
+                        <td className={s.expected_net_return > 0 ? "pos" : "neg"}>
+                          {(s.expected_net_return * 100).toFixed(2)}%
+                        </td>
+                        <td>{s.spread_bps.toFixed(2)}</td>
+                        <td>
+                          {s.stop_loss?.toFixed(2) ?? "-"} / {s.take_profit?.toFixed(2) ?? "-"}
+                        </td>
+                        <td>{s.correlation_max.toFixed(2)}</td>
+                        <td><span className="tag">{s.action_taken}</span></td>
+                        <td>{s.reason || "-"}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="card">
             <h2>Trades</h2>
             <div className="table-scroll">
               <table>
@@ -289,7 +398,7 @@ export default function App() {
                     <th>Qty</th>
                     <th>Entry</th>
                     <th>Exit</th>
-                    <th>Stop Loss</th>
+                    <th>SL / TP</th>
                     <th>Liq Px</th>
                     <th>Fee / Fund</th>
                     <th>PnL</th>
@@ -315,7 +424,9 @@ export default function App() {
                         <td>{t.qty.toFixed(4)}</td>
                         <td>{t.entry_price.toFixed(2)}</td>
                         <td>{t.exit_price !== null ? t.exit_price.toFixed(2) : "-"}</td>
-                        <td>{t.stop_loss.toFixed(2)}</td>
+                        <td>
+                          {t.stop_loss.toFixed(2)} / {t.take_profit !== null ? t.take_profit.toFixed(2) : "-"}
+                        </td>
                         <td>{t.liquidation_price !== null ? t.liquidation_price.toFixed(2) : "-"}</td>
                         <td>
                           ${t.fee.toFixed(2)} / ${t.funding_paid.toFixed(2)}
@@ -342,7 +453,7 @@ export default function App() {
                   <tr>
                     <th>Version</th>
                     <th>Symbol / Market</th>
-                    <th>Status</th>
+                    <th>Status / Auto</th>
                     <th>Honest Assessment / Decision</th>
                     <th>Action</th>
                   </tr>
@@ -359,7 +470,10 @@ export default function App() {
                       <tr key={m.id}>
                         <td><code>{m.version_tag}</code></td>
                         <td>{m.symbol} ({m.market_type})</td>
-                        <td><span className="tag">{m.status}</span></td>
+                        <td>
+                          <span className="tag">{m.status}</span>
+                          <span className="tag">{m.approved_for_auto ? "approved" : "unapproved"}</span>
+                        </td>
                         <td>
                           {m.decision_reason ||
                             String(m.baseline_comparison?.honest_assessment || "-")}
@@ -396,7 +510,8 @@ export default function App() {
                 <ul className="log-list">
                   {data.alerts.map((a) => (
                     <li key={a.id}>
-                      <span className="tag">{a.severity}</span> [{a.category}] {a.message}
+                      <span className="tag">{a.severity}</span> [{a.category}] {a.message}{" "}
+                      <span className="muted">({a.delivered ? "delivered" : a.delivery_error || "stored"})</span>
                     </li>
                   ))}
                 </ul>

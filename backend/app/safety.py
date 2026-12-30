@@ -30,7 +30,18 @@ SPOT_REQUIRED_MARGIN_MODE: str = "cash"
 
 # Risk caps (unchanged regardless of leverage).
 MAX_RISK_PER_TRADE_PCT: float = 0.01
+MAX_TOTAL_OPEN_RISK_PCT: float = 0.03
 MAX_DAILY_LOSS_PCT: float = 0.03
+MAX_OPEN_TRADES: int = 5
+MAX_OPEN_TRADES_PER_COIN: int = 1
+DEFAULT_MAX_CORRELATION: float = 0.75
+
+# Execution modes (signal_only is default; auto_demo requires an approved active model).
+EXECUTION_MODE_SIGNAL_ONLY: str = "signal_only"
+EXECUTION_MODE_AUTO_DEMO: str = "auto_demo"
+ALLOWED_EXECUTION_MODES: frozenset[str] = frozenset(
+    {EXECUTION_MODE_SIGNAL_ONLY, EXECUTION_MODE_AUTO_DEMO}
+)
 
 # Binance CCXT enable_demo_trading(True) allowlisted hosts ONLY.
 ALLOWED_BINANCE_DEMO_HOSTS: frozenset[str] = frozenset(
@@ -237,3 +248,20 @@ def assert_stop_before_liquidation(
             )
 
     return liq_price
+
+
+def assert_execution_mode_allowed(
+    execution_mode: str,
+    active_model_status: str | None = None,
+    active_model_approved_for_auto: bool = False,
+) -> None:
+    """Block auto_demo execution unless an active, approved model is attached."""
+    if execution_mode not in ALLOWED_EXECUTION_MODES:
+        raise SafetyViolationError(
+            f"Invalid execution_mode={execution_mode!r}. Allowed: {sorted(ALLOWED_EXECUTION_MODES)}"
+        )
+    if execution_mode == EXECUTION_MODE_AUTO_DEMO:
+        if active_model_status != "active" or not active_model_approved_for_auto:
+            raise SafetyViolationError(
+                "Auto demo trading is blocked: requires an active model with approved_for_auto=True."
+            )

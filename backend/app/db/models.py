@@ -107,6 +107,7 @@ class ModelVersion(Base):
     metrics_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     baseline_comparison_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="candidate")
+    approved_for_auto: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -147,6 +148,9 @@ class Trade(Base):
     entry_price: Mapped[float] = mapped_column(Float, nullable=False)
     exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     stop_loss: Mapped[float] = mapped_column(Float, nullable=False)
+    take_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_hold_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    risk_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.01)
     liquidation_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     fee: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     slippage: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -193,6 +197,10 @@ class BotState(Base):
         CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
         CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_bot_state_leverage_bounds"),
         CheckConstraint(
+            "execution_mode IN ('signal_only', 'auto_demo')",
+            name="ck_bot_state_execution_mode",
+        ),
+        CheckConstraint(
             "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3) "
             "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
             name="ck_bot_state_market_rules",
@@ -206,6 +214,7 @@ class BotState(Base):
     leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
     position_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="one_way")
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="signal_only")
     running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     kill_switch_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     kill_switch_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -281,4 +290,33 @@ class Mt5EaCommand(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class ScannerSignal(Base):
+    __tablename__ = "scanner_signals"
+    __table_args__ = (Index("ix_scanner_signals_created", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scan_batch_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    expected_gross_return: Mapped[float] = mapped_column(Float, nullable=False)
+    expected_net_return: Mapped[float] = mapped_column(Float, nullable=False)
+    estimated_cost: Mapped[float] = mapped_column(Float, nullable=False)
+    spread_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    funding_rate_8h: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    entry_price: Mapped[float] = mapped_column(Float, nullable=False)
+    stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    take_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_hold_bars: Mapped[int] = mapped_column(Integer, nullable=False, default=12)
+    correlation_max: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    action_taken: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    model_version_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("model_versions.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
     )

@@ -237,6 +237,7 @@ def retrain_and_maybe_promote(
         metrics_json=cand_holdout_metrics,
         baseline_comparison_json=comparison,
         status="active" if promote else "rejected",
+        approved_for_auto=bool(promote),
         decision_reason=reason,
         promoted_at=now if promote else None,
     )

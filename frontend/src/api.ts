@@ -4,11 +4,13 @@ export interface BotItem {
   leverage: number;
   margin_mode: string;
   position_mode: string;
+  execution_mode: "signal_only" | "auto_demo";
   running: boolean;
   kill_switch_triggered: boolean;
   kill_switch_reason: string | null;
   active_model_id: number | null;
   active_model_tag: string | null;
+  active_model_approved: boolean;
   day_start_equity: number | null;
   updated_at: string | null;
 }
@@ -25,6 +27,7 @@ export interface TradeItem {
   entry_price: number;
   exit_price: number | null;
   stop_loss: number;
+  take_profit: number | null;
   liquidation_price: number | null;
   stop_order_id: string | null;
   fee: number;
@@ -38,6 +41,27 @@ export interface TradeItem {
   model_version_id: number | null;
   opened_at: string | null;
   closed_at: string | null;
+}
+
+export interface ScannerSignalItem {
+  id: number;
+  scan_batch_id: string;
+  symbol: string;
+  market_type: string;
+  side: string;
+  expected_gross_return: number;
+  expected_net_return: number;
+  estimated_cost: number;
+  spread_bps: number;
+  funding_rate_8h: number;
+  entry_price: number;
+  stop_loss: number | null;
+  take_profit: number | null;
+  max_hold_bars: number;
+  correlation_max: number;
+  action_taken: string;
+  reason: string | null;
+  created_at: string | null;
 }
 
 export interface EquityPoint {
@@ -57,6 +81,7 @@ export interface ModelItem {
   timeframe: string;
   version_tag: string;
   status: string;
+  approved_for_auto: boolean;
   decision_reason: string | null;
   metrics: Record<string, unknown>;
   baseline_comparison: Record<string, unknown>;
@@ -68,6 +93,8 @@ export interface OverviewResponse {
   mode: string;
   real_money_enabled: boolean;
   futures_max_leverage: number;
+  alert_email_configured: boolean;
+  alert_email_to: string | null;
   summary: {
     realized_pnl: number;
     open_trades: number;
@@ -79,6 +106,7 @@ export interface OverviewResponse {
   };
   bots: BotItem[];
   trades: TradeItem[];
+  scanner_signals: ScannerSignalItem[];
   equity_curve: EquityPoint[];
   models: ModelItem[];
   data_quality: Array<{
@@ -97,6 +125,7 @@ export interface OverviewResponse {
     category: string;
     message: string;
     delivered: boolean;
+    delivery_error: string | null;
     created_at: string | null;
   }>;
   logs: Array<{
@@ -109,6 +138,7 @@ export interface OverviewResponse {
 }
 
 const TOKEN_KEY = "demo_trading_jwt";
+const API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL || "").replace(/\/+$/, "");
 
 export function getAuthToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -131,7 +161,7 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if (token) {
     headers["Authorization"] = `Bearer ${token}`;
   }
-  const resp = await fetch(path, { ...init, headers });
+  const resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (resp.status === 401) {
     throw new Error("AUTH_REQUIRED");
   }
@@ -156,6 +186,16 @@ export function fetchOverview(marketType?: string): Promise<OverviewResponse> {
   return apiRequest<OverviewResponse>(`/api/dashboard/overview${qs}`);
 }
 
+export function sendTestAlert(): Promise<{
+  id: number;
+  delivered: boolean;
+  delivery_error: string | null;
+  email_configured: boolean;
+  recipient: string | null;
+}> {
+  return apiRequest("/api/alerts/test", { method: "POST" });
+}
+
 export function startBot(symbol: string, marketType: string): Promise<unknown> {
   return apiRequest(`/api/bots/${symbol}/${marketType}/start`, { method: "POST" });
 }
@@ -168,6 +208,17 @@ export function setBotLeverage(symbol: string, marketType: string, leverage: num
   return apiRequest(`/api/bots/${symbol}/${marketType}/leverage`, {
     method: "POST",
     body: JSON.stringify({ leverage }),
+  });
+}
+
+export function setBotExecutionMode(
+  symbol: string,
+  marketType: string,
+  executionMode: "signal_only" | "auto_demo"
+): Promise<unknown> {
+  return apiRequest(`/api/bots/${symbol}/${marketType}/execution-mode`, {
+    method: "POST",
+    body: JSON.stringify({ execution_mode: executionMode }),
   });
 }
 

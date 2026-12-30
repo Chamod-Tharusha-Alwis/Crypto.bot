@@ -1,4 +1,5 @@
-"""Module 7: Dashboard overview, bot Start/Stop, Kill Switch, leverage, and model rollback API."""
+"""Module 7 & 8: Dashboard overview, Start/Stop, Kill Switch, signal-only/auto-demo gate,
+leverage locks, model rollback, Resend test-alert endpoint, and multi-coin scanner API."""
 
 from __future__ import annotations
 
@@ -9,12 +10,23 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Alert, BotState, DataQualityLog, EquitySnapshot, ModelVersion, SystemLog, Trade
+from app.config import get_settings
+from app.db.models import (
+    Alert,
+    BotState,
+    DataQualityLog,
+    EquitySnapshot,
+    ModelVersion,
+    ScannerSignal,
+    SystemLog,
+    Trade,
+)
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log
 from app.retraining.service import rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
 from app.safety import (
+    EXECUTION_MODE_AUTO_DEMO,
     FUTURES_MAX_LEVERAGE,
     LOCKED_TRADING_MODE,
     MARKET_TYPE_FUTURES,
@@ -22,13 +34,17 @@ from app.safety import (
     MARKET_TYPE_SPOT,
     REAL_MONEY_ENABLED,
     SafetyViolationError,
+    assert_execution_mode_allowed,
     assert_market_config,
 )
+from app.scanner.service import SCANNER_BOT_SYMBOL
+from app.scanner.universe import fetch_top_usdtm_perpetuals
 
 DEFAULT_BOTS: tuple[tuple[str, str, int], ...] = (
     ("BTCUSDT", MARKET_TYPE_FUTURES, 2),
     ("BTCUSDT", MARKET_TYPE_SPOT, 1),
     ("XAUUSD", MARKET_TYPE_MT5_DEMO, 2),
+    (SCANNER_BOT_SYMBOL, MARKET_TYPE_FUTURES, 2),
 )
 
 
@@ -40,8 +56,23 @@ class LeverageUpdateRequest(BaseModel):
     leverage: int
 
 
+class ExecutionModeUpdateRequest(BaseModel):
+    execution_mode: str = Field(pattern="^(signal_only|auto_demo)$")
+
+
 class RollbackRequest(BaseModel):
     target_model_id: int | None = None
+
+
+def _verify_auto_model_approval(db: Session, state: BotState, target_mode: str) -> None:
+    active_model = db.get(ModelVersion, state.active_model_id) if state.active_model_id else None
+    assert_execution_mode_allowed(
+        execution_mode=target_mode,
+        active_model_status=active_model.status if active_model else None,
+        active_model_approved_for_auto=bool(active_model.approved_for_auto)
+        if active_model
+        else False,
+    )
 
 
 def build_dashboard_router(
@@ -57,20 +88,19 @@ def build_dashboard_router(
         market_type: str | None = Query(default=None),
         db: Session = Depends(db_dep),
     ) -> dict[str, object]:
-        # Ensure default separated bots exist so dashboard is immediately actionable.
+        settings = get_settings()
+        # Ensure default separated bots exist (all start STOPPED and in signal_only mode).
         for sym, mtype, lev in DEFAULT_BOTS:
             get_or_create_bot_state(db, sym, mtype, leverage=lev)
 
         bots = list(db.scalars(select(BotState).order_by(BotState.symbol, BotState.market_type)).all())
-        model_map = {
-            m.id: m
-            for m in db.scalars(select(ModelVersion)).all()
-        }
+        model_map = {m.id: m for m in db.scalars(select(ModelVersion)).all()}
 
         trade_stmt = select(Trade).order_by(Trade.opened_at.desc()).limit(100)
         eq_stmt = select(EquitySnapshot).order_by(EquitySnapshot.timestamp.asc()).limit(500)
         model_stmt = select(ModelVersion).order_by(ModelVersion.created_at.desc()).limit(50)
         dq_stmt = select(DataQualityLog).order_by(DataQualityLog.checked_at.desc()).limit(30)
+        sig_stmt = select(ScannerSignal).order_by(ScannerSignal.created_at.desc()).limit(50)
 
         if symbol:
             sym_u = symbol.upper().strip()
@@ -78,16 +108,19 @@ def build_dashboard_router(
             eq_stmt = eq_stmt.where(EquitySnapshot.symbol == sym_u)
             model_stmt = model_stmt.where(ModelVersion.symbol == sym_u)
             dq_stmt = dq_stmt.where(DataQualityLog.symbol == sym_u)
+            sig_stmt = sig_stmt.where(ScannerSignal.symbol == sym_u)
         if market_type:
             trade_stmt = trade_stmt.where(Trade.market_type == market_type)
             eq_stmt = eq_stmt.where(EquitySnapshot.market_type == market_type)
             model_stmt = model_stmt.where(ModelVersion.market_type == market_type)
             dq_stmt = dq_stmt.where(DataQualityLog.market_type == market_type)
+            sig_stmt = sig_stmt.where(ScannerSignal.market_type == market_type)
 
         trades = list(db.scalars(trade_stmt).all())
         equity_snaps = list(db.scalars(eq_stmt).all())
         models = list(db.scalars(model_stmt).all())
         dq_logs = list(db.scalars(dq_stmt).all())
+        scanner_signals = list(db.scalars(sig_stmt).all())
         alerts = list(db.scalars(select(Alert).order_by(Alert.created_at.desc()).limit(30)).all())
         sys_logs = list(
             db.scalars(select(SystemLog).order_by(SystemLog.created_at.desc()).limit(40)).all()
@@ -105,6 +138,8 @@ def build_dashboard_router(
             "mode": LOCKED_TRADING_MODE,
             "real_money_enabled": REAL_MONEY_ENABLED,
             "futures_max_leverage": FUTURES_MAX_LEVERAGE,
+            "alert_email_configured": bool(settings.resend_api_key and settings.alert_email_to),
+            "alert_email_to": settings.alert_email_to or None,
             "summary": {
                 "realized_pnl": round(realized_pnl, 4),
                 "open_trades": sum(1 for t in trades if t.status == "open"),
@@ -121,6 +156,7 @@ def build_dashboard_router(
                     "leverage": b.leverage,
                     "margin_mode": b.margin_mode,
                     "position_mode": b.position_mode,
+                    "execution_mode": b.execution_mode,
                     "running": b.running,
                     "kill_switch_triggered": b.kill_switch_triggered,
                     "kill_switch_reason": b.kill_switch_reason,
@@ -128,6 +164,9 @@ def build_dashboard_router(
                     "active_model_tag": model_map[b.active_model_id].version_tag
                     if b.active_model_id in model_map
                     else None,
+                    "active_model_approved": bool(model_map[b.active_model_id].approved_for_auto)
+                    if b.active_model_id in model_map
+                    else False,
                     "day_start_equity": b.day_start_equity,
                     "updated_at": b.updated_at.isoformat() if b.updated_at else None,
                 }
@@ -146,6 +185,7 @@ def build_dashboard_router(
                     "entry_price": t.entry_price,
                     "exit_price": t.exit_price,
                     "stop_loss": t.stop_loss,
+                    "take_profit": t.take_profit,
                     "liquidation_price": t.liquidation_price,
                     "stop_order_id": t.stop_order_id,
                     "fee": t.fee,
@@ -161,6 +201,29 @@ def build_dashboard_router(
                     "closed_at": t.closed_at.isoformat() if t.closed_at else None,
                 }
                 for t in trades
+            ],
+            "scanner_signals": [
+                {
+                    "id": s.id,
+                    "scan_batch_id": s.scan_batch_id,
+                    "symbol": s.symbol,
+                    "market_type": s.market_type,
+                    "side": s.side,
+                    "expected_gross_return": s.expected_gross_return,
+                    "expected_net_return": s.expected_net_return,
+                    "estimated_cost": s.estimated_cost,
+                    "spread_bps": s.spread_bps,
+                    "funding_rate_8h": s.funding_rate_8h,
+                    "entry_price": s.entry_price,
+                    "stop_loss": s.stop_loss,
+                    "take_profit": s.take_profit,
+                    "max_hold_bars": s.max_hold_bars,
+                    "correlation_max": s.correlation_max,
+                    "action_taken": s.action_taken,
+                    "reason": s.reason,
+                    "created_at": s.created_at.isoformat() if s.created_at else None,
+                }
+                for s in scanner_signals
             ],
             "equity_curve": [
                 {
@@ -182,6 +245,7 @@ def build_dashboard_router(
                     "timeframe": m.timeframe,
                     "version_tag": m.version_tag,
                     "status": m.status,
+                    "approved_for_auto": m.approved_for_auto,
                     "decision_reason": m.decision_reason,
                     "metrics": m.metrics_json,
                     "baseline_comparison": m.baseline_comparison_json,
@@ -210,6 +274,7 @@ def build_dashboard_router(
                     "category": a.category,
                     "message": a.message,
                     "delivered": a.delivered,
+                    "delivery_error": a.delivery_error,
                     "created_at": a.created_at.isoformat() if a.created_at else None,
                 }
                 for a in alerts
@@ -226,12 +291,95 @@ def build_dashboard_router(
             ],
         }
 
+    @router.post("/alerts/test")
+    def send_test_alert(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Trigger a test alert via Resend HTTPS Email API (and optional webhook)."""
+        settings = get_settings()
+        alert = dispatch_alert(
+            db,
+            severity="INFO",
+            category="test_alert",
+            message=(
+                "Test alert triggered from the DEMO-ONLY Algorithmic Trading Platform dashboard. "
+                "Real-money execution is permanently disabled."
+            ),
+        )
+        record_system_log(
+            db,
+            "INFO",
+            "alerts",
+            f"Test alert dispatched (delivered={alert.delivered})",
+        )
+        return {
+            "id": alert.id,
+            "delivered": alert.delivered,
+            "delivery_error": alert.delivery_error,
+            "email_configured": bool(settings.resend_api_key and settings.alert_email_to),
+            "recipient": settings.alert_email_to or None,
+        }
+
+    @router.get("/scanner/universe")
+    def get_scanner_universe(
+        top_n: int = Query(default=30, ge=1, le=50),
+        min_listing_age_days: int = Query(default=90, ge=1, le=1000),
+        max_spread_bps: float = Query(default=10.0, gt=0.0, le=100.0),
+    ) -> dict[str, object]:
+        """Fetch live filtered Top-N USDT-M perpetual universe from demo-fapi.binance.com."""
+        coins = fetch_top_usdtm_perpetuals(
+            top_n=top_n,
+            min_listing_age_days=min_listing_age_days,
+            max_spread_bps=max_spread_bps,
+        )
+        return {
+            "count": len(coins),
+            "coins": [
+                {
+                    "symbol": c.symbol,
+                    "quote_volume_24h": round(c.quote_volume_24h, 2),
+                    "spread_bps": round(c.spread_bps, 4),
+                    "funding_rate_8h": c.funding_rate_8h,
+                    "onboard_date_utc": c.onboard_date_utc.isoformat(),
+                    "last_price": c.last_price,
+                }
+                for c in coins
+            ],
+        }
+
+    @router.post("/bots/{symbol}/{market_type}/execution-mode")
+    def update_execution_mode(
+        symbol: str,
+        market_type: str,
+        body: ExecutionModeUpdateRequest,
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        try:
+            state = get_or_create_bot_state(db, symbol, market_type)
+            _verify_auto_model_approval(db, state, body.execution_mode)
+        except SafetyViolationError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+        state.execution_mode = body.execution_mode
+        state.updated_at = datetime.now(timezone.utc)
+        db.commit()
+        record_system_log(
+            db,
+            "WARNING" if body.execution_mode == EXECUTION_MODE_AUTO_DEMO else "INFO",
+            "dashboard",
+            f"Execution mode for {state.symbol}/{state.market_type} set to {state.execution_mode}",
+        )
+        return {
+            "symbol": state.symbol,
+            "market_type": state.market_type,
+            "execution_mode": state.execution_mode,
+        }
+
     @router.post("/bots/{symbol}/{market_type}/start")
     def start_bot(symbol: str, market_type: str, db: Session = Depends(db_dep)) -> dict[str, object]:
         try:
             state = get_or_create_bot_state(db, symbol, market_type)
+            _verify_auto_model_approval(db, state, state.execution_mode)
         except SafetyViolationError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
         if state.kill_switch_triggered:
             raise HTTPException(
@@ -241,7 +389,12 @@ def build_dashboard_router(
         state.running = True
         state.updated_at = datetime.now(timezone.utc)
         db.commit()
-        return {"symbol": state.symbol, "market_type": state.market_type, "running": True}
+        return {
+            "symbol": state.symbol,
+            "market_type": state.market_type,
+            "execution_mode": state.execution_mode,
+            "running": True,
+        }
 
     @router.post("/bots/{symbol}/{market_type}/stop")
     def stop_bot(symbol: str, market_type: str, db: Session = Depends(db_dep)) -> dict[str, object]:
@@ -264,7 +417,9 @@ def build_dashboard_router(
     ) -> dict[str, object]:
         try:
             state = get_or_create_bot_state(db, symbol, market_type)
-            assert_market_config(state.market_type, body.leverage, state.margin_mode, state.position_mode)
+            assert_market_config(
+                state.market_type, body.leverage, state.margin_mode, state.position_mode
+            )
         except SafetyViolationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 

@@ -123,7 +123,9 @@ def test_dashboard_overview_controls_leverage_and_rollback(
             body = r.json()
             assert body["mode"] == "paper_demo"
             assert body["real_money_enabled"] is False
-            assert len(body["bots"]) == 3
+            assert len(body["bots"]) == 4
+            assert all(b["running"] is False for b in body["bots"])
+            assert all(b["execution_mode"] == "signal_only" for b in body["bots"])
             assert body["summary"]["realized_pnl"] == 94.0
             assert len(body["trades"]) == 1
             assert len(body["equity_curve"]) == 1
