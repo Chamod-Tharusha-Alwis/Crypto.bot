@@ -33,6 +33,7 @@ TRADING_PRESETS: dict[str, dict[str, Any]] = {
         "preset_name": "conservative",
         "label": "Conservative (Default)",
         "description": "Tight 1x–3x leverage, 0.5% risk/trade, 2% daily & open risk, high AI confidence bar.",
+        "simulated_capital_usdt": 100.0,
         "min_leverage": 1,
         "max_leverage": 3,
         "risk_per_trade_pct": 0.005,
@@ -52,6 +53,7 @@ TRADING_PRESETS: dict[str, dict[str, Any]] = {
         "preset_name": "balanced",
         "label": "Balanced",
         "description": "Moderate 1x–5x leverage, 0.75% risk/trade, 2.5% daily & open risk, up to 4 open trades.",
+        "simulated_capital_usdt": 100.0,
         "min_leverage": 1,
         "max_leverage": 5,
         "risk_per_trade_pct": 0.0075,
@@ -71,6 +73,7 @@ TRADING_PRESETS: dict[str, dict[str, Any]] = {
         "preset_name": "aggressive",
         "label": "Aggressive",
         "description": "Dynamic 2x–10x range (still skipped if safe leverage < 2x), full 1% risk/trade, 3% daily/open caps.",
+        "simulated_capital_usdt": 100.0,
         "min_leverage": 2,
         "max_leverage": 10,
         "risk_per_trade_pct": 0.01,
@@ -207,8 +210,15 @@ def validate_trading_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
     if not (1 <= hold_bars <= 168):
         raise SafetyViolationError(f"max_hold_bars ({hold_bars}) must be between 1 and 168.")
 
+    sim_cap = float(raw.get("simulated_capital_usdt", 100.0))
+    if not (10.0 <= sim_cap <= 1_000_000.0):
+        raise SafetyViolationError(
+            f"simulated_capital_usdt ({sim_cap}) must be between $10 and $1,000,000."
+        )
+
     return {
         "preset_name": preset,
+        "simulated_capital_usdt": round(sim_cap, 2),
         "min_leverage": min_lev,
         "max_leverage": max_lev,
         "risk_per_trade_pct": round(risk_pct, 6),
@@ -229,6 +239,7 @@ def validate_trading_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
 def serialize_trading_settings(row: TradingSettings) -> dict[str, Any]:
     return {
         "preset_name": row.preset_name,
+        "simulated_capital_usdt": float(getattr(row, "simulated_capital_usdt", 100.0) or 100.0),
         "min_leverage": row.min_leverage,
         "max_leverage": row.max_leverage,
         "risk_per_trade_pct": row.risk_per_trade_pct,
@@ -260,6 +271,7 @@ def get_or_create_trading_settings(session: Session) -> TradingSettings:
     row = TradingSettings(
         id=1,
         preset_name="conservative",
+        simulated_capital_usdt=default["simulated_capital_usdt"],
         min_leverage=default["min_leverage"],
         max_leverage=default["max_leverage"],
         risk_per_trade_pct=default["risk_per_trade_pct"],
@@ -333,6 +345,7 @@ def update_trading_settings(
     now = datetime.now(timezone.utc)
 
     row.preset_name = clean["preset_name"]
+    row.simulated_capital_usdt = clean["simulated_capital_usdt"]
     row.min_leverage = clean["min_leverage"]
     row.max_leverage = clean["max_leverage"]
     row.risk_per_trade_pct = clean["risk_per_trade_pct"]

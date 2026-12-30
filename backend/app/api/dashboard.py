@@ -40,6 +40,13 @@ from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log, redact_text
 from app.retraining.service import retrain_and_maybe_promote, rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
+from app.risk.real_account import (
+    disable_real_account,
+    enable_real_account,
+    evaluate_real_account_eligibility,
+    reset_real_kill_switch,
+    trigger_real_kill_switch,
+)
 from app.risk.trading_settings import (
     HARD_SAFETY_LIMITS,
     TRADING_PRESETS,
@@ -101,10 +108,15 @@ class RunAiScanRequest(BaseModel):
     collect_candles: bool = Field(default=True)
     shortlist_n: int = Field(default=40, ge=5, le=60)
     candle_limit: int = Field(default=60, ge=20, le=300)
+    timeframe: str = Field(default="30m")
 
 
 class ExecutionModeUpdateRequest(BaseModel):
-    execution_mode: str = Field(pattern="^(signal_only|auto_demo)$")
+    execution_mode: str = Field(pattern="^(signal_only|experimental_demo_auto|auto_demo)$")
+
+
+class RealAccountEnableRequest(BaseModel):
+    confirm_phrase: str = Field(min_length=1, max_length=128)
 
 
 class RollbackRequest(BaseModel):
@@ -126,6 +138,7 @@ class TrainNowRequest(BaseModel):
 
 class TradingSettingsUpdateRequest(BaseModel):
     preset_name: str = Field(default="custom")
+    simulated_capital_usdt: float = Field(default=100.0, ge=10.0, le=1_000_000.0)
     min_leverage: int = Field(ge=1, le=20)
     max_leverage: int = Field(ge=1, le=20)
     risk_per_trade_pct: float = Field(gt=0.0, le=0.01)
@@ -163,6 +176,7 @@ def _verify_auto_model_approval(db: Session, state: BotState, target_mode: str) 
         active_model_approved_for_auto=bool(active_model.approved_for_auto)
         if active_model
         else False,
+        account_env=state.account_env,
     )
 
 
@@ -592,7 +606,55 @@ def build_dashboard_router(
             collect_candles=body.collect_candles,
             shortlist_n=body.shortlist_n,
             candle_limit=body.candle_limit,
+            timeframe=body.timeframe,
         )
+
+    @router.get("/real-account/status")
+    def api_get_real_account_status(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Return Real Account (OFF by default) 6-point eligibility gate status & hard caps."""
+        return evaluate_real_account_eligibility(db)
+
+    @router.post("/real-account/enable")
+    def api_enable_real_account(
+        body: RealAccountEnableRequest,
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Enable Real Account ONLY if all 6 mandatory gates pass & confirmation phrase matches."""
+        try:
+            return enable_real_account(
+                db,
+                confirm_phrase=body.confirm_phrase,
+                confirmed_by=get_settings().admin_username or "admin",
+            )
+        except SafetyViolationError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.post("/real-account/disable")
+    def api_disable_real_account(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Immediately disable Real Account."""
+        return disable_real_account(db, actor=get_settings().admin_username or "admin")
+
+    @router.post("/real-account/kill-switch")
+    def api_real_kill_switch(
+        body: KillSwitchRequest = KillSwitchRequest(reason="manual_real_kill_switch"),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        state = trigger_real_kill_switch(
+            db, reason=body.reason, actor=get_settings().admin_username or "admin"
+        )
+        return {
+            "enabled": state.enabled,
+            "kill_switch_triggered": state.kill_switch_triggered,
+            "kill_switch_reason": state.kill_switch_reason,
+        }
+
+    @router.post("/real-account/kill-switch/reset")
+    def api_reset_real_kill_switch(db: Session = Depends(db_dep)) -> dict[str, object]:
+        state = reset_real_kill_switch(db, actor=get_settings().admin_username or "admin")
+        return {
+            "enabled": state.enabled,
+            "kill_switch_triggered": state.kill_switch_triggered,
+        }
 
     @router.get("/settings/trading")
     def api_get_trading_settings(db: Session = Depends(db_dep)) -> dict[str, object]:

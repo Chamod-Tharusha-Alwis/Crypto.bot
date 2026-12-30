@@ -59,7 +59,9 @@ from app.risk.engine import (
     get_or_create_bot_state,
 )
 from app.safety import (
+    ACCOUNT_ENV_DEMO,
     EXECUTION_MODE_AUTO_DEMO,
+    EXECUTION_MODE_EXPERIMENTAL_DEMO_AUTO,
     EXECUTION_MODE_SIGNAL_ONLY,
     FUTURES_MAX_LEVERAGE,
     MARKET_TYPE_FUTURES,
@@ -586,7 +588,27 @@ def train_universal_cross_coin_model(
             ModelVersion.status == "active",
         )
     )
-    status_val = "active" if (approved or prev_active is None) else "rejected"
+    # Daily retraining replacement gate: replace active model ONLY if challenger is strictly better
+    # on unseen OOS data after all costs (or if no active model exists yet).
+    beats_prev = True
+    if prev_active is not None:
+        prev_ret = float((prev_active.metrics_json or {}).get("total_return_pct", -999.0))
+        prev_sharpe = float((prev_active.metrics_json or {}).get("sharpe", -999.0))
+        beats_prev = (
+            m_stats["total_return_pct"] > prev_ret and m_stats["sharpe"] > prev_sharpe
+        )
+        if not beats_prev:
+            assessment = (
+                f"CHALLENGER REJECTED (kept {prev_active.version_tag}): new OOS net="
+                f"{m_stats['total_return_pct']:.2%}/Sharpe={m_stats['sharpe']:.2f} did not beat "
+                f"active {prev_ret:.2%}/{prev_sharpe:.2f} after all costs."
+            )
+            baseline_json["honest_assessment"] = assessment
+            baseline_json["beats_active_model"] = False
+        else:
+            baseline_json["beats_active_model"] = True
+
+    status_val = "active" if ((approved and beats_prev) or prev_active is None) else "rejected"
     if status_val == "active" and prev_active is not None:
         prev_active.status = "archived"
 
@@ -627,20 +649,34 @@ def train_universal_cross_coin_model(
     return mv
 
 
+# Conservative Binance USDT-M minimum order notional estimates (used when live exchangeInfo filter not supplied)
+DEFAULT_MIN_NOTIONAL_BY_SYMBOL: dict[str, float] = {
+    "BTCUSDT": 100.0,
+    "ETHUSDT": 20.0,
+}
+DEFAULT_ALTCOIN_MIN_NOTIONAL: float = 5.0
+
+
 def run_all_market_ai_scan(
     session: Session,
     collect_candles: bool = True,
     shortlist_n: int = 40,
     candle_limit: int = 60,
     min_edge_pct: float | None = None,
+    timeframe: str = "1h",
     now_utc: datetime | None = None,
     news_fetcher=None,
     executor_factory=None,
-    account_equity: float = 10_000.0,
+    account_equity: float | None = None,
+    min_notional_by_symbol: dict[str, float] | None = None,
     http_client: httpx.Client | None = None,
     screened_override: tuple[list[ScreenedCoin], list[ScreenedCoin]] | None = None,
 ) -> dict[str, Any]:
-    """Run full two-stage ALL-COIN AI scan + dynamic per-coin auto-leverage + TradingSettings."""
+    """Run full two-stage ALL-COIN AI scan + dynamic per-coin auto-leverage + TradingSettings.
+
+    Supports both `30m` (v1.0 Auto Run) and `1h` closed candles, `$100` simulated demo capital
+    with strict min-order risk-skip protection, and `experimental_demo_auto` (DEMO ONLY).
+    """
     assert_paper_demo_mode(get_settings().trading_mode)
     now = now_utc or datetime.now(timezone.utc)
     bot = get_or_create_bot_state(
@@ -648,6 +684,11 @@ def run_all_market_ai_scan(
     )
     ts_row = get_or_create_trading_settings(session)
     ts_dict = serialize_trading_settings(ts_row)
+    eff_equity_base = (
+        float(account_equity)
+        if account_equity is not None
+        else float(getattr(ts_row, "simulated_capital_usdt", 100.0) or 100.0)
+    )
     eff_min_edge = (
         float(min_edge_pct)
         if min_edge_pct is not None
@@ -673,6 +714,7 @@ def run_all_market_ai_scan(
     open_trades = list(
         session.scalars(
             select(Trade).where(
+                Trade.account_env == ACCOUNT_ENV_DEMO,
                 Trade.market_type == MARKET_TYPE_FUTURES,
                 Trade.status == "open",
             )
@@ -682,7 +724,7 @@ def run_all_market_ai_scan(
     shortlist_syms = [c.symbol for c in shortlist]
     symbols_to_sync = list(dict.fromkeys(["BTCUSDT"] + shortlist_syms + sorted(open_syms)))
 
-    # 2. Collect closed 1h UTC candles for shortlisted coins + open positions
+    # 2. Collect closed UTC candles (30m or 1h) for shortlisted coins + open positions
     candles_inserted = 0
     sync_errors: list[str] = []
     if collect_candles:
@@ -692,10 +734,10 @@ def run_all_market_ai_scan(
             for sym in symbols_to_sync:
                 try:
                     raw = fetch_binance_klines(
-                        sym, MARKET_TYPE_FUTURES, "1h", limit=candle_limit, client=client
+                        sym, MARKET_TYPE_FUTURES, timeframe, limit=candle_limit, client=client
                     )
                     rep = ingest_candles(
-                        session, raw, sym, MARKET_TYPE_FUTURES, "1h", "binance_demo_futures", now_utc=now
+                        session, raw, sym, MARKET_TYPE_FUTURES, timeframe, "binance_demo_futures", now_utc=now
                     )
                     candles_inserted += rep.rows_inserted
                 except Exception as exc:
@@ -705,7 +747,9 @@ def run_all_market_ai_scan(
                 client.close()
 
     # 3. Market Safety Filter evaluation
-    btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, "1h")
+    btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, timeframe)
+    if btc_df.empty and timeframe != "1h":
+        btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, "1h")
     latest_btc_close = (
         pd.Timestamp(btc_df["close_time"].iloc[-1]).to_pydatetime() if not btc_df.empty else None
     )
@@ -756,7 +800,9 @@ def run_all_market_ai_scan(
     scored_rows: list[dict[str, Any]] = []
 
     for coin in shortlist:
-        df = load_candles_df(session, coin.symbol, MARKET_TYPE_FUTURES, "1h")
+        df = load_candles_df(session, coin.symbol, MARKET_TYPE_FUTURES, timeframe)
+        if len(df) < 60 and timeframe != "1h":
+            df = load_candles_df(session, coin.symbol, MARKET_TYPE_FUTURES, "1h")
         if len(df) < 60:
             continue
         fr_df = load_funding_rates_df(session, coin.symbol)
@@ -808,10 +854,22 @@ def run_all_market_ai_scan(
         )
 
         # Size strictly from user risk_per_trade_pct (<= 1%) FIRST — leverage NEVER increases dollar risk!
-        effective_equity = account_equity * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0)
+        effective_equity = eff_equity_base * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0)
         risk_dollars = effective_equity * eff_risk_pct
         qty_by_risk = risk_dollars / max(sl_dist, 1e-9)
         planned_notional = qty_by_risk * close_px
+
+        # Min-order risk limit check ($100 simulated capital protection!):
+        # If the smallest legal exchange order on this coin would risk MORE than `risk_dollars`, SKIP!
+        coin_min_notional = (
+            min_notional_by_symbol.get(coin.symbol)
+            if (min_notional_by_symbol and coin.symbol in min_notional_by_symbol)
+            else DEFAULT_MIN_NOTIONAL_BY_SYMBOL.get(coin.symbol, DEFAULT_ALTCOIN_MIN_NOTIONAL)
+        )
+        min_order_risk_dollars = coin_min_notional * sl_dist_pct
+        min_order_breaks_risk = (
+            planned_notional < coin_min_notional or min_order_risk_dollars > risk_dollars + 1e-9
+        )
 
         # Dynamic per-coin leverage selection within user's [min_leverage, max_leverage] range
         bracket = bracket_cache.get_bracket(coin.symbol, notional_usdt=planned_notional)
@@ -848,6 +906,10 @@ def run_all_market_ai_scan(
                 "bar_close_dt": bar_close_dt,
                 "lev": lev_res,
                 "bracket": bracket,
+                "coin_min_notional": coin_min_notional,
+                "min_order_risk_dollars": min_order_risk_dollars,
+                "risk_dollars": risk_dollars,
+                "min_order_breaks_risk": min_order_breaks_risk,
             }
         )
 
@@ -866,10 +928,14 @@ def run_all_market_ai_scan(
         )
         for t in open_trades
     ]
-    day_start = bot.day_start_equity if bot.day_start_equity else account_equity
+    day_start = bot.day_start_equity if bot.day_start_equity else eff_equity_base
     persisted_signals: list[dict[str, Any]] = []
     executed_trades: list[int] = []
 
+    experimental_demo_allowed = (
+        bot.account_env == ACCOUNT_ENV_DEMO
+        and bot.execution_mode == EXECUTION_MODE_EXPERIMENTAL_DEMO_AUTO
+    )
     auto_model_approved = False
     if bot.execution_mode == EXECUTION_MODE_AUTO_DEMO and active_model is not None:
         try:
@@ -877,10 +943,12 @@ def run_all_market_ai_scan(
                 execution_mode=EXECUTION_MODE_AUTO_DEMO,
                 active_model_status=active_model.status,
                 active_model_approved_for_auto=bool(active_model.approved_for_auto),
+                account_env=bot.account_env,
             )
             auto_model_approved = True
         except SafetyViolationError:
             auto_model_approved = False
+    can_auto_execute = experimental_demo_allowed or auto_model_approved
 
     for item in scored_rows:
         sym = item["symbol"]
@@ -914,6 +982,13 @@ def run_all_market_ai_scan(
         elif lev_res.skipped_below_min_leverage:
             action = "skipped_safe_leverage_below_min"
             reason = lev_res.skip_reason or "Safe leverage below user min_leverage."
+        elif item["min_order_breaks_risk"]:
+            action = "skipped_min_order_breaks_risk_limit"
+            reason = (
+                f"Skipped: {sym} min order (${item['coin_min_notional']:.0f}) risks "
+                f"${item['min_order_risk_dollars']:.2f} > max allowed ${item['risk_dollars']:.2f} "
+                f"on ${eff_equity_base:.0f} capital."
+            )
         elif safety_decision.decision == DECISION_PAUSE:
             action = "paused_by_safety_filter"
             reason = f"Paused by Market Safety Filter: {'; '.join(safety_decision.reasons)}"
@@ -931,7 +1006,7 @@ def run_all_market_ai_scan(
                 entry_price=item["entry_price"],
                 stop_loss=item["stop_loss"],
                 take_profit=item["take_profit"],
-                equity=account_equity * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0),
+                equity=eff_equity_base * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0),
                 day_start_equity=day_start,
                 open_positions=open_specs,
                 returns_by_symbol=returns_by_symbol,
@@ -959,11 +1034,11 @@ def run_all_market_ai_scan(
                         qty=p_dec.qty,
                     )
                 )
-            elif not auto_model_approved:
+            elif not can_auto_execute:
                 action = "blocked_unapproved_model"
-                reason = "Blocked: auto_demo requires an active universal model with approved_for_auto=True."
+                reason = "Blocked: auto_demo requires an active universal model with approved_for_auto=True (or switch demo bot to Experimental Demo Auto)."
             else:
-                # Approved auto_demo execution with RiskEngine + BinanceDemoExecutor + fail-close SL!
+                # Approved auto_demo OR Experimental Demo Auto execution with RiskEngine + fail-close SL!
                 r_dec = RiskEngine().evaluate(
                     session=session,
                     intent=OrderIntent(
@@ -974,14 +1049,15 @@ def run_all_market_ai_scan(
                         model_version_id=active_model.id if active_model else None,
                     ),
                     account=AccountState(
-                        equity=account_equity * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0),
-                        balance=account_equity,
+                        equity=eff_equity_base * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0),
+                        balance=eff_equity_base,
                         day_start_equity=day_start,
                         has_open_position=(sym in open_syms),
                     ),
                     market=MarketSnapshot(
                         price=item["entry_price"],
                         atr_14=item["atr_14"],
+                        min_notional=float(item["coin_min_notional"]),
                         maintenance_margin_rate=lev_res.mmr,
                     ),
                     now_utc=now,

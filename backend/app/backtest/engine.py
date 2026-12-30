@@ -31,10 +31,17 @@ from app.safety import (
 )
 
 
+def bars_per_year_for_timeframe(timeframe: str) -> int:
+    tf = timeframe.strip().lower()
+    mapping = {"15m": 96 * 365, "30m": 48 * 365, "1h": 24 * 365, "4h": 6 * 365, "1d": 365}
+    return mapping.get(tf, 24 * 365)
+
+
 @dataclass(frozen=True)
 class BacktestConfig:
     symbol: str = "BTCUSDT"
     market_type: str = MARKET_TYPE_FUTURES
+    timeframe: str = "1h"
     leverage: int = 2
     margin_mode: str = FUTURES_REQUIRED_MARGIN_MODE
     position_mode: str = FUTURES_REQUIRED_POSITION_MODE
@@ -48,9 +55,11 @@ class BacktestConfig:
     fallback_sl_pct: float = 0.02  # 2% stop fallback when ATR unavailable
     maintenance_margin_rate: float = 0.004  # 0.4% Binance USDT-M tier 1 MMR
     default_funding_rate_8h: float = 0.0001  # 1 bp per 8h fallback if funding_df omitted
-    bars_per_year: int = 24 * 365  # 1h crypto default
+    bars_per_year: int | None = None
 
     def __post_init__(self) -> None:
+        if self.bars_per_year is None:
+            object.__setattr__(self, "bars_per_year", bars_per_year_for_timeframe(self.timeframe))
         assert_market_config(
             market_type=self.market_type,
             leverage=self.leverage,

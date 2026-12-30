@@ -1,23 +1,29 @@
-# BTCUSDT, XAUUSD & Multi-Coin Futures Algorithmic Trading Platform (DEMO / PAPER ONLY)
+# AegisQuant v1.0 — All-Coin USDT-M Futures AI Platform (Demo-First + Gated Real Account OFF by Default)
 
-> **HARD SAFETY LOCK — PAPER / DEMO ONLY.**
-> Real-money trading is structurally disabled in code, configuration, PostgreSQL check constraints, CCXT host allowlists, and the local MQL5 Expert Advisor. Never place live/mainnet credentials in `.env`, Render, or Vercel.
+> **DEMO-FIRST ARCHITECTURE.**
+> Demo bots run exclusively against `demo-fapi.binance.com`, `demo-api.binance.com`, and MT5 Demo.
+> The **Real Account is OFF by default** (`REAL_ACCOUNT_ENABLED=false`, `$100` hard capital cap, max `2` open trades, withdrawal-enabled keys strictly refused, requires approved model + 90 days of profitable demo history after costs + explicit operator confirmation). Never commit `.env`.
 
 ## Architecture & Safety Guarantees
 
-- **Stack**: Python 3.12 (FastAPI + SQLAlchemy + Alembic + LightGBM + CCXT + APScheduler), React + TypeScript (Vite + Nginx / Vercel), PostgreSQL 16, Docker Compose.
-- **Separated Markets** (`market_type` strictly isolated across candles, models, equity snapshots, trades, and bot state):
-  - `BTCUSDT` — **USDT-M Perpetual Futures (`usdtm_futures`, default)**: isolated margin, one-way mode, long & short, default `2x` leverage, hard max `3x`.
-  - `BTCUSDT` — **Spot (`spot`, optional)**: long-only, no leverage (`1x`, `cash` margin).
-  - `XAUUSD` — **MetaTrader 5 Demo (`mt5_demo`)**: local MQL5 Expert Advisor ([DemoBridgeEA.mq5](mql5_ea/DemoBridgeEA.mq5)), strictly locked to `ACCOUNT_TRADE_MODE_DEMO`.
-  - `SCANNER_TOP30` — **Multi-Coin USDT-M Futures Scanner (`usdtm_futures`)**: top 30 perpetuals by 24h volume (excluding new listings `< 90d` and wide spreads `> 10 bps`), ranked by expected return net of fees/spread/slippage/funding above a minimum edge (`no trade` is valid).
-- **Non-Overridable Safety & Risk Rules**:
-  - CCXT calls `enable_demo_trading(True)` (never `set_sandbox_mode`) and allowlists **only** `demo-fapi.binance.com` and `demo-api.binance.com`. Mainnet hosts are blocked.
-  - **Bots start STOPPED** (`running=False`) and default to **`signal_only`** mode. Switching to `auto_demo` is blocked (`409 Conflict`) unless an active model has `approved_for_auto=True`.
-  - **Portfolio & Per-Trade Risk**: max **5 open trades**, strictly **1 per coin**, **<= 1% risk per trade** (leverage never increases dollar risk), **<= 3% total open risk**, **3% UTC daily loss limit** (trips persistent PostgreSQL kill switch), and **correlation cap** blocking stacked correlated exposure.
-  - **Exits & Fail-Close**: exchange-side stop-loss placed well before isolated liquidation price (fail-close closes position immediately if SL fails), take-profit, and time-limit exit before re-scanning.
-  - **Zero Look-Ahead & Anti-Survivorship**: closed UTC candles only, causal indicators (prefix-invariance verified), point-in-time historical universe selection, purged chronological walk-forward splits, and honest baseline comparisons.
-  - **Alerts**: Resend HTTPS API (`RESEND_API_KEY`, `ALERT_EMAIL_TO`) + optional webhook + dashboard **Send Test Alert** button. Secrets are redacted from all logs and alerts.
+- **Stack**: Python 3.12 (FastAPI + SQLAlchemy + Alembic + LightGBM + CCXT + APScheduler), React + TypeScript + TradingView `lightweight-charts` v5 (Vite + Nginx / Caddy), PostgreSQL 16, Docker Compose.
+- **Separated Markets & Environments** (`account_env` separates `demo` vs `real`; `market_type` separates `usdtm_futures`, `spot`, and `mt5_demo`):
+  - `ALL_MARKET_AI` (Primary) — **Two-Stage All-Coin USDT-M Futures AI**: screens all active perpetuals on `demo-fapi.binance.com`, excludes `POSITION_RISK_CONTROL`, new listings (`<30d`), thin volume (`<$5M`), and wide spreads (`>15 bps`), scores top-40 shortlisted coins with a universal 16-feature scale-free LightGBM model.
+  - `BTCUSDT` Futures (`usdtm_futures`), `BTCUSDT` Spot (`spot`, 1x long-only), `XAUUSD` (`mt5_demo` via [DemoBridgeEA.mq5](mql5_ea/DemoBridgeEA.mq5)), and `SCANNER_TOP30`.
+- **AegisQuant v1.0 Auto Run**:
+  - **30-Minute Closed-Candle Cycle** (`:01` and `:31` UTC): auto-collects and auto-fills missing closed `30m` UTC candles, autonomously closes open trades hitting SL / TP / time limit (`max_hold_until`), runs the Market Safety Filter (`TRADE` / `REDUCE` / `PAUSE`), and scores/executes running bots. Supports `30m` backtests with fees, spread, slippage, and 8h funding.
+  - **Daily Retraining** (`00:15 UTC`): retrains the universal `30m` cross-coin LightGBM model on purged walk-forward folds and replaces the active model **only** if it beats the active model on unseen OOS data after all costs.
+  - **Restart Recovery**: `startup_reconcile()` runs on FastAPI startup to reconcile exchange positions and re-attach or fail-close missing stop-losses.
+  - **Execution Modes**: bots start `STOPPED` in `signal_only`. **`Experimental Demo Auto`** (`experimental_demo_auto`, DEMO ONLY) allows autonomous demo trading before a model is approved while keeping every risk lock active. Standard `auto_demo` requires `approved_for_auto=True`.
+  - **Simulated Capital `$100` & Min-Order Risk Skip**: default simulated demo capital is `$100`. Coins whose minimum exchange order breaks the configured risk-per-trade limit (<= 1%) are skipped automatically — never oversized.
+- **Trading Settings & Dynamic Leverage (`1–20x`)**:
+  - User sets min/max leverage (`1–20x`), risk/trade (`<= 1%`), daily loss (`<= 3%`), total open risk (`<= 3%`), open trades (`1–5`), direction (`both`/`long_only`/`short_only`), coin whitelist/blacklist, AI thresholds, and SL/TP/time-limit rules (applies to **new trades only**; presets: Conservative default, Balanced, Aggressive; live safety preview; immutable DB audit history).
+  - **Safety Limits Always Win**: per-coin leverage is bounded by exchange brackets, pre-liquidation SL ceiling, ATR% volatility tier, and `REDUCE -> 1x`. If safe leverage is below user minimum, the trade is **SKIPPED** (never raised). Leverage never increases dollar risk.
+- **Real Account (OFF by Default)**:
+  - Strictly separated API keys (`BINANCE_REAL_API_KEY` / `BINANCE_REAL_API_SECRET`) and PostgreSQL `account_env='real'` records.
+  - Cannot be enabled unless ALL 6 gates pass: `REAL_ACCOUNT_ENABLED=true`, dedicated separate keys, `/sapi/v1/account/apiRestrictions` verifies **`enableWithdrawals=False`** (keys allowing withdrawals are hard-refused), active approved model, **>= 90 days (3 months) of profitable demo trades after all costs**, and explicit operator confirmation (`ENABLE REAL ACCOUNT MAX 100 USD`).
+  - Hard PostgreSQL + Python caps: **`$100` capital cap**, `20x` max leverage, `1%` risk/trade (`$1`), `3%` daily loss (`$3` -> real kill switch), **max `2` open trades**, isolated margin, mandatory fail-close exchange stop-loss, and dedicated Real Kill Switch.
+- **Alerts & Observability**: Resend HTTPS API (`RESEND_API_KEY`, `ALERT_EMAIL_TO=chamodtharusha13@gmail.com`) daily 20:00 `Asia/Colombo` summary + instant critical alerts. All demo & real secrets are redacted from logs and alerts.
 
 ## 1. Local Setup (Docker Compose)
 

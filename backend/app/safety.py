@@ -47,12 +47,38 @@ MAX_OPEN_TRADES: int = 5
 MAX_OPEN_TRADES_PER_COIN: int = 1
 DEFAULT_MAX_CORRELATION: float = 0.75
 
-# Execution modes (signal_only is default; auto_demo requires an approved active model).
+# Execution modes:
+# - signal_only: default, logs signals only (no orders)
+# - experimental_demo_auto: DEMO ONLY, allows autonomous demo execution before model approval
+# - auto_demo: requires active model with approved_for_auto=True
 EXECUTION_MODE_SIGNAL_ONLY: str = "signal_only"
+EXECUTION_MODE_EXPERIMENTAL_DEMO_AUTO: str = "experimental_demo_auto"
 EXECUTION_MODE_AUTO_DEMO: str = "auto_demo"
 ALLOWED_EXECUTION_MODES: frozenset[str] = frozenset(
-    {EXECUTION_MODE_SIGNAL_ONLY, EXECUTION_MODE_AUTO_DEMO}
+    {
+        EXECUTION_MODE_SIGNAL_ONLY,
+        EXECUTION_MODE_EXPERIMENTAL_DEMO_AUTO,
+        EXECUTION_MODE_AUTO_DEMO,
+    }
 )
+
+# Account environment isolation (demo vs strictly gated real account, OFF by default).
+ACCOUNT_ENV_DEMO: str = "demo"
+ACCOUNT_ENV_REAL: str = "real"
+ALLOWED_ACCOUNT_ENVS: frozenset[str] = frozenset({ACCOUNT_ENV_DEMO, ACCOUNT_ENV_REAL})
+
+# Simulated demo default capital ($100) & Real Account hard immutable ceilings.
+DEMO_DEFAULT_SIMULATED_CAPITAL_USDT: float = 100.0
+REAL_ACCOUNT_MAX_CAPITAL_USDT: float = 100.0
+REAL_ACCOUNT_MAX_LEVERAGE: int = 20
+REAL_ACCOUNT_MAX_RISK_PER_TRADE_PCT: float = 0.01
+REAL_ACCOUNT_MAX_DAILY_LOSS_PCT: float = 0.03
+REAL_ACCOUNT_MAX_OPEN_TRADES: int = 2
+REAL_ACCOUNT_MIN_DEMO_DAYS: int = 90
+REAL_ACCOUNT_CONFIRM_PHRASE: str = "ENABLE REAL ACCOUNT MAX 100 USD"
+
+# Binance Real Futures host ONLY reachable via gated BinanceRealExecutor (never demo clients).
+ALLOWED_BINANCE_REAL_HOSTS: frozenset[str] = frozenset({"fapi.binance.com", "api.binance.com"})
 
 # Binance CCXT enable_demo_trading(True) allowlisted hosts ONLY.
 ALLOWED_BINANCE_DEMO_HOSTS: frozenset[str] = frozenset(
@@ -265,17 +291,78 @@ def assert_execution_mode_allowed(
     execution_mode: str,
     active_model_status: str | None = None,
     active_model_approved_for_auto: bool = False,
+    account_env: str = ACCOUNT_ENV_DEMO,
 ) -> None:
-    """Block auto_demo execution unless an active, approved model is attached."""
+    """Enforce execution mode rules:
+    - signal_only: always allowed
+    - experimental_demo_auto: DEMO ONLY (allows trading before model approval; blocked on real)
+    - auto_demo: requires active model with approved_for_auto=True
+    """
     if execution_mode not in ALLOWED_EXECUTION_MODES:
         raise SafetyViolationError(
             f"Invalid execution_mode={execution_mode!r}. Allowed: {sorted(ALLOWED_EXECUTION_MODES)}"
         )
+    if execution_mode == EXECUTION_MODE_EXPERIMENTAL_DEMO_AUTO:
+        if account_env != ACCOUNT_ENV_DEMO:
+            raise SafetyViolationError(
+                "Experimental Demo Auto is strictly forbidden on a real account."
+            )
+        return
     if execution_mode == EXECUTION_MODE_AUTO_DEMO:
         if active_model_status != "active" or not active_model_approved_for_auto:
             raise SafetyViolationError(
                 "Auto demo trading is blocked: requires an active model with approved_for_auto=True."
             )
+
+
+def assert_binance_real_url(url: str) -> None:
+    """Verify gated real-account Binance client targets ONLY official Binance Futures/SAPI hosts."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in ALLOWED_BINANCE_REAL_HOSTS:
+        raise SafetyViolationError(
+            f"Blocked non-allowlisted Binance Real URL: {url!r}. Allowed: {sorted(ALLOWED_BINANCE_REAL_HOSTS)}"
+        )
+
+
+def assert_separate_real_keys(
+    demo_key: str,
+    demo_secret: str,
+    real_key: str,
+    real_secret: str,
+) -> None:
+    """Ensure Real Account uses dedicated API credentials strictly separate from Demo credentials."""
+    rk = (real_key or "").strip()
+    rs = (real_secret or "").strip()
+    if not rk or not rs:
+        raise SafetyViolationError(
+            "Real Account requires dedicated BINANCE_REAL_API_KEY and BINANCE_REAL_API_SECRET."
+        )
+    if rk == (demo_key or "").strip() or rs == (demo_secret or "").strip():
+        raise SafetyViolationError(
+            "Real Account keys must be strictly separate from Binance Demo keys."
+        )
+
+
+def assert_no_withdrawal_permission(api_restrictions: dict | None) -> None:
+    """Refuse any API key that permits withdrawals or internal transfers (or cannot be verified)."""
+    if not isinstance(api_restrictions, dict) or not api_restrictions:
+        raise SafetyViolationError(
+            "Refusing Real Account API key: could not verify /sapi/v1/account/apiRestrictions."
+        )
+    if "enableWithdrawals" not in api_restrictions:
+        raise SafetyViolationError(
+            "Refusing Real Account API key: missing 'enableWithdrawals' field in API restrictions."
+        )
+    if bool(api_restrictions.get("enableWithdrawals")):
+        raise SafetyViolationError(
+            "REFUSED: API key has withdrawal permission enabled (enableWithdrawals=True). "
+            "Disable withdrawals on Binance before connecting a real account."
+        )
+    if bool(api_restrictions.get("enableInternalTransfer")):
+        raise SafetyViolationError(
+            "REFUSED: API key has internal transfer permission enabled (enableInternalTransfer=True)."
+        )
 
 
 def assert_leverage_mode_allowed(market_type: str, leverage_mode: str) -> None:

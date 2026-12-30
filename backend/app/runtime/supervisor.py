@@ -405,14 +405,16 @@ class RuntimeSupervisor:
             session.commit()
             return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "signal_only", "side": side}
 
-        # 3. auto_demo mode -> MUST have active + approved_for_auto=True model!
+        # 3. execution mode gate (experimental_demo_auto allowed on DEMO before model approval;
+        #    standard auto_demo strictly requires active + approved_for_auto=True)
         try:
             assert_execution_mode_allowed(
-                execution_mode=EXECUTION_MODE_AUTO_DEMO,
+                execution_mode=bot.execution_mode,
                 active_model_status=active_model.status if active_model else None,
                 active_model_approved_for_auto=bool(active_model.approved_for_auto)
                 if active_model
                 else False,
+                account_env=bot.account_env,
             )
         except SafetyViolationError as exc:
             sig_row = ScannerSignal(
@@ -758,6 +760,275 @@ class RuntimeSupervisor:
             "collection": collection_summary,
             "safety_decision": decision.to_dict(),
         }
+
+    def run_30m_auto_cycle(
+        self,
+        session: Session,
+        collect_data: bool = True,
+        shortlist_n: int = 40,
+        news_fetcher: Callable[[], NewsFeedSnapshot] = fetch_untrusted_news_snapshot,
+        executor_factory: Callable[[str], BinanceDemoExecutor] | None = None,
+        mark_prices_override: dict[str, float] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, object]:
+        """AegisQuant v1.0 30-minute Auto Run cycle (at :01 and :31 UTC):
+        1. Collect & auto-fill missing closed 30m UTC candles across eligible USDT-M coins.
+        2. Automatically close open demo positions that hit SL, TP, or time limit (`max_hold_until`).
+        3. Evaluate Market Safety Filter and run ALL_MARKET_AI (30m) + running bots."""
+        assert_paper_demo_mode(get_settings().trading_mode)
+        now = now_utc or datetime.now(timezone.utc)
+        collection_summary: dict[str, object] | None = None
+        if collect_data:
+            try:
+                collection_summary = collect_and_fill_30m_demo_data(
+                    session=session,
+                    shortlist_n=shortlist_n,
+                )
+            except Exception as exc:
+                err_msg = redact_text(f"30m auto-collection error: {exc}")
+                record_system_log(session, "ERROR", "collector", err_msg)
+                collection_summary = {"error": err_msg}
+
+        closed_trades = manage_open_trades_auto_close(
+            session=session,
+            now_utc=now,
+            mark_prices_override=mark_prices_override,
+            executor_factory=executor_factory,
+            account_env="demo",
+        )
+
+        # Evaluate safety filter on latest closed 30m BTCUSDT candle (falling back to 1h if empty)
+        latest_c = session.scalar(
+            select(Candle)
+            .where(
+                Candle.symbol == "BTCUSDT",
+                Candle.market_type == MARKET_TYPE_FUTURES,
+                Candle.timeframe == "30m",
+            )
+            .order_by(Candle.close_time.desc())
+        )
+        decision = self.run_guarded_scan_cycle(
+            session=session,
+            latest_candle_close_utc=latest_c.close_time if latest_c else None,
+            news_fetcher=news_fetcher,
+            symbol="ALL_MARKET_AI",
+            now_utc=now,
+            notify_email=False,
+            execute_running_bots=True,
+            executor_factory=executor_factory,
+        )
+        return {
+            "timeframe": "30m",
+            "collection": collection_summary,
+            "auto_closed_trades": closed_trades,
+            "safety_decision": decision.to_dict(),
+        }
+
+
+def collect_and_fill_30m_demo_data(
+    session: Session,
+    shortlist_n: int = 40,
+    min_bars_target: int = 250,
+    http_client: httpx.Client | None = None,
+) -> dict[str, object]:
+    """Auto-collect & auto-fill missing closed 30m UTC candles for eligible USDT-M perpetuals."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    now = datetime.now(timezone.utc)
+    owns = http_client is None
+    client = http_client or httpx.Client(timeout=15.0)
+    summary: dict[str, Any] = {
+        "timeframe": "30m",
+        "collected_at_utc": now.isoformat(),
+        "symbols_synced": 0,
+        "backfilled_symbols": 0,
+        "bars_inserted": 0,
+        "gaps_repaired": 0,
+        "errors": [],
+    }
+    try:
+        from app.scanner.all_coin import fetch_and_screen_all_usdtm_perpetuals
+
+        _, shortlist = fetch_and_screen_all_usdtm_perpetuals(
+            shortlist_n=shortlist_n, now_utc=now, client=client
+        )
+        open_syms = list(
+            session.scalars(
+                select(Trade.symbol).where(
+                    Trade.market_type == MARKET_TYPE_FUTURES,
+                    Trade.status == "open",
+                )
+            ).all()
+        )
+        sync_symbols = list(dict.fromkeys(["BTCUSDT"] + [c.symbol for c in shortlist] + open_syms))
+
+        for sym in sync_symbols:
+            try:
+                existing_cnt = int(
+                    session.scalar(
+                        select(func.count(Candle.open_time)).where(
+                            Candle.symbol == sym,
+                            Candle.market_type == MARKET_TYPE_FUTURES,
+                            Candle.timeframe == "30m",
+                        )
+                    )
+                    or 0
+                )
+                # Auto-fill full 500 bars if missing history; incremental 48 bars otherwise.
+                limit = 500 if existing_cnt < min_bars_target else 48
+                raw = fetch_binance_klines(sym, MARKET_TYPE_FUTURES, "30m", limit=limit, client=client)
+                rep = ingest_candles(
+                    session, raw, sym, MARKET_TYPE_FUTURES, "30m", "binance_demo_futures", now_utc=now
+                )
+                summary["symbols_synced"] += 1
+                if existing_cnt < min_bars_target:
+                    summary["backfilled_symbols"] += 1
+                summary["bars_inserted"] += rep.rows_inserted
+                # If gaps detected on incremental fetch, immediately run a deeper 500-bar gap fill.
+                if rep.gaps_found > 0 and limit < 500:
+                    fill_raw = fetch_binance_klines(
+                        sym, MARKET_TYPE_FUTURES, "30m", limit=500, client=client
+                    )
+                    fill_rep = ingest_candles(
+                        session, fill_raw, sym, MARKET_TYPE_FUTURES, "30m", "binance_demo_futures", now_utc=now
+                    )
+                    summary["bars_inserted"] += fill_rep.rows_inserted
+                    summary["gaps_repaired"] += 1
+            except Exception as exc:
+                summary["errors"].append(f"{sym}: {redact_text(str(exc))}")
+
+        # Keep BTCUSDT funding rates fresh too
+        try:
+            fr_raw = fetch_binance_funding_rates("BTCUSDT", limit=30, client=client)
+            ingest_funding_rates(session, fr_raw, "BTCUSDT", now_utc=now)
+        except Exception:
+            pass
+    finally:
+        if owns:
+            client.close()
+
+    record_system_log(
+        session,
+        "INFO",
+        "collector_30m",
+        (
+            f"30m auto-sync: {summary['symbols_synced']} symbols, +{summary['bars_inserted']} closed bars, "
+            f"backfilled={summary['backfilled_symbols']}, gaps_repaired={summary['gaps_repaired']}"
+        ),
+    )
+    return summary
+
+
+def manage_open_trades_auto_close(
+    session: Session,
+    now_utc: datetime | None = None,
+    mark_prices_override: dict[str, float] | None = None,
+    executor_factory: Callable[[str], BinanceDemoExecutor] | None = None,
+    account_env: str = "demo",
+) -> list[dict[str, Any]]:
+    """Autonomously close open positions that hit stop-loss, take-profit, or time limit (`max_hold_until`)."""
+    now = now_utc or datetime.now(timezone.utc)
+    open_trades = list(
+        session.scalars(
+            select(Trade).where(
+                Trade.account_env == account_env,
+                Trade.status == "open",
+            )
+        ).all()
+    )
+    if not open_trades:
+        return []
+
+    from app.api.live_market import fetch_demo_mark_prices
+
+    fut_syms = sorted({t.symbol for t in open_trades if t.market_type == MARKET_TYPE_FUTURES})
+    marks = (
+        dict(mark_prices_override)
+        if mark_prices_override is not None
+        else (fetch_demo_mark_prices(fut_syms) if fut_syms else {})
+    )
+
+    closed_list: list[dict[str, Any]] = []
+    settings = get_settings()
+
+    for trade in open_trades:
+        mark = marks.get(trade.symbol)
+        if mark is None or mark <= 0:
+            continue
+
+        close_reason: str | None = None
+        if trade.side == "long":
+            if trade.stop_loss > 0 and mark <= trade.stop_loss:
+                close_reason = "auto_stop_loss_hit"
+            elif trade.take_profit and trade.take_profit > 0 and mark >= trade.take_profit:
+                close_reason = "auto_take_profit_hit"
+        else:
+            if trade.stop_loss > 0 and mark >= trade.stop_loss:
+                close_reason = "auto_stop_loss_hit"
+            elif trade.take_profit and trade.take_profit > 0 and mark <= trade.take_profit:
+                close_reason = "auto_take_profit_hit"
+
+        if close_reason is None and trade.max_hold_until is not None:
+            hold_until = (
+                trade.max_hold_until.astimezone(timezone.utc)
+                if trade.max_hold_until.tzinfo
+                else trade.max_hold_until.replace(tzinfo=timezone.utc)
+            )
+            if now >= hold_until:
+                close_reason = "auto_time_limit_exit"
+
+        if close_reason is None:
+            continue
+
+        used_ex = False
+        if executor_factory is not None:
+            ex = executor_factory(trade.market_type)
+            trade = ex.close_position_market(session, trade, exit_price_fallback=mark, reason=close_reason)
+            used_ex = True
+        elif (
+            account_env == "demo"
+            and trade.market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT)
+            and settings.binance_demo_api_key
+            and settings.binance_demo_api_secret
+        ):
+            try:
+                ex = BinanceDemoExecutor(market_type=trade.market_type)
+                trade = ex.close_position_market(session, trade, exit_price_fallback=mark, reason=close_reason)
+                used_ex = True
+            except Exception:
+                used_ex = False
+
+        if not used_ex:
+            gross = (
+                (mark - trade.entry_price) * trade.qty
+                if trade.side == "long"
+                else (trade.entry_price - mark) * trade.qty
+            )
+            notional = trade.entry_price * trade.qty
+            trade.exit_price = mark
+            trade.pnl = gross - float(trade.fee or 0.0) - float(trade.funding_paid or 0.0)
+            trade.pnl_pct = (trade.pnl / notional) if notional > 0 else 0.0
+            trade.status = "closed"
+            trade.reason = close_reason
+            trade.closed_at = now
+            session.commit()
+            session.refresh(trade)
+
+        record_system_log(
+            session,
+            "INFO",
+            "auto_close",
+            f"Auto-closed trade #{trade.id} ({trade.symbol} {trade.side}): {close_reason} @ ${trade.exit_price:.4f}, pnl=${(trade.pnl or 0.0):.2f}",
+        )
+        closed_list.append(
+            {
+                "trade_id": trade.id,
+                "symbol": trade.symbol,
+                "reason": close_reason,
+                "exit_price": trade.exit_price,
+                "pnl": round(float(trade.pnl or 0.0), 4),
+            }
+        )
+    return closed_list
 
 
 # Public alias matching operational naming.

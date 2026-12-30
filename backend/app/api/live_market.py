@@ -46,8 +46,8 @@ from app.scanner.universe import DEMO_FAPI_PREMIUM_INDEX
 
 DEMO_SPOT_PRICE_URL = "https://demo-api.binance.com/api/v3/ticker/price"
 
-ALLOWED_CHART_TIMEFRAMES: frozenset[str] = frozenset({"15m", "1h", "4h"})
-TIMEFRAME_SECONDS: dict[str, int] = {"15m": 900, "1h": 3600, "4h": 14400}
+ALLOWED_CHART_TIMEFRAMES: frozenset[str] = frozenset({"15m", "30m", "1h", "4h"})
+TIMEFRAME_SECONDS: dict[str, int] = {"15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}
 
 # Lightweight in-memory TTL cache for full-market screener & mark prices (avoids rate limits)
 _SYMBOLS_CACHE: dict[str, Any] = {"ts": 0.0, "all": [], "shortlist": []}

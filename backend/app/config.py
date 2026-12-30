@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     # Binance Demo Trading API credentials (kept in .env only; CCXT enable_demo_trading(True))
     binance_demo_api_key: str = Field(default="", alias="BINANCE_DEMO_API_KEY")
     binance_demo_api_secret: str = Field(default="", alias="BINANCE_DEMO_API_SECRET")
+    demo_simulated_capital_usdt: float = Field(
+        default=100.0, alias="DEMO_SIMULATED_CAPITAL_USDT"
+    )
+
+    # Real Account (OFF by default — separate keys, gated by 3-month profitable demo + approval + confirmation)
+    real_account_enabled: bool = Field(default=False, alias="REAL_ACCOUNT_ENABLED")
+    binance_real_api_key: str = Field(default="", alias="BINANCE_REAL_API_KEY")
+    binance_real_api_secret: str = Field(default="", alias="BINANCE_REAL_API_SECRET")
 
     # Local MQL5 Expert Advisor demo-only bridge auth token
     mt5_ea_bridge_token: str = Field(default="", alias="MT5_EA_BRIDGE_TOKEN")

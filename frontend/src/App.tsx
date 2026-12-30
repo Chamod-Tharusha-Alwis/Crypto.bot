@@ -955,12 +955,13 @@ export function App() {
                             setBotExecutionMode(
                               bot.symbol,
                               bot.market_type,
-                              e.target.value as "signal_only" | "auto_demo"
+                              e.target.value as "signal_only" | "experimental_demo_auto" | "auto_demo"
                             )
                           )
                         }
                       >
                         <option value="signal_only">Signal-Only</option>
+                        <option value="experimental_demo_auto">Experimental Demo Auto (DEMO)</option>
                         <option value="auto_demo" disabled={!bot.active_model_approved}>
                           Auto-Demo {bot.active_model_approved ? "" : "(Needs Approved Model)"}
                         </option>

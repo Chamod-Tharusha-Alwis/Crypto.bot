@@ -30,6 +30,8 @@ def _known_secret_values() -> list[str]:
     candidates = [
         settings.binance_demo_api_key,
         settings.binance_demo_api_secret,
+        settings.binance_real_api_key,
+        settings.binance_real_api_secret,
         settings.mt5_ea_bridge_token,
         settings.jwt_secret_key,
         settings.admin_password,

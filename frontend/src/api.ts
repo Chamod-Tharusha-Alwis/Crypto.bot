@@ -5,7 +5,7 @@ export interface BotItem {
   leverage_mode: "auto" | "manual";
   margin_mode: string;
   position_mode: string;
-  execution_mode: "signal_only" | "auto_demo";
+  execution_mode: "signal_only" | "experimental_demo_auto" | "auto_demo";
   running: boolean;
   kill_switch_triggered: boolean;
   kill_switch_reason: string | null;
@@ -384,7 +384,7 @@ export function closeLivePosition(
 export function fetchLiveCandles(
   symbol: string,
   marketType = "usdtm_futures",
-  timeframe: "15m" | "1h" | "4h" = "1h",
+  timeframe: "15m" | "30m" | "1h" | "4h" = "30m",
   limit = 200,
   signal?: AbortSignal
 ): Promise<LiveCandlesResponse> {
@@ -506,7 +506,7 @@ export function setBotLeverage(
 export function setBotExecutionMode(
   symbol: string,
   marketType: string,
-  executionMode: "signal_only" | "auto_demo"
+  executionMode: "signal_only" | "experimental_demo_auto" | "auto_demo"
 ): Promise<unknown> {
   return apiRequest(`/api/bots/${symbol}/${marketType}/execution-mode`, {
     method: "POST",
@@ -527,6 +527,7 @@ export function resetKillSwitch(symbol: string, marketType: string): Promise<unk
 
 export interface TradingSettingsData {
   preset_name: "conservative" | "balanced" | "aggressive" | "custom";
+  simulated_capital_usdt?: number;
   min_leverage: number;
   max_leverage: number;
   risk_per_trade_pct: number;
@@ -618,6 +619,54 @@ export function previewTradingSettings(params: {
     method: "POST",
     body: JSON.stringify(params),
   });
+}
+
+export interface RealAccountStatus {
+  enabled: boolean;
+  is_live_ready: boolean;
+  can_enable_on_confirm: boolean;
+  operator_confirmed: boolean;
+  confirmed_by: string | null;
+  confirmed_at: string | null;
+  kill_switch_triggered: boolean;
+  kill_switch_reason: string | null;
+  hard_limits: {
+    capital_cap_usdt: number;
+    max_leverage: number;
+    max_risk_per_trade_pct: number;
+    max_daily_loss_pct: number;
+    max_open_trades: number;
+    margin_mode: string;
+    stop_loss_required: boolean;
+  };
+  gates: Record<string, { passed: boolean; reason: string }>;
+  required_confirm_phrase: string;
+}
+
+export function fetchRealAccountStatus(): Promise<RealAccountStatus> {
+  return apiRequest("/api/real-account/status");
+}
+
+export function enableRealAccount(confirmPhrase: string): Promise<RealAccountStatus> {
+  return apiRequest("/api/real-account/enable", {
+    method: "POST",
+    body: JSON.stringify({ confirm_phrase: confirmPhrase }),
+  });
+}
+
+export function disableRealAccount(): Promise<RealAccountStatus> {
+  return apiRequest("/api/real-account/disable", { method: "POST" });
+}
+
+export function triggerRealKillSwitch(reason = "manual_real_kill_switch"): Promise<unknown> {
+  return apiRequest("/api/real-account/kill-switch", {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+}
+
+export function resetRealKillSwitch(): Promise<unknown> {
+  return apiRequest("/api/real-account/kill-switch/reset", { method: "POST" });
 }
 
 export function rollbackModel(symbol: string, marketType: string): Promise<unknown> {

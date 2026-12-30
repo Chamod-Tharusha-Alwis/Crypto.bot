@@ -59,63 +59,54 @@ def test_alembic_0007_upgrade_downgrade_and_5x_db_constraint(migrated_db) -> Non
 
     try:
         with Session(engine) as session:
-            # 5x futures allowed with leverage_mode='auto'
-            b5 = BotState(
-                symbol=ALL_MARKET_AI_SYMBOL,
-                market_type=MARKET_TYPE_FUTURES,
-                leverage=5,
-                leverage_mode="auto",
-                margin_mode="isolated",
-                position_mode="one_way",
+            # 5x futures allowed with leverage_mode='auto' (raw SQL against 0007 schema)
+            session.execute(
+                text(
+                    "INSERT INTO bot_state "
+                    "(symbol, market_type, leverage, leverage_mode, margin_mode, position_mode, "
+                    "execution_mode, running, kill_switch_triggered, updated_at) "
+                    "VALUES (:sym, :mt, 5, 'auto', 'isolated', 'one_way', 'signal_only', false, false, NOW())"
+                ),
+                {"sym": ALL_MARKET_AI_SYMBOL, "mt": MARKET_TYPE_FUTURES},
             )
-            session.add(b5)
-            t5 = Trade(
-                symbol="SOLUSDT",
-                broker="binance_demo_usdtm_futures",
-                market_type=MARKET_TYPE_FUTURES,
-                leverage=5,
-                selected_leverage=5,
-                coin_exchange_max_leverage=20,
-                leverage_reason="Auto 5x (calm ATR 1.1%)",
-                margin_mode="isolated",
-                side="long",
-                qty=10.0,
-                entry_price=150.0,
-                stop_loss=145.0,
-                status="open",
+            session.execute(
+                text(
+                    "INSERT INTO trades "
+                    "(symbol, broker, market_type, leverage, selected_leverage, coin_exchange_max_leverage, "
+                    "leverage_reason, margin_mode, side, qty, entry_price, stop_loss, fee, slippage, "
+                    "funding_paid, liquidated, status, opened_at) "
+                    "VALUES ('SOLUSDT', 'binance_demo_usdtm_futures', :mt, 5, 5, 20, "
+                    "'Auto 5x (calm ATR 1.1%)', 'isolated', 'long', 10.0, 150.0, 145.0, 0.0, 0.0, 0.0, false, 'open', NOW())"
+                ),
+                {"mt": MARKET_TYPE_FUTURES},
             )
-            session.add(t5)
             session.commit()
 
             # 6x MUST be blocked by PostgreSQL CHECK constraints on both bot_state and trades!
-            session.add(
-                BotState(
-                    symbol="BAD_6X",
-                    market_type=MARKET_TYPE_FUTURES,
-                    leverage=6,
-                    leverage_mode="manual",
-                    margin_mode="isolated",
-                    position_mode="one_way",
-                )
-            )
             with pytest.raises(IntegrityError):
+                session.execute(
+                    text(
+                        "INSERT INTO bot_state "
+                        "(symbol, market_type, leverage, leverage_mode, margin_mode, position_mode, "
+                        "execution_mode, running, kill_switch_triggered, updated_at) "
+                        "VALUES ('BAD_6X', :mt, 6, 'manual', 'isolated', 'one_way', 'signal_only', false, false, NOW())"
+                    ),
+                    {"mt": MARKET_TYPE_FUTURES},
+                )
                 session.commit()
             session.rollback()
 
-            session.add(
-                Trade(
-                    symbol="SOLUSDT",
-                    broker="binance_demo_usdtm_futures",
-                    market_type=MARKET_TYPE_FUTURES,
-                    leverage=6,
-                    margin_mode="isolated",
-                    side="long",
-                    qty=1.0,
-                    entry_price=150.0,
-                    stop_loss=145.0,
-                )
-            )
             with pytest.raises(IntegrityError):
+                session.execute(
+                    text(
+                        "INSERT INTO trades "
+                        "(symbol, broker, market_type, leverage, margin_mode, side, qty, entry_price, "
+                        "stop_loss, fee, slippage, funding_paid, liquidated, status, opened_at) "
+                        "VALUES ('SOLUSDT', 'binance_demo_usdtm_futures', :mt, 6, 'isolated', 'long', "
+                        "1.0, 150.0, 145.0, 0.0, 0.0, 0.0, false, 'open', NOW())"
+                    ),
+                    {"mt": MARKET_TYPE_FUTURES},
+                )
                 session.commit()
             session.rollback()
 

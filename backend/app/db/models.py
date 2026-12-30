@@ -133,9 +133,11 @@ class Trade(Base):
             "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 20)",
             name="ck_trades_futures_rules",
         ),
+        CheckConstraint("account_env IN ('demo', 'real')", name="ck_trades_account_env"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_env: Mapped[str] = mapped_column(String(16), nullable=False, default="demo")
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     broker: Mapped[str] = mapped_column(String(32), nullable=False)
     market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
@@ -175,9 +177,13 @@ class Trade(Base):
 
 class EquitySnapshot(Base):
     __tablename__ = "equity_snapshots"
-    __table_args__ = (Index("ix_equity_symbol_market_ts", "symbol", "market_type", "timestamp"),)
+    __table_args__ = (
+        Index("ix_equity_symbol_market_ts", "symbol", "market_type", "timestamp"),
+        CheckConstraint("account_env IN ('demo', 'real')", name="ck_equity_account_env"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_env: Mapped[str] = mapped_column(String(16), nullable=False, default="demo")
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
     timestamp: Mapped[datetime] = mapped_column(
@@ -201,8 +207,13 @@ class BotState(Base):
         CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
         CheckConstraint("leverage >= 1 AND leverage <= 20", name="ck_bot_state_leverage_bounds"),
         CheckConstraint(
-            "execution_mode IN ('signal_only', 'auto_demo')",
+            "execution_mode IN ('signal_only', 'experimental_demo_auto', 'auto_demo')",
             name="ck_bot_state_execution_mode",
+        ),
+        CheckConstraint("account_env IN ('demo', 'real')", name="ck_bot_state_account_env"),
+        CheckConstraint(
+            "account_env != 'real' OR execution_mode != 'experimental_demo_auto'",
+            name="ck_bot_state_real_no_experimental",
         ),
         CheckConstraint(
             "leverage_mode IN ('auto', 'manual')",
@@ -219,11 +230,12 @@ class BotState(Base):
     market_type: Mapped[str] = mapped_column(
         String(20), primary_key=True, default="usdtm_futures"
     )
+    account_env: Mapped[str] = mapped_column(String(16), nullable=False, default="demo")
     leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     leverage_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
     position_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="one_way")
-    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="signal_only")
+    execution_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="signal_only")
     running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     kill_switch_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     kill_switch_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -304,9 +316,13 @@ class Mt5EaCommand(Base):
 
 class ScannerSignal(Base):
     __tablename__ = "scanner_signals"
-    __table_args__ = (Index("ix_scanner_signals_created", "created_at"),)
+    __table_args__ = (
+        Index("ix_scanner_signals_created", "created_at"),
+        CheckConstraint("account_env IN ('demo', 'real')", name="ck_scanner_signals_account_env"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_env: Mapped[str] = mapped_column(String(16), nullable=False, default="demo")
     scan_batch_id: Mapped[str] = mapped_column(String(64), nullable=False)
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
@@ -327,7 +343,7 @@ class ScannerSignal(Base):
     confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     mtf_alignment: Mapped[int | None] = mapped_column(Integer, nullable=True)
     margin_required_usdt: Mapped[float | None] = mapped_column(Float, nullable=True)
-    action_taken: Mapped[str] = mapped_column(String(32), nullable=False)
+    action_taken: Mapped[str] = mapped_column(String(64), nullable=False)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("model_versions.id"), nullable=True
@@ -435,10 +451,15 @@ class TradingSettings(Base):
             "preset_name IN ('conservative', 'balanced', 'aggressive', 'custom')",
             name="ck_trading_settings_preset",
         ),
+        CheckConstraint(
+            "simulated_capital_usdt >= 10.0 AND simulated_capital_usdt <= 1000000.0",
+            name="ck_trading_settings_sim_capital",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     preset_name: Mapped[str] = mapped_column(String(24), nullable=False, default="conservative")
+    simulated_capital_usdt: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
     min_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     max_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     risk_per_trade_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.005)
@@ -474,4 +495,53 @@ class TradingSettingsHistory(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     changed_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class RealAccountState(Base):
+    """Singleton state for the strictly gated Real Account (OFF by default)."""
+
+    __tablename__ = "real_account_state"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_real_account_singleton"),
+        CheckConstraint(
+            "capital_cap_usdt > 0 AND capital_cap_usdt <= 100.0",
+            name="ck_real_account_capital_cap",
+        ),
+        CheckConstraint(
+            "max_leverage >= 1 AND max_leverage <= 20",
+            name="ck_real_account_max_leverage",
+        ),
+        CheckConstraint(
+            "max_risk_per_trade_pct > 0 AND max_risk_per_trade_pct <= 0.01",
+            name="ck_real_account_risk_cap",
+        ),
+        CheckConstraint(
+            "max_daily_loss_pct > 0 AND max_daily_loss_pct <= 0.03",
+            name="ck_real_account_daily_loss",
+        ),
+        CheckConstraint(
+            "max_open_trades >= 1 AND max_open_trades <= 2",
+            name="ck_real_account_max_open_trades",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    operator_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_model_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("model_versions.id"), nullable=True
+    )
+    capital_cap_usdt: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
+    max_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=20)
+    max_risk_per_trade_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.01)
+    max_daily_loss_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.03)
+    max_open_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    kill_switch_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    kill_switch_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_eligibility_check_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )

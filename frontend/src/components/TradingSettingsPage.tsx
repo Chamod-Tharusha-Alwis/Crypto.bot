@@ -1,11 +1,17 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
+  type RealAccountStatus,
   type TradingPresetItem,
   type TradingSettingsData,
   type TradingSettingsHistoryItem,
   type TradingSettingsPreviewResult,
+  disableRealAccount,
+  enableRealAccount,
+  fetchRealAccountStatus,
   fetchTradingSettings,
   previewTradingSettings,
+  resetRealKillSwitch,
+  triggerRealKillSwitch,
   updateTradingSettings,
 } from "../api";
 
@@ -36,6 +42,8 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
   const [draft, setDraft] = useState<TradingSettingsData | null>(null);
   const [presets, setPresets] = useState<TradingPresetItem[]>([]);
   const [history, setHistory] = useState<TradingSettingsHistoryItem[]>([]);
+  const [realStatus, setRealStatus] = useState<RealAccountStatus | null>(null);
+  const [confirmPhrase, setConfirmPhrase] = useState("");
   const [whitelistText, setWhitelistText] = useState("");
   const [blacklistText, setBlacklistText] = useState("");
   const [note, setNote] = useState("");
@@ -56,13 +64,20 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
 
   const loadSettings = useCallback(async () => {
     try {
-      const res = await fetchTradingSettings();
+      const [res, rStat] = await Promise.all([
+        fetchTradingSettings(),
+        fetchRealAccountStatus().catch(() => null),
+      ]);
       setSaved(res.settings);
       setDraft(res.settings);
       setWhitelistText(res.settings.coin_whitelist.join(", "));
       setBlacklistText(res.settings.coin_blacklist.join(", "));
       setPresets(res.presets);
       setHistory(res.history);
+      if (rStat) setRealStatus(rStat);
+      if (res.settings.simulated_capital_usdt) {
+        setPrevEquity(res.settings.simulated_capital_usdt);
+      }
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load trading settings");
@@ -224,6 +239,21 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
           </div>
 
           <div className="form-grid">
+            <label>
+              Simulated Demo Capital ($)
+              <input
+                type="number"
+                min={10}
+                max={1000000}
+                step={10}
+                value={draft.simulated_capital_usdt ?? 100}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  updateField("simulated_capital_usdt", v);
+                  setPrevEquity(v);
+                }}
+              />
+            </label>
             <label>
               Min Leverage (1–20x)
               <input
@@ -592,6 +622,114 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
           </table>
         </div>
       </section>
+      {/* 4. Real Account Readiness Gate (OFF by default) */}
+      {realStatus && (
+        <section className="panel" style={{ borderColor: realStatus.enabled ? "rgba(244,63,94,0.65)" : undefined }}>
+          <div className="panel-header">
+            <div>
+              <h2 className="panel-title">Real Account Gate (OFF by Default — $100 Hard Cap)</h2>
+              <span className="muted">
+                Separate keys &amp; DB records. Requires approved model, 90-day profitable demo history after costs,
+                withdrawal-disabled API keys, and explicit confirmation. Max 2 open trades · 1% risk · 3% daily loss · 20x max · isolated SL.
+              </span>
+            </div>
+            <span className={`pill ${realStatus.enabled ? "danger" : "idle"}`}>
+              {realStatus.enabled ? "REAL ENABLED" : "REAL OFF"}
+            </span>
+          </div>
+
+          <div className="preview-metrics-grid" style={{ marginBottom: 12 }}>
+            {Object.entries(realStatus.gates).map(([k, g]) => (
+              <div key={k} className="preview-metric">
+                <span className="muted">{k.replace(/_/g, " ").toUpperCase()}</span>
+                <strong className={g.passed ? "pos" : "neg"}>{g.passed ? "PASS" : "BLOCKED"}</strong>
+                <span className="lev-sub">{g.reason}</span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            {!realStatus.enabled ? (
+              <>
+                <input
+                  style={{ minWidth: 280 }}
+                  placeholder={`Type: ${realStatus.required_confirm_phrase}`}
+                  value={confirmPhrase}
+                  onChange={(e) => setConfirmPhrase(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-danger"
+                  disabled={busy || !realStatus.can_enable_on_confirm}
+                  onClick={async () => {
+                    setBusy(true);
+                    setError(null);
+                    try {
+                      await enableRealAccount(confirmPhrase);
+                      setConfirmPhrase("");
+                      setNotice("Real Account enabled after passing all 6 safety gates.");
+                      await loadSettings();
+                    } catch (e) {
+                      setError(e instanceof Error ? e.message : "Failed to enable Real Account");
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  Confirm &amp; Enable Real Account
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  await disableRealAccount();
+                  setNotice("Real Account disabled.");
+                  await loadSettings();
+                  setBusy(false);
+                }}
+              >
+                Disable Real Account
+              </button>
+            )}
+
+            {!realStatus.kill_switch_triggered ? (
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  await triggerRealKillSwitch("manual_dashboard_real_kill");
+                  setNotice("Real Account kill switch triggered.");
+                  await loadSettings();
+                  setBusy(false);
+                }}
+              >
+                Real Kill Switch
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  await resetRealKillSwitch();
+                  setNotice("Real Account kill switch reset (Real Account remains OFF).");
+                  await loadSettings();
+                  setBusy(false);
+                }}
+              >
+                Reset Real Kill Switch
+              </button>
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

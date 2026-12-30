@@ -66,7 +66,7 @@ export function LiveChart({
   marketSymbols,
   topPickSymbols,
 }: LiveChartProps) {
-  const [timeframe, setTimeframe] = useState<"15m" | "1h" | "4h">("1h");
+  const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h" | "4h">("30m");
   const [showEma, setShowEma] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -574,7 +574,7 @@ export function LiveChart({
 
         <div className="chart-controls">
           <div className="segmented">
-            {(["15m", "1h", "4h"] as const).map((tf) => (
+            {(["15m", "30m", "1h", "4h"] as const).map((tf) => (
               <button
                 key={tf}
                 type="button"

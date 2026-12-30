@@ -78,21 +78,67 @@ def run_hourly_demo_trading_job() -> dict[str, object]:
         return DemoTradingSupervisor().run_hourly_cycle(session=session)
 
 
+def run_30m_auto_trading_job() -> dict[str, object]:
+    """Scheduled 30-minute UTC job (at :01 and :31 UTC after 30m candles close):
+    auto-collect & fill missing 30m candles, auto-close SL/TP/time-limit exits,
+    run Market Safety Filter, and execute running demo bots."""
+    with get_session_factory()() as session:
+        return DemoTradingSupervisor().run_30m_auto_cycle(session=session)
+
+
+def run_daily_retraining_job() -> dict[str, object]:
+    """Daily 00:15 UTC universal 30m cross-coin retraining; promotes ONLY if better on unseen OOS data."""
+    from app.scanner.all_coin import train_universal_cross_coin_model
+
+    with get_session_factory()() as session:
+        try:
+            mv = train_universal_cross_coin_model(session=session, timeframe="30m")
+            return {
+                "symbol": mv.symbol,
+                "timeframe": mv.timeframe,
+                "version_tag": mv.version_tag,
+                "status": mv.status,
+                "approved_for_auto": mv.approved_for_auto,
+                "decision_reason": mv.decision_reason,
+            }
+        except Exception as exc:
+            logger.warning("Daily 30m universal retraining skipped/failed: %s", exc)
+            return {"status": "error", "error": str(exc)}
+
+
 def create_weekly_scheduler(
     job_func: Callable[[], object] = run_weekly_retraining_cycle,
     daily_email_func: Callable[[], object] = run_daily_summary_job,
     hourly_trading_func: Callable[[], object] = run_hourly_demo_trading_job,
+    auto_30m_func: Callable[[], object] = run_30m_auto_trading_job,
+    daily_retrain_func: Callable[[], object] = run_daily_retraining_job,
 ) -> BackgroundScheduler:
     """Create BackgroundScheduler with:
-    1. Hourly UTC trading/collection/safety scan at minute 1 (after 1h candle close)
-    2. Daily 20:00 Asia/Colombo summary email via Resend
-    3. Weekly Sunday 01:00 UTC model retraining
+    1. 30-minute UTC Auto Run (:01 and :31 UTC after 30m candle close)
+    2. Hourly UTC trading/collection/safety scan at minute 1
+    3. Daily 00:15 UTC universal model retraining (replace only if better OOS)
+    4. Daily 20:00 Asia/Colombo summary email via Resend
+    5. Weekly Sunday 01:00 UTC per-symbol model retraining
     """
     scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler.add_job(
+        auto_30m_func,
+        trigger=CronTrigger(minute="1,31", timezone="UTC"),
+        id="auto_run_30m_cycle",
+        replace_existing=True,
+        max_instances=1,
+    )
     scheduler.add_job(
         hourly_trading_func,
         trigger=CronTrigger(minute=1, timezone="UTC"),
         id="hourly_demo_trading_cycle",
+        replace_existing=True,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        daily_retrain_func,
+        trigger=CronTrigger(hour=0, minute=15, timezone="UTC"),
+        id="daily_model_retraining",
         replace_existing=True,
         max_instances=1,
     )
