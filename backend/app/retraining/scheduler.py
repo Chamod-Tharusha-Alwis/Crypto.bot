@@ -1,0 +1,75 @@
+"""Weekly APScheduler setup for automated Sunday UTC retraining."""
+
+from __future__ import annotations
+
+import logging
+from typing import Callable
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from app.db.session import get_session_factory
+from app.retraining.service import retrain_and_maybe_promote
+from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO, MARKET_TYPE_SPOT
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_RETRAIN_TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("BTCUSDT", MARKET_TYPE_FUTURES, "1h"),
+    ("BTCUSDT", MARKET_TYPE_SPOT, "1h"),
+    ("XAUUSD", MARKET_TYPE_MT5_DEMO, "1h"),
+)
+
+
+def run_weekly_retraining_cycle(
+    targets: tuple[tuple[str, str, str], ...] = DEFAULT_RETRAIN_TARGETS,
+) -> list[dict[str, object]]:
+    """Run retraining & unseen-data promotion checks for each separated (symbol, market_type)."""
+    results: list[dict[str, object]] = []
+    session_factory = get_session_factory()
+    for symbol, market_type, timeframe in targets:
+        with session_factory() as session:
+            try:
+                mv = retrain_and_maybe_promote(
+                    session=session,
+                    symbol=symbol,
+                    market_type=market_type,
+                    timeframe=timeframe,
+                )
+                results.append(
+                    {
+                        "symbol": symbol,
+                        "market_type": market_type,
+                        "version_tag": mv.version_tag,
+                        "status": mv.status,
+                        "decision_reason": mv.decision_reason,
+                    }
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Weekly retraining skipped/failed for %s/%s: %s", symbol, market_type, exc
+                )
+                results.append(
+                    {
+                        "symbol": symbol,
+                        "market_type": market_type,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                )
+    return results
+
+
+def create_weekly_scheduler(
+    job_func: Callable[[], object] = run_weekly_retraining_cycle,
+) -> BackgroundScheduler:
+    """Create a UTC BackgroundScheduler with weekly Sunday 01:00 UTC retraining job."""
+    scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler.add_job(
+        job_func,
+        trigger=CronTrigger(day_of_week="sun", hour=1, minute=0, timezone="UTC"),
+        id="weekly_model_retraining",
+        replace_existing=True,
+        max_instances=1,
+    )
+    return scheduler

@@ -1,0 +1,314 @@
+"""Weekly retraining, unseen holdout challenger evaluation, promotion gate, and atomic rollback."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.backtest.engine import BacktestConfig, BacktestResult, run_backtest
+from app.collector.service import load_candles_df, load_funding_rates_df
+from app.config import get_settings
+from app.db.models import ModelVersion
+from app.indicators.engine import FEATURE_COLUMNS
+from app.ml.dataset import build_supervised_dataset, probabilities_to_signals
+from app.ml.walk_forward import (
+    run_walk_forward_evaluation,
+    save_model_artifact,
+    train_lightgbm_classifier,
+)
+from app.risk.engine import get_or_create_bot_state
+from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT
+
+
+@dataclass(frozen=True)
+class PromotionPolicy:
+    min_oos_trades: int = 3
+    max_oos_drawdown_pct: float = 0.15
+    require_beat_champion_return: bool = True
+    require_beat_champion_sharpe: bool = True
+    min_initial_return_pct: float = 0.0
+
+
+def evaluate_model_on_holdout(
+    model: lgb.Booster,
+    holdout_df: pd.DataFrame,
+    backtest_config: BacktestConfig,
+    funding_df: pd.DataFrame | None = None,
+    threshold: float = 0.55,
+) -> BacktestResult:
+    """Evaluate a trained LightGBM booster on a strictly unseen holdout DataFrame."""
+    probs = model.predict(holdout_df[list(FEATURE_COLUMNS)])
+    signals = probabilities_to_signals(
+        np.asarray(probs), market_type=backtest_config.market_type, threshold=threshold
+    )
+    return run_backtest(holdout_df, signals, config=backtest_config, funding_df=funding_df)
+
+
+def should_promote_candidate(
+    candidate_metrics: dict[str, object],
+    champion_metrics: dict[str, object] | None,
+    policy: PromotionPolicy = PromotionPolicy(),
+) -> tuple[bool, str]:
+    """Decide honestly whether a candidate model beats the champion on unseen data."""
+    c_trades = int(candidate_metrics.get("total_trades", 0))
+    c_dd = float(candidate_metrics.get("max_drawdown_pct", 1.0))
+    c_ret = float(candidate_metrics.get("total_return_pct", -1.0))
+    c_sharpe = float(candidate_metrics.get("annualized_sharpe", -999.0))
+
+    if c_trades < policy.min_oos_trades:
+        return (
+            False,
+            f"Rejected: candidate made {c_trades} unseen trades (< min {policy.min_oos_trades}).",
+        )
+    if c_dd > policy.max_oos_drawdown_pct:
+        return (
+            False,
+            f"Rejected: candidate unseen max drawdown {c_dd:.2%} > limit {policy.max_oos_drawdown_pct:.2%}.",
+        )
+
+    if champion_metrics is None:
+        if c_ret <= policy.min_initial_return_pct:
+            return (
+                False,
+                f"Rejected initial candidate: unseen net return {c_ret:.2%} <= {policy.min_initial_return_pct:.2%}.",
+            )
+        return (
+            True,
+            f"Promoted initial champion: unseen return={c_ret:.2%}, Sharpe={c_sharpe:.2f}, max_dd={c_dd:.2%}.",
+        )
+
+    ch_ret = float(champion_metrics.get("total_return_pct", 0.0))
+    ch_sharpe = float(champion_metrics.get("annualized_sharpe", 0.0))
+
+    if policy.require_beat_champion_return and c_ret <= ch_ret:
+        return (
+            False,
+            f"Rejected: candidate unseen return ({c_ret:.2%}) did not beat champion ({ch_ret:.2%}).",
+        )
+    if policy.require_beat_champion_sharpe and c_sharpe < ch_sharpe:
+        return (
+            False,
+            f"Rejected: candidate unseen Sharpe ({c_sharpe:.2f}) < champion ({ch_sharpe:.2f}).",
+        )
+
+    return (
+        True,
+        f"Promoted: candidate beat champion on unseen data "
+        f"(return {c_ret:.2%} vs {ch_ret:.2%}, Sharpe {c_sharpe:.2f} vs {ch_sharpe:.2f}).",
+    )
+
+
+def retrain_and_maybe_promote(
+    session: Session,
+    symbol: str,
+    market_type: str,
+    timeframe: str = "1h",
+    artifacts_root: Path | None = None,
+    policy: PromotionPolicy = PromotionPolicy(),
+    horizon: int = 4,
+    purge_bars: int = 5,
+    holdout_bars: int = 60,
+    threshold: float = 0.55,
+    random_state: int = 42,
+    holdout_evaluator: Callable[[lgb.Booster, pd.DataFrame, BacktestConfig, pd.DataFrame | None], dict[str, object]]
+    | None = None,
+) -> ModelVersion:
+    """Train a candidate LightGBM model, compare against active champion on strictly unseen holdout,
+    and promote ONLY if it wins on unseen data."""
+    sym = symbol.upper().strip()
+    tf = timeframe.lower().strip()
+    root = artifacts_root or get_settings().model_artifacts_dir
+
+    candles_df = load_candles_df(session, sym, market_type, tf)
+    if len(candles_df) < 260:
+        raise ValueError(
+            f"Insufficient closed candles for ({sym}, {market_type}, {tf}): "
+            f"got {len(candles_df)}, need >= 260."
+        )
+
+    funding_df = (
+        load_funding_rates_df(session, sym) if market_type == MARKET_TYPE_FUTURES else None
+    )
+    bot_state = get_or_create_bot_state(session, sym, market_type)
+    bt_cfg = BacktestConfig(
+        symbol=sym,
+        market_type=market_type,
+        leverage=1 if market_type == MARKET_TYPE_SPOT else bot_state.leverage,
+        margin_mode="cash" if market_type == MARKET_TYPE_SPOT else bot_state.margin_mode,
+        position_mode=bot_state.position_mode,
+    )
+
+    # Full walk-forward evaluation for honest baseline comparison report.
+    wf_report = run_walk_forward_evaluation(
+        candles_df=candles_df,
+        backtest_config=bt_cfg,
+        timeframe=tf,
+        funding_df=funding_df,
+        horizon=horizon,
+        purge_bars=purge_bars,
+        initial_train_size=max(120, len(candles_df) - 180),
+        test_size=min(50, max(20, holdout_bars // 2)),
+        threshold=threshold,
+        random_state=random_state,
+    )
+
+    # Strictly unseen holdout split for head-to-head champion vs challenger comparison.
+    dataset = build_supervised_dataset(candles_df, horizon=horizon)
+    holdout_start = len(dataset) - holdout_bars
+    train_end = holdout_start - purge_bars
+    if train_end < 80:
+        raise ValueError("Dataset too short for purged holdout challenger evaluation.")
+
+    train_slice = dataset.iloc[:train_end]
+    holdout_slice = dataset.iloc[holdout_start:].reset_index(drop=True)
+
+    candidate_model = train_lightgbm_classifier(
+        train_slice, train_slice["target"], random_state=random_state
+    )
+
+    def _eval_fn(m: lgb.Booster) -> dict[str, object]:
+        if holdout_evaluator is not None:
+            return holdout_evaluator(m, holdout_slice, bt_cfg, funding_df)
+        return evaluate_model_on_holdout(
+            m, holdout_slice, bt_cfg, funding_df=funding_df, threshold=threshold
+        ).summary_dict()
+
+    cand_holdout_metrics = _eval_fn(candidate_model)
+
+    active_champ = session.scalar(
+        select(ModelVersion)
+        .where(
+            ModelVersion.symbol == sym,
+            ModelVersion.market_type == market_type,
+            ModelVersion.status == "active",
+        )
+        .order_by(ModelVersion.promoted_at.desc())
+    )
+
+    champ_holdout_metrics: dict[str, object] | None = None
+    if active_champ is not None and Path(active_champ.artifact_path).exists():
+        champ_booster = lgb.Booster(model_file=active_champ.artifact_path)
+        champ_holdout_metrics = _eval_fn(champ_booster)
+
+    promote, reason = should_promote_candidate(
+        candidate_metrics=cand_holdout_metrics,
+        champion_metrics=champ_holdout_metrics,
+        policy=policy,
+    )
+
+    now = datetime.now(timezone.utc)
+    version_tag = f"{sym.lower()}_{market_type}_{tf}_{now.strftime('%Y%m%dT%H%M%S%fZ')}"
+    comparison = {
+        **wf_report.to_comparison_dict(),
+        "unseen_holdout_candidate": cand_holdout_metrics,
+        "unseen_holdout_champion": champ_holdout_metrics,
+    }
+    artifact_path = save_model_artifact(
+        model=candidate_model,
+        artifacts_root=root,
+        symbol=sym,
+        market_type=market_type,
+        version_tag=version_tag,
+        metadata={
+            "decision_reason": reason,
+            "promoted": promote,
+            "comparison": comparison,
+        },
+    )
+
+    new_mv = ModelVersion(
+        symbol=sym,
+        market_type=market_type,
+        timeframe=tf,
+        version_tag=version_tag,
+        artifact_path=str(artifact_path),
+        train_start=wf_report.train_start,
+        train_end=wf_report.train_end,
+        val_start=pd.Timestamp(holdout_slice.iloc[0]["open_time"]).tz_convert("UTC").to_pydatetime(),
+        val_end=pd.Timestamp(holdout_slice.iloc[-1]["close_time"]).tz_convert("UTC").to_pydatetime(),
+        metrics_json=cand_holdout_metrics,
+        baseline_comparison_json=comparison,
+        status="active" if promote else "rejected",
+        decision_reason=reason,
+        promoted_at=now if promote else None,
+    )
+    session.add(new_mv)
+    session.flush()
+
+    if promote:
+        if active_champ is not None:
+            active_champ.status = "retired"
+        bot_state.active_model_id = new_mv.id
+        bot_state.updated_at = now
+
+    session.commit()
+    session.refresh(new_mv)
+    return new_mv
+
+
+def rollback_model(
+    session: Session,
+    symbol: str,
+    market_type: str,
+    target_model_id: int | None = None,
+) -> ModelVersion:
+    """Atomically roll back active model for (symbol, market_type) to a previous retired version."""
+    sym = symbol.upper().strip()
+    bot_state = get_or_create_bot_state(session, sym, market_type)
+
+    current_active = session.scalar(
+        select(ModelVersion)
+        .where(
+            ModelVersion.symbol == sym,
+            ModelVersion.market_type == market_type,
+            ModelVersion.status == "active",
+        )
+        .order_by(ModelVersion.promoted_at.desc())
+    )
+
+    if target_model_id is not None:
+        target = session.get(ModelVersion, target_model_id)
+        if target is None:
+            raise ValueError(f"Target model_version id={target_model_id} not found.")
+        if target.symbol != sym or target.market_type != market_type:
+            raise ValueError(
+                f"Cannot cross-assign model ({target.symbol}, {target.market_type}) "
+                f"onto ({sym}, {market_type})."
+            )
+    else:
+        target = session.scalar(
+            select(ModelVersion)
+            .where(
+                ModelVersion.symbol == sym,
+                ModelVersion.market_type == market_type,
+                ModelVersion.status == "retired",
+            )
+            .order_by(ModelVersion.promoted_at.desc(), ModelVersion.id.desc())
+        )
+        if target is None:
+            raise ValueError(f"No prior retired model available for rollback on ({sym}, {market_type}).")
+
+    if not Path(target.artifact_path).exists():
+        raise FileNotFoundError(f"Rollback model artifact missing at {target.artifact_path}")
+
+    now = datetime.now(timezone.utc)
+    if current_active is not None and current_active.id != target.id:
+        current_active.status = "rolled_back"
+        current_active.decision_reason = f"Rolled back to {target.version_tag} at {now.isoformat()}"
+
+    target.status = "active"
+    target.promoted_at = now
+    bot_state.active_model_id = target.id
+    bot_state.updated_at = now
+
+    session.commit()
+    session.refresh(target)
+    return target
