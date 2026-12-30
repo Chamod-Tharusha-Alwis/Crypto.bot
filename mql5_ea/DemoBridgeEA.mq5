@@ -4,12 +4,12 @@
 //|  NEVER ALLOWS REAL-MONEY ACCOUNTS (ACCOUNT_TRADE_MODE_DEMO ONLY) |
 //+------------------------------------------------------------------+
 #property copyright "Algo Trading Platform (DEMO ONLY)"
-#property version   "1.20"
+#property version   "1.30"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-input string InpBackendBaseUrl   = "https://trading-bot-backend.onrender.com"; // Configurable HTTPS Render URL or http://127.0.0.1:8000 (whitelist in MT5 Options->Expert Advisors)
+input string InpBackendBaseUrl   = "https://trade.chamodtharusha.com.lk"; // Configurable HTTPS domain (or http://127.0.0.1:8000 for local dev) — whitelist in MT5 Options->Expert Advisors
 input string InpBridgeToken      = "";                      // Match MT5_EA_BRIDGE_TOKEN in Render/.env (never commit)
 input string InpSymbol           = "XAUUSD";                // Gold symbol on demo broker
 input ENUM_TIMEFRAMES InpTF      = PERIOD_H1;               // Primary timeframe

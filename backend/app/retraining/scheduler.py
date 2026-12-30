@@ -9,6 +9,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.db.session import get_session_factory
+from app.observability.daily_report import send_daily_summary_email
 from app.retraining.service import retrain_and_maybe_promote
 from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO, MARKET_TYPE_SPOT
 
@@ -60,15 +61,32 @@ def run_weekly_retraining_cycle(
     return results
 
 
+def run_daily_summary_job() -> dict[str, object]:
+    """Scheduled daily 20:00 Asia/Colombo summary email job (always runs even with 0 trades)."""
+    with get_session_factory()() as session:
+        return send_daily_summary_email(session)
+
+
 def create_weekly_scheduler(
     job_func: Callable[[], object] = run_weekly_retraining_cycle,
+    daily_email_func: Callable[[], object] = run_daily_summary_job,
 ) -> BackgroundScheduler:
-    """Create a UTC BackgroundScheduler with weekly Sunday 01:00 UTC retraining job."""
+    """Create BackgroundScheduler with:
+    1. Weekly Sunday 01:00 UTC model retraining
+    2. Daily 20:00 Asia/Colombo summary email via Resend
+    """
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(
         job_func,
         trigger=CronTrigger(day_of_week="sun", hour=1, minute=0, timezone="UTC"),
         id="weekly_model_retraining",
+        replace_existing=True,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        daily_email_func,
+        trigger=CronTrigger(hour=20, minute=0, timezone="Asia/Colombo"),
+        id="daily_summary_email_colombo",
         replace_existing=True,
         max_instances=1,
     )

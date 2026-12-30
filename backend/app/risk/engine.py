@@ -125,6 +125,17 @@ def trigger_kill_switch(session: Session, symbol: str, market_type: str, reason:
     state.updated_at = datetime.now(timezone.utc)
     session.commit()
     session.refresh(state)
+
+    # Instant alert for EVERY kill switch trigger (manual or automatic 3% daily loss limit).
+    try:
+        from app.observability.alerts import dispatch_alert
+        from app.observability.logging import record_system_log
+
+        msg = f"KILL SWITCH TRIGGERED on {state.symbol}/{state.market_type}: {reason}"
+        record_system_log(session, "CRITICAL", "risk_engine", msg)
+        dispatch_alert(session, "CRITICAL", "kill_switch", msg)
+    except Exception:
+        pass
     return state
 
 

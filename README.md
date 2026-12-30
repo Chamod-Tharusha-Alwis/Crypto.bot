@@ -43,7 +43,17 @@ docker compose up -d --build
 - Dashboard: `http://localhost:3000`
 - Backend API & `/health`: `http://localhost:8000/health`
 
-## 2. Cloud Deployment: Render (Backend + Postgres) & Vercel (Frontend)
+## 2. Ubuntu ARM64 Self-Hosted Production (Caddy Auto-HTTPS)
+
+Deploy on an Ubuntu ARM64 (`aarch64`) server for **`https://trade.chamodtharusha.com.lk`** using [docker-compose.prod.yml](docker-compose.prod.yml) and [deploy/Caddyfile](deploy/Caddyfile):
+
+- **Exposed ports**: ONLY `80` and `443` via Caddy (automatic Let's Encrypt TLS). PostgreSQL, FastAPI backend, frontend, and `db-backup` remain strictly private on `internal_net`.
+- **Auto-restart**: `restart: unless-stopped` on every container + Docker healthchecks.
+- **Daily Email Summary**: sent automatically at **20:00 Asia/Colombo** via Resend HTTPS API (`RESEND_API_KEY`, `ALERT_EMAIL_TO=chamodtharusha13@gmail.com`), even with 0 trades; instant alerts for errors and kill switch.
+- **Daily DB Backup**: `db-backup` runs `pg_dump` daily at `02:00 UTC` into `./backups/` with SHA-256 checksums and 14-day retention; restore with `deploy/backup/restore.sh`.
+- **MT5 EA**: configure `InpBackendBaseUrl=https://trade.chamodtharusha.com.lk` and whitelist `https://trade.chamodtharusha.com.lk` in MT5 `Tools -> Options -> Expert Advisors -> Allow WebRequest`.
+
+## 2b. Cloud Alternative: Render (Backend + Postgres) & Vercel (Frontend)
 
 ### Render (Backend + Managed PostgreSQL + Migrations)
 This repository includes [render.yaml](render.yaml). On Render, choose **New -> Blueprint** and connect your repo (or create the Postgres DB + Docker Web Service manually):

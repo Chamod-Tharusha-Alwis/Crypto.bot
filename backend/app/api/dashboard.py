@@ -27,6 +27,7 @@ from app.db.models import (
     Trade,
 )
 from app.observability.alerts import dispatch_alert
+from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log
 from app.retraining.service import rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
@@ -387,6 +388,20 @@ def build_dashboard_router(
             "delivery_error": alert.delivery_error,
             "email_configured": bool(settings.resend_api_key and settings.alert_email_to),
             "recipient": settings.alert_email_to or None,
+        }
+
+    @router.post("/reports/daily/send")
+    def trigger_daily_report_email(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Trigger the daily summary email immediately (same format as 20:00 Asia/Colombo schedule)."""
+        res = send_daily_summary_email(db)
+        return {
+            "alert_id": res["alert_id"],
+            "subject": res["subject"],
+            "delivered": res["delivered"],
+            "delivery_error": res["delivery_error"],
+            "recipient": res["recipient"],
+            "trade_count_24h": res["summary"]["trade_count_24h"],
+            "net_pnl_after_fees": res["summary"]["net_pnl_after_fees"],
         }
 
     @router.get("/scanner/universe")

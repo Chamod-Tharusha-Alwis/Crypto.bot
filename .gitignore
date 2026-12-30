@@ -16,11 +16,12 @@ venv/
 dist/
 build/
 
-# Local DB / artifacts / logs
+# Local DB / artifacts / logs / backups
 *.db
 *.sqlite
 *.sqlite3
 artifacts/
+backups/
 logs/
 *.log
 

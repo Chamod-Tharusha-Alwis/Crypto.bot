@@ -1,0 +1,117 @@
+# Production Ubuntu ARM64 Docker Compose (DEMO ONLY)
+# - Exposes ONLY ports 80 and 443 via Caddy (automatic HTTPS for trade.chamodtharusha.com.lk)
+# - Keeps PostgreSQL, FastAPI backend, frontend, and db-backup strictly private on internal network
+# - restart: unless-stopped on every service
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-trader}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-trading_bot}
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-trader} -d ${POSTGRES_DB:-trading_bot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: true
+    environment:
+      TRADING_MODE: paper_demo
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-trader}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-trading_bot}
+      CORS_ALLOW_ORIGINS: https://${DOMAIN:-trade.chamodtharusha.com.lk}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-chamodtharusha13@gmail.com}
+      TZ: UTC
+    volumes:
+      - ./artifacts:/app/artifacts
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    networks:
+      - internal_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ > /dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:-trade.chamodtharusha.com.lk}
+      ACME_EMAIL: ${ALERT_EMAIL_TO:-chamodtharusha13@gmail.com}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal_net
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+  db-backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-trader}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      PGDATABASE: ${POSTGRES_DB:-trading_bot}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_DIR: /backups
+    volumes:
+      - ./deploy/backup:/scripts:ro
+      - ./backups:/backups
+    entrypoint: ["/bin/sh", "/scripts/entrypoint.sh"]
+    networks:
+      - internal_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+networks:
+  internal_net:
+    driver: bridge
+
+volumes:
+  pgdata_prod:
+  caddy_data:
+  caddy_config:
