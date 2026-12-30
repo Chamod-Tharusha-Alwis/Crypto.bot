@@ -68,6 +68,11 @@ def should_promote_candidate(
             False,
             f"Rejected: candidate made {c_trades} unseen trades (< min {policy.min_oos_trades}).",
         )
+    if c_sharpe > 4.0:
+        return (
+            False,
+            f"Rejected (audit warning): candidate unseen Sharpe ({c_sharpe:.2f} > 4.0) is unrealistic.",
+        )
     if c_dd > policy.max_oos_drawdown_pct:
         return (
             False,
@@ -75,10 +80,10 @@ def should_promote_candidate(
         )
 
     if champion_metrics is None:
-        if c_ret <= policy.min_initial_return_pct:
+        if c_ret <= max(0.0, policy.min_initial_return_pct):
             return (
                 False,
-                f"Rejected initial candidate: unseen net return {c_ret:.2%} <= {policy.min_initial_return_pct:.2%}.",
+                f"Rejected initial candidate: unseen net return {c_ret:.2%} <= {max(0.0, policy.min_initial_return_pct):.2%}.",
             )
         return (
             True,
@@ -92,6 +97,11 @@ def should_promote_candidate(
         return (
             False,
             f"Rejected: candidate unseen return ({c_ret:.2%}) did not beat champion ({ch_ret:.2%}).",
+        )
+    if c_ret <= 0.0:
+        return (
+            False,
+            f"Rejected: candidate has non-positive unseen net return ({c_ret:.2%} <= 0.00%).",
         )
     if policy.require_beat_champion_sharpe and c_sharpe < ch_sharpe:
         return (
@@ -181,7 +191,13 @@ def retrain_and_maybe_promote(
             m, holdout_slice, bt_cfg, funding_df=funding_df, threshold=threshold
         ).summary_dict()
 
-    cand_holdout_metrics = _eval_fn(candidate_model)
+    train_cutoff_dt = pd.Timestamp(train_slice.iloc[-1]["open_time"]).tz_convert("UTC").to_pydatetime()
+    cand_holdout_metrics = {
+        **dict(_eval_fn(candidate_model)),
+        "strict_train_cutoff_enforced": True,
+        "final_fit_cutoff_utc": train_cutoff_dt.isoformat(),
+        "timeframe": tf,
+    }
 
     active_champ = session.scalar(
         select(ModelVersion)
@@ -193,14 +209,48 @@ def retrain_and_maybe_promote(
         .order_by(ModelVersion.promoted_at.desc())
     )
 
+    champ_valid = True
+    champ_invalid_reason: str | None = None
     champ_holdout_metrics: dict[str, object] | None = None
-    if active_champ is not None and Path(active_champ.artifact_path).exists():
-        champ_booster = lgb.Booster(model_file=active_champ.artifact_path)
-        champ_holdout_metrics = _eval_fn(champ_booster)
+    if active_champ is not None:
+        ch_m = active_champ.metrics_json or {}
+        ch_ret_stored = float(ch_m.get("total_return_pct", 0.0) or 0.0)
+        ch_sharpe_stored = float(ch_m.get("annualized_sharpe", ch_m.get("sharpe", 0.0)) or 0.0)
+        if ch_ret_stored <= 0.0:
+            champ_valid = False
+            champ_invalid_reason = f"Negative/zero OOS return ({ch_ret_stored:.2%})"
+        elif ch_sharpe_stored > 4.0:
+            champ_valid = False
+            champ_invalid_reason = f"Audit warning: Sharpe {ch_sharpe_stored:.2f} > 4.0"
+        elif active_champ.timeframe.lower() != tf:
+            champ_valid = False
+            champ_invalid_reason = f"Timeframe mismatch ({active_champ.timeframe} != {tf})"
+
+        if champ_valid and Path(active_champ.artifact_path).exists():
+            # Enforce post-cutoff comparison: keep ONLY holdout rows strictly after champion's true cutoff!
+            if ch_m.get("strict_train_cutoff_enforced") and ch_m.get("final_fit_cutoff_utc"):
+                ch_cutoff = pd.Timestamp(ch_m["final_fit_cutoff_utc"]).tz_convert("UTC")
+            else:
+                t1 = pd.Timestamp(active_champ.train_end)
+                t2 = pd.Timestamp(active_champ.val_end)
+                t1 = t1.tz_localize("UTC") if t1.tzinfo is None else t1.tz_convert("UTC")
+                t2 = t2.tz_localize("UTC") if t2.tzinfo is None else t2.tz_convert("UTC")
+                ch_cutoff = max(t1, t2)
+            holdout_times = pd.to_datetime(holdout_slice["open_time"], utc=True)
+            post_holdout = holdout_slice.loc[holdout_times > ch_cutoff].reset_index(drop=True)
+            champ_booster = lgb.Booster(model_file=active_champ.artifact_path)
+            if holdout_evaluator is not None:
+                champ_holdout_metrics = holdout_evaluator(champ_booster, holdout_slice, bt_cfg, funding_df)
+            elif len(post_holdout) >= 10:
+                champ_holdout_metrics = evaluate_model_on_holdout(
+                    champ_booster, post_holdout, bt_cfg, funding_df=funding_df, threshold=threshold
+                ).summary_dict()
+            else:
+                champ_holdout_metrics = ch_m
 
     promote, reason = should_promote_candidate(
         candidate_metrics=cand_holdout_metrics,
-        champion_metrics=champ_holdout_metrics,
+        champion_metrics=champ_holdout_metrics if champ_valid else None,
         policy=policy,
     )
 
@@ -231,7 +281,7 @@ def retrain_and_maybe_promote(
         version_tag=version_tag,
         artifact_path=str(artifact_path),
         train_start=wf_report.train_start,
-        train_end=wf_report.train_end,
+        train_end=train_cutoff_dt,
         val_start=pd.Timestamp(holdout_slice.iloc[0]["open_time"]).tz_convert("UTC").to_pydatetime(),
         val_end=pd.Timestamp(holdout_slice.iloc[-1]["close_time"]).tz_convert("UTC").to_pydatetime(),
         metrics_json=cand_holdout_metrics,
@@ -248,6 +298,14 @@ def retrain_and_maybe_promote(
         if active_champ is not None:
             active_champ.status = "retired"
         bot_state.active_model_id = new_mv.id
+        bot_state.updated_at = now
+    elif active_champ is not None and not champ_valid:
+        active_champ.status = "invalid"
+        active_champ.approved_for_auto = False
+        active_champ.decision_reason = f"Demoted from ACTIVE (invalid): {champ_invalid_reason}"
+        bot_state.active_model_id = None
+        if bot_state.execution_mode == "auto_demo":
+            bot_state.execution_mode = "signal_only"
         bot_state.updated_at = now
 
     session.commit()

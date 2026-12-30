@@ -231,24 +231,37 @@ def test_same_unseen_period_head_to_head_vs_legacy_61pct_sharpe10_and_all_5_bots
         _seed_candles(s, "BTCUSDT", MARKET_TYPE_SPOT, "1h", now, n=320, seed=50)
         # Intentionally leave XAUUSD mt5_demo EMPTY -> MUST report missing_data, NEVER fake!
 
-        # 1. Train initial ALL_MARKET_AI model, then stamp legacy 61.51% / Sharpe 10.22 metrics on it
+        # 1. Train initial ALL_MARKET_AI model on short 320-bar window (<30 OOS trades -> audit warning!)
+        # Under strict model selection, an audit-warned model MUST NOT become ACTIVE (status == rejected).
         mv1 = train_universal_cross_coin_model(s, timeframe="30m", artifacts_dir=tmp_path)
-        assert mv1.status == "active"
+        assert mv1.status == "rejected"
         assert Path(mv1.artifact_path).is_file()
-        mv1.metrics_json = {**(mv1.metrics_json or {}), "total_return_pct": 0.6151, "sharpe": 10.22}
+
+        # Simulate a legacy e8ee37-style active model stamped with 61.51% / Sharpe 10.22 (no strict cutoff)
+        mv1.status = "active"
+        mv1.approved_for_auto = True
+        mv1.metrics_json = {
+            "total_return_pct": 0.6151,
+            "sharpe": 10.22,
+            "oos_trades": 18,
+            "coins_trained": 2,
+        }
         s.commit()
 
-        # 2. Retrain challenger -> evaluates BOTH active & challenger on EXACT SAME unseen period!
+        # 2. Retrain challenger -> detects legacy model trained through comparison period & demotes invalid active!
         mv2 = train_universal_cross_coin_model(s, timeframe="30m", artifacts_dir=tmp_path)
         cmp = (mv2.baseline_comparison_json or {}).get("same_period_comparison")
         assert cmp is not None
-        assert cmp["comparison_mode"] == "same_unseen_period_head_to_head"
+        assert cmp["comparison_mode"] == "no_post_cutoff_overlap_excluded"
+        assert cmp["active_trained_on_comparison_period"] is True
+        assert cmp["active_model_valid"] is False
         assert cmp["active_version_tag"] == mv1.version_tag
         assert cmp["active_stored_legacy_return_pct"] == pytest.approx(0.6151)
         assert cmp["active_stored_legacy_sharpe"] == pytest.approx(10.22)
-        # Re-evaluated on the actual clean unseen period, NOT blindly trusting 61.51% / 10.22!
-        assert cmp["active_same_period_return_pct"] != pytest.approx(0.6151)
         assert cmp["round_trip_cost"] == pytest.approx(0.0018)
+        s.refresh(mv1)
+        assert mv1.status == "invalid"
+        assert mv1.approved_for_auto is False
 
         # 3. Train & evaluate ALL 5 bots honestly
         results = train_and_evaluate_all_bots(s, artifacts_dir=tmp_path)

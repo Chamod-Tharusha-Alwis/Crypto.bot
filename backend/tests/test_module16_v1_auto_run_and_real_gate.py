@@ -173,18 +173,26 @@ def test_30m_scheduler_30m_backtest_daily_retrain_gate_and_auto_close(
     # 3. Daily retraining unseen-data gate: keeps superior active model, rejects worse challenger!
     now = datetime(2026, 6, 15, 0, 15, tzinfo=timezone.utc)
     with Session(migrated_db) as session:
-        # Seed a strong active model with high OOS metrics (Sharpe 5.0, return 50%)
+        # Seed a valid superior active model (passes audit: return=25%, Sharpe=2.4, 65 trades, 70d OOS)
         strong = ModelVersion(
             symbol=ALL_MARKET_AI_SYMBOL,
             market_type=MARKET_TYPE_FUTURES,
             timeframe="30m",
             version_tag="strong_active_v1",
             artifact_path=str(tmp_path / "dummy.txt"),
-            train_start=now - timedelta(days=30),
-            train_end=now - timedelta(days=5),
-            val_start=now - timedelta(days=5),
-            val_end=now,
-            metrics_json={"total_return_pct": 0.50, "sharpe": 5.0},
+            train_start=now - timedelta(days=150),
+            train_end=now - timedelta(days=75),
+            val_start=now - timedelta(days=70),
+            val_end=now - timedelta(days=5),
+            metrics_json={
+                "total_return_pct": 0.25,
+                "sharpe": 2.4,
+                "oos_trades": 65,
+                "execution_lag_verified": True,
+                "non_overlapping_verified": True,
+                "strict_train_cutoff_enforced": True,
+                "final_fit_cutoff_utc": (now - timedelta(days=75)).isoformat(),
+            },
             baseline_comparison_json={},
             status="active",
             approved_for_auto=True,

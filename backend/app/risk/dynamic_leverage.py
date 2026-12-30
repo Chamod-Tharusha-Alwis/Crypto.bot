@@ -234,6 +234,31 @@ def select_dynamic_leverage(
             effective_cap, max(FUTURES_MIN_LEVERAGE, min(int(manual_cap), FUTURES_MAX_LEVERAGE))
         )
     safety_upper = (safety_filter_decision or "TRADE").upper()
+
+    # Hard PAUSE lock: PAUSE NEVER allows leverage or new entries (strictly 0x)!
+    if safety_upper == "PAUSE":
+        atr_str = f"{atr_pct:.2%}" if (atr_pct is not None and math.isfinite(atr_pct)) else "n/a"
+        pause_msg = "Market Safety Filter is PAUSE — 0x leverage, new entries blocked."
+        return DynamicLeverageResult(
+            symbol=sym,
+            selected_leverage=0,
+            safe_leverage=0,
+            min_leverage_requested=req_min,
+            max_leverage_requested=req_max,
+            coin_exchange_max_leverage=exch_max,
+            mmr=safe_mmr,
+            sl_ceiling_leverage=sl_ceiling,
+            volatility_tier_cap=vol_cap,
+            safety_cap=0,
+            isolated_margin_required=0.0,
+            leverage_reason=(
+                f"PAUSED 0x [range {req_min}x–{req_max}x] "
+                f"(safety PAUSE -> 0x; new entries blocked; ATR {atr_str})"
+            ),
+            skipped_below_min_leverage=True,
+            skip_reason=pause_msg,
+        )
+
     safety_cap = 1 if safety_upper == "REDUCE" else effective_cap
 
     if leverage_mode == "manual" and manual_cap is not None:

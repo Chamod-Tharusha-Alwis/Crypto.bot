@@ -1198,11 +1198,28 @@ export function App() {
                       </div>
                       <div className="wrap-anywhere">
                         Active Model:{" "}
-                        <strong>{bot.active_model_tag || "None trained"}</strong>{" "}
-                        {bot.active_model_tag && (
-                          <span className={`pill ${bot.active_model_approved ? "ok" : "warn"}`}>
-                            {bot.active_model_approved ? "APPROVED" : "UNAPPROVED"}
-                          </span>
+                        {bot.active_model_valid && bot.active_model_tag ? (
+                          <>
+                            <strong>{bot.active_model_tag}</strong>{" "}
+                            {bot.active_model_timeframe && (
+                              <span className="pill info">{bot.active_model_timeframe}</span>
+                            )}{" "}
+                            <span className={`pill ${bot.active_model_approved ? "ok" : "warn"}`}>
+                              {bot.active_model_approved ? "APPROVED" : "UNAPPROVED"}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span
+                              className="pill warn"
+                              title={(bot.active_model_invalid_reasons ?? ["No valid model"]).join(" | ")}
+                            >
+                              {bot.active_model_display || "No valid model"}
+                            </span>{" "}
+                            <span className="muted" style={{ fontSize: 11 }}>
+                              (signal-only · expects {bot.expected_timeframe || "1h"})
+                            </span>
+                          </>
                         )}
                       </div>
                       {bot.kill_switch_reason && (
@@ -1483,8 +1500,11 @@ export function App() {
                             {(s.expected_net_return * 100).toFixed(2)}%
                           </td>
                           <td>
-                            {s.selected_leverage ? `${s.selected_leverage}x` : "—"}
-                            {s.coin_exchange_max_leverage ? ` / ${s.coin_exchange_max_leverage}x max` : ""}
+                            {s.action_taken === "paused_by_safety_filter" || s.selected_leverage === 0
+                              ? "0x (PAUSED)"
+                              : s.selected_leverage
+                              ? `${s.selected_leverage}x${s.coin_exchange_max_leverage ? ` / ${s.coin_exchange_max_leverage}x max` : ""}`
+                              : "—"}
                           </td>
                           <td><span className="pill info">{s.action_taken}</span></td>
                           <td className="reason-cell">{s.reason || "—"}</td>
@@ -1500,7 +1520,13 @@ export function App() {
                             </span>
                           </td>
                           <td>{(sd.size_multiplier * 100).toFixed(0)}% size</td>
-                          <td>{sd.decision === "REDUCE" ? "Forced 1x" : "Dynamic"}</td>
+                          <td>
+                            {sd.decision === "PAUSE"
+                              ? "0x (BLOCKED)"
+                              : sd.decision === "REDUCE"
+                              ? "Forced 1x"
+                              : "Dynamic"}
+                          </td>
                           <td>{sd.macro_event || "safety_filter"}</td>
                           <td className="reason-cell">{sd.reasons.join("; ")}</td>
                         </tr>
@@ -1558,7 +1584,16 @@ export function App() {
                           <span className="lev-sub">{m.market_type} · {m.timeframe}</span>
                         </td>
                         <td>
-                          <span className={`pill ${m.status === "active" ? "ok" : "idle"}`}>
+                          <span
+                            className={`pill ${
+                              m.status === "active"
+                                ? "ok"
+                                : m.status === "invalid"
+                                ? "danger"
+                                : "idle"
+                            }`}
+                            title={(m.invalid_reasons ?? []).join(" | ")}
+                          >
                             {m.status}
                           </span>
                         </td>

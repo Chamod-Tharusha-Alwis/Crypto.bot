@@ -85,6 +85,7 @@ from app.scanner.universe import (
 )
 
 ALL_MARKET_AI_SYMBOL = "ALL_MARKET_AI"
+ALL_MARKET_AI_TIMEFRAME = "30m"
 
 UNIVERSAL_FEATURE_COLS: tuple[str, ...] = (
     "ret_1",
@@ -439,6 +440,50 @@ def audit_model_metrics(
     }
 
 
+def is_model_valid_for_active(
+    metrics_json: dict[str, Any] | None,
+    val_start: datetime | None = None,
+    val_end: datetime | None = None,
+    expected_timeframe: str | None = None,
+    model_timeframe: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Strict gate for whether a model may be ACTIVE (used for live inference or auto_demo).
+
+    A model is INVALID and MUST NOT be ACTIVE if ANY of the following hold:
+    - Out-of-sample return <= 0.0 (negative or zero OOS return)
+    - Integrity audit emits ANY warning (e.g. Sharpe > 4.0, <30 OOS trades, >50% on <60d,
+      high bad-demo-bar ratio, or legacy unverified validation run)
+    - Timeframe mismatch vs expected live scan timeframe (e.g. 1h model on 30m auto-run)
+    """
+    m = metrics_json or {}
+    reasons: list[str] = []
+
+    total_ret = float(m.get("total_return_pct", m.get("net_return_pct", 0.0)) or 0.0)
+    if total_ret <= 0.0:
+        reasons.append(f"Negative or zero out-of-sample return ({total_ret:.2%} <= 0.00%).")
+
+    audit = audit_model_metrics(m, val_start=val_start, val_end=val_end)
+    if audit["suspicious"]:
+        reasons.extend(audit["flags"])
+
+    if expected_timeframe and model_timeframe:
+        if model_timeframe.lower().strip() != expected_timeframe.lower().strip():
+            reasons.append(
+                f"Timeframe mismatch: model trained on {model_timeframe} but live scan runs on {expected_timeframe}."
+            )
+
+    return (len(reasons) == 0, reasons)
+
+
+def _to_utc_timestamp(dt: datetime | str | pd.Timestamp | None) -> pd.Timestamp | None:
+    if dt is None:
+        return None
+    ts = pd.Timestamp(dt)
+    if ts.tzinfo is None:
+        return ts.tz_localize("UTC")
+    return ts.tz_convert("UTC")
+
+
 def train_universal_cross_coin_model(
     session: Session,
     symbols: list[str] | None = None,
@@ -655,7 +700,16 @@ def train_universal_cross_coin_model(
     bh_stats = _portfolio_stats(per_period["bh_ret"])
     ma_stats = _portfolio_stats(per_period["ma_ret"])
 
-    # Fit final universal booster on full clean panel for artifact persistence
+    # Fit final universal booster STRICTLY on data <= final_train_cutoff (before val_start - purge)
+    # so the persisted artifact NEVER trains on ANY validation / comparison bar!
+    final_train_end_idx = max(40, min_train_ts - horizon - 1)
+    final_train_cutoff_ts = _to_utc_timestamp(unique_times[final_train_end_idx])
+    assert final_train_cutoff_ts is not None
+    final_train_cutoff_dt = final_train_cutoff_ts.to_pydatetime()
+    fit_panel = panel[panel["open_time"] <= unique_times[final_train_end_idx]]
+    if len(fit_panel) < 50:
+        fit_panel = panel.iloc[: max(50, min_train_ts)]
+
     final_params = {
         "objective": "binary",
         "metric": "binary_logloss",
@@ -669,14 +723,14 @@ def train_universal_cross_coin_model(
         "seed": 42,
         "num_threads": 2,
     }
-    if panel["target"].nunique() < 2:
-        y_fit = panel["target"].copy()
+    if fit_panel["target"].nunique() < 2:
+        y_fit = fit_panel["target"].copy()
         y_fit.iloc[0] = 1 - int(y_fit.iloc[0])
-        final_booster = lgb.train(final_params, lgb.Dataset(panel[feature_cols], label=y_fit), num_boost_round=10)
+        final_booster = lgb.train(final_params, lgb.Dataset(fit_panel[feature_cols], label=y_fit), num_boost_round=10)
     else:
         final_booster = lgb.train(
             final_params,
-            lgb.Dataset(panel[feature_cols], label=panel["target"]),
+            lgb.Dataset(fit_panel[feature_cols], label=fit_panel["target"]),
             num_boost_round=75,
         )
 
@@ -696,11 +750,14 @@ def train_universal_cross_coin_model(
         "coins_trained": len(panels),
         "symbols_trained": sorted(panel["symbol"].unique().tolist()),
         "feature_cols": feature_cols,
+        "timeframe": timeframe,
         "horizon_bars": horizon,
         "horizon_hours": round((horizon * bar_sec) / 3600.0, 2),
         "purge_gap_bars": horizon + 1,
         "execution_lag_verified": True,
         "non_overlapping_verified": True,
+        "strict_train_cutoff_enforced": True,
+        "final_fit_cutoff_utc": final_train_cutoff_dt.isoformat(),
         "max_concurrent_slots": MAX_OPEN_TRADES,
         "bad_demo_bars_dropped": total_dropped_bars,
         "bad_demo_spike_bars": total_spike_bars,
@@ -709,9 +766,15 @@ def train_universal_cross_coin_model(
     }
     integrity_audit = audit_model_metrics(metrics_json, val_start=val_start_dt, val_end=val_end_dt)
     metrics_json["integrity_audit"] = integrity_audit
+    model_valid, model_invalid_reasons = is_model_valid_for_active(
+        metrics_json, val_start=val_start_dt, val_end=val_end_dt
+    )
+    metrics_json["valid_for_active"] = model_valid
+    metrics_json["invalid_reasons"] = model_invalid_reasons
 
     beats_bh = m_stats["total_return_pct"] > bh_stats["total_return_pct"]
     beats_ma = m_stats["total_return_pct"] > ma_stats["total_return_pct"]
+    # Approval rules remain UNCHANGED.
     approved = bool(
         not integrity_audit["suspicious"]
         and n_trades >= 30
@@ -721,24 +784,24 @@ def train_universal_cross_coin_model(
         and beats_ma
     )
 
-    if approved:
+    if approved and model_valid:
         assessment = (
             f"Universal model beat Buy-and-Hold ({bh_stats['total_return_pct']:.2%}) and "
             f"MA baseline ({ma_stats['total_return_pct']:.2%}) with OOS net return "
             f"{m_stats['total_return_pct']:.2%} and Sharpe {m_stats['sharpe']:.2f} "
-            f"(verified non-overlapping, next-bar-open, demo spikes cleaned)."
+            f"(verified non-overlapping, next-bar-open, strict train cutoff, demo spikes cleaned)."
         )
     else:
         flag_note = (
-            f" Integrity flags: {'; '.join(integrity_audit['flags'])}"
-            if integrity_audit["flags"]
+            f" Validity/audit flags: {'; '.join(model_invalid_reasons)}"
+            if model_invalid_reasons
             else ""
         )
         assessment = (
-            f"HONEST OOS REPORT: Model did NOT pass auto-approval gate "
+            f"HONEST OOS REPORT: Model did NOT pass validity/approval gate "
             f"(OOS net={m_stats['total_return_pct']:.2%}, Sharpe={m_stats['sharpe']:.2f}, "
             f"PF={profit_factor:.2f}, trades={n_trades}; Buy-Hold={bh_stats['total_return_pct']:.2%}, "
-            f"MA={ma_stats['total_return_pct']:.2%}).{flag_note} Auto-demo remains BLOCKED."
+            f"MA={ma_stats['total_return_pct']:.2%}).{flag_note} Cannot be ACTIVE; auto-demo remains BLOCKED."
         )
 
     baseline_json = {
@@ -760,7 +823,7 @@ def train_universal_cross_coin_model(
     )
 
     now = datetime.now(timezone.utc)
-    # Archive previous active model ONLY if challenger beats active on the EXACT SAME unseen OOS period!
+    # Archive/demote previous active model ONLY using strictly post-cutoff data (after BOTH models' training cutoffs!)
     prev_active = session.scalar(
         select(ModelVersion).where(
             ModelVersion.symbol == target_sym,
@@ -768,19 +831,77 @@ def train_universal_cross_coin_model(
             ModelVersion.status == "active",
         )
     )
+    prev_valid = True
+    prev_invalid_reasons: list[str] = []
     beats_prev = True
     same_period_cmp: dict[str, Any] | None = None
     if prev_active is not None:
-        prev_stored_ret = float((prev_active.metrics_json or {}).get("total_return_pct", -999.0))
-        prev_stored_sharpe = float((prev_active.metrics_json or {}).get("sharpe", -999.0))
+        prev_m = prev_active.metrics_json or {}
+        prev_valid, prev_invalid_reasons = is_model_valid_for_active(
+            prev_m,
+            val_start=prev_active.val_start,
+            val_end=prev_active.val_end,
+            expected_timeframe=timeframe,
+            model_timeframe=prev_active.timeframe,
+        )
+        prev_stored_ret = float(prev_m.get("total_return_pct", -999.0))
+        prev_stored_sharpe = float(prev_m.get("sharpe", -999.0))
         prev_art_ok = bool(prev_active.artifact_path and Path(prev_active.artifact_path).is_file())
-        active_eval_ret = prev_stored_ret
-        active_eval_sharpe = prev_stored_sharpe
-        active_eval_dd = float((prev_active.metrics_json or {}).get("max_drawdown_pct", 0.0))
-        active_eval_trades = int((prev_active.metrics_json or {}).get("oos_trades", 0))
+
+        # True training cutoff of prev_active:
+        # Legacy models (like e8ee37) fit final_booster on the ENTIRE panel up to val_end!
+        # Only models with strict_train_cutoff_enforced=True stopped training at final_fit_cutoff_utc.
+        if prev_m.get("strict_train_cutoff_enforced") and prev_m.get("final_fit_cutoff_utc"):
+            prev_true_cutoff = _to_utc_timestamp(prev_m.get("final_fit_cutoff_utc"))
+        else:
+            c1 = _to_utc_timestamp(prev_active.train_end)
+            c2 = _to_utc_timestamp(prev_active.val_end)
+            if c1 is not None and c2 is not None:
+                prev_true_cutoff = max(c1, c2)
+            else:
+                prev_true_cutoff = c2 or c1
+
+        both_cutoff = (
+            max(prev_true_cutoff, final_train_cutoff_ts)
+            if prev_true_cutoff is not None
+            else final_train_cutoff_ts
+        )
+        min_eval_open_ts = both_cutoff + horizon_delta
+
+        oos_open_utc = pd.to_datetime(oos_nonoverlap["open_time"], utc=True)
+        post_mask = oos_open_utc > min_eval_open_ts
+        oos_post_cutoff = oos_nonoverlap.loc[post_mask].copy()
+        overlap_rows_excluded = int((~post_mask).sum())
+        overlap_periods_excluded = int(
+            oos_nonoverlap.loc[~post_mask, "open_time"].nunique()
+        )
+        active_trained_on_comparison_period = bool(
+            prev_true_cutoff is not None and overlap_periods_excluded > 0
+        )
+
+        # Recompute challenger metrics on the EXACT same post-cutoff unseen window
+        challenger_cmp_ret = m_stats["total_return_pct"]
+        challenger_cmp_sharpe = m_stats["sharpe"]
+        challenger_cmp_dd = m_stats["max_drawdown_pct"]
+        challenger_cmp_trades = n_trades
+
+        active_eval_ret: float | None = prev_stored_ret
+        active_eval_sharpe: float | None = prev_stored_sharpe
+        active_eval_dd: float | None = float(prev_m.get("max_drawdown_pct", 0.0))
+        active_eval_trades = int(prev_m.get("oos_trades", 0))
         comparison_mode = "stored_fallback_missing_artifact"
 
-        if prev_art_ok:
+        if oos_post_cutoff.empty:
+            comparison_mode = "no_post_cutoff_overlap_excluded"
+            active_eval_ret = None
+            active_eval_sharpe = None
+            active_eval_dd = None
+            active_eval_trades = 0
+            # Never score prev_active in-sample!
+            # If prev_active is invalid (audit warning / negative OOS / wrong tf), it cannot block a valid challenger.
+            # If prev_active is valid, cannot dethrone it without post-cutoff unseen data.
+            beats_prev = not prev_valid
+        elif prev_art_ok:
             try:
                 prev_booster = lgb.Booster(model_file=str(prev_active.artifact_path))
                 prev_feat_names = prev_booster.feature_name()
@@ -790,9 +911,9 @@ def train_universal_cross_coin_model(
                     else feature_cols
                 )
                 if len(use_cols) == prev_booster.num_feature():
-                    eval_rows = panel.loc[oos_nonoverlap["panel_idx"].values]
+                    eval_rows = panel.loc[oos_post_cutoff["panel_idx"].values]
                     prev_probs = prev_booster.predict(eval_rows[use_cols])
-                    prev_df = oos_nonoverlap[["open_time", "symbol", "fwd_ret"]].copy()
+                    prev_df = oos_post_cutoff[["open_time", "symbol", "fwd_ret"]].copy()
                     prev_df["prob"] = np.asarray(prev_probs, dtype=float)
                     prev_df["conviction"] = (prev_df["prob"] - 0.5).abs()
                     prev_df["signal"] = np.where(
@@ -820,24 +941,88 @@ def train_universal_cross_coin_model(
                     active_eval_sharpe = prev_stats_same["sharpe"]
                     active_eval_dd = prev_stats_same["max_drawdown_pct"]
                     active_eval_trades = prev_sel_trades
-                    comparison_mode = "same_unseen_period_head_to_head"
+
+                    # Score challenger on the EXACT SAME post-cutoff bars!
+                    ch_period_rets: list[float] = []
+                    ch_sel_trades = 0
+                    for _ts, cgrp in oos_post_cutoff.groupby("open_time", sort=True):
+                        c_act = (
+                            cgrp[cgrp["signal"] != 0]
+                            .sort_values("conviction", ascending=False)
+                            .head(MAX_OPEN_TRADES)
+                        )
+                        ch_period_rets.append(
+                            float(c_act["net_ret"].sum() / MAX_OPEN_TRADES) if not c_act.empty else 0.0
+                        )
+                        ch_sel_trades += int(len(c_act))
+                    ch_stats_same = _portfolio_stats(pd.Series(ch_period_rets, dtype=float))
+                    challenger_cmp_ret = ch_stats_same["total_return_pct"]
+                    challenger_cmp_sharpe = ch_stats_same["sharpe"]
+                    challenger_cmp_dd = ch_stats_same["max_drawdown_pct"]
+                    challenger_cmp_trades = ch_sel_trades
+                    comparison_mode = "post_both_cutoffs_head_to_head"
+                    beats_prev = (
+                        not prev_valid
+                        or (
+                            challenger_cmp_ret > active_eval_ret
+                            and challenger_cmp_sharpe >= active_eval_sharpe
+                        )
+                    )
+                else:
+                    beats_prev = (
+                        not prev_valid
+                        or (
+                            m_stats["total_return_pct"] > prev_stored_ret
+                            and m_stats["sharpe"] >= prev_stored_sharpe
+                        )
+                    )
             except Exception as cmp_exc:
                 comparison_mode = f"stored_fallback_eval_error:{type(cmp_exc).__name__}"
+                beats_prev = (
+                    not prev_valid
+                    or (
+                        m_stats["total_return_pct"] > prev_stored_ret
+                        and m_stats["sharpe"] >= prev_stored_sharpe
+                    )
+                )
+        else:
+            beats_prev = (
+                not prev_valid
+                or (
+                    m_stats["total_return_pct"] > prev_stored_ret
+                    and m_stats["sharpe"] >= prev_stored_sharpe
+                )
+            )
 
-        beats_prev = (
-            m_stats["total_return_pct"] > active_eval_ret
-            and m_stats["sharpe"] >= active_eval_sharpe
+        post_start_iso = (
+            _to_utc_timestamp(oos_post_cutoff["open_time"].min()).isoformat()
+            if not oos_post_cutoff.empty
+            else None
+        )
+        post_end_iso = (
+            _to_utc_timestamp(oos_post_cutoff["open_time"].max()).isoformat()
+            if not oos_post_cutoff.empty
+            else None
         )
         same_period_cmp = {
             "comparison_mode": comparison_mode,
             "active_version_tag": prev_active.version_tag,
-            "eval_start_utc": val_start_dt.isoformat(),
-            "eval_end_utc": val_end_dt.isoformat(),
+            "active_model_valid": prev_valid,
+            "active_invalid_reasons": prev_invalid_reasons,
+            "active_train_cutoff_utc": prev_true_cutoff.isoformat() if prev_true_cutoff is not None else None,
+            "challenger_train_cutoff_utc": final_train_cutoff_dt.isoformat(),
+            "combined_cutoff_utc": both_cutoff.isoformat(),
+            "active_trained_on_comparison_period": active_trained_on_comparison_period,
+            "overlap_rows_excluded": overlap_rows_excluded,
+            "overlap_periods_excluded": overlap_periods_excluded,
+            "post_cutoff_periods": int(oos_post_cutoff["open_time"].nunique()) if not oos_post_cutoff.empty else 0,
+            "eval_start_utc": post_start_iso,
+            "eval_end_utc": post_end_iso,
             "round_trip_cost": round_trip_cost,
-            "challenger_return_pct": m_stats["total_return_pct"],
-            "challenger_sharpe": m_stats["sharpe"],
-            "challenger_max_drawdown_pct": m_stats["max_drawdown_pct"],
-            "challenger_trades": n_trades,
+            "challenger_return_pct": challenger_cmp_ret,
+            "challenger_sharpe": challenger_cmp_sharpe,
+            "challenger_max_drawdown_pct": challenger_cmp_dd,
+            "challenger_trades": challenger_cmp_trades,
             "active_same_period_return_pct": active_eval_ret,
             "active_same_period_sharpe": active_eval_sharpe,
             "active_same_period_max_drawdown_pct": active_eval_dd,
@@ -848,25 +1033,50 @@ def train_universal_cross_coin_model(
         }
         baseline_json["same_period_comparison"] = same_period_cmp
         baseline_json["beats_active_model"] = beats_prev
-        if not beats_prev:
+        if not prev_valid:
+            assessment = (
+                f"DEMOTED INVALID ACTIVE MODEL ({prev_active.version_tag}: {'; '.join(prev_invalid_reasons)}). "
+                + (
+                    f"Challenger promoted ({challenger_cmp_ret:.2%}/Sharpe={challenger_cmp_sharpe:.2f})."
+                    if (approved and model_valid)
+                    else f"Challenger also rejected ({'; '.join(model_invalid_reasons) or 'did not pass approval gate'}); No valid model active (signal-only)."
+                )
+            )
+            baseline_json["honest_assessment"] = assessment
+        elif comparison_mode == "no_post_cutoff_overlap_excluded":
+            assessment = (
+                f"NO POST-CUTOFF OVERLAP: active {prev_active.version_tag} trained through "
+                f"{prev_true_cutoff.isoformat() if prev_true_cutoff is not None else 'unknown'}; "
+                f"excluded {overlap_periods_excluded} overlapping period(s). Kept {prev_active.version_tag}."
+            )
+            baseline_json["honest_assessment"] = assessment
+        elif not beats_prev:
             assessment = (
                 f"CHALLENGER REJECTED (kept {prev_active.version_tag}, {comparison_mode}): "
-                f"challenger OOS net={m_stats['total_return_pct']:.2%}/Sharpe={m_stats['sharpe']:.2f} "
-                f"did not beat active {active_eval_ret:.2%}/{active_eval_sharpe:.2f} on same unseen period."
+                f"challenger post-cutoff OOS net={challenger_cmp_ret:.2%}/Sharpe={challenger_cmp_sharpe:.2f} "
+                f"did not beat active {active_eval_ret:.2%}/{active_eval_sharpe:.2f}."
             )
             baseline_json["honest_assessment"] = assessment
         else:
             assessment = (
                 f"CHALLENGER BEAT ACTIVE ({prev_active.version_tag}, {comparison_mode}): "
-                f"challenger {m_stats['total_return_pct']:.2%}/Sharpe={m_stats['sharpe']:.2f} vs "
+                f"challenger {challenger_cmp_ret:.2%}/Sharpe={challenger_cmp_sharpe:.2f} vs "
                 f"active {active_eval_ret:.2%}/{active_eval_sharpe:.2f}. "
-                + ("Approved & promoted." if approved else "Blocked from auto_demo by approval gate.")
+                + ("Approved & promoted." if (approved and model_valid) else "Blocked from ACTIVE/auto_demo by validity/approval gate.")
             )
             baseline_json["honest_assessment"] = assessment
 
-    status_val = "active" if ((approved and beats_prev) or prev_active is None) else "rejected"
-    if status_val == "active" and prev_active is not None:
-        prev_active.status = "archived"
+    # NEVER promote a model with an audit warning or negative OOS return to ACTIVE (even when prev_active is None!)
+    status_val = "active" if (approved and model_valid and beats_prev) else "rejected"
+    if prev_active is not None:
+        if status_val == "active":
+            prev_active.status = "archived"
+        elif not prev_valid:
+            prev_active.status = "invalid"
+            prev_active.approved_for_auto = False
+            prev_active.decision_reason = (
+                f"Demoted from ACTIVE (invalid): {'; '.join(prev_invalid_reasons)}"
+            )
 
     mv = ModelVersion(
         symbol=target_sym,
@@ -875,13 +1085,13 @@ def train_universal_cross_coin_model(
         version_tag=tag,
         artifact_path=str(art_path),
         train_start=pd.Timestamp(unique_times[0]).to_pydatetime(),
-        train_end=pd.Timestamp(unique_times[min_train_ts - 1]).to_pydatetime(),
+        train_end=final_train_cutoff_dt,
         val_start=val_start_dt,
         val_end=val_end_dt,
         metrics_json=metrics_json,
         baseline_comparison_json=baseline_json,
         status=status_val,
-        approved_for_auto=approved,
+        approved_for_auto=bool(approved and model_valid),
         decision_reason=assessment,
         promoted_at=now if status_val == "active" else None,
     )
@@ -893,6 +1103,10 @@ def train_universal_cross_coin_model(
     )
     if status_val == "active":
         bot.active_model_id = mv.id
+    elif prev_active is not None and not prev_valid:
+        bot.active_model_id = None
+        if bot.execution_mode == EXECUTION_MODE_AUTO_DEMO:
+            bot.execution_mode = EXECUTION_MODE_SIGNAL_ONLY
     session.commit()
     session.refresh(mv)
 
@@ -1041,13 +1255,27 @@ def run_all_market_ai_scan(
         session, safety_decision, symbol=ALL_MARKET_AI_SYMBOL, notify_email=False
     )
 
-    # 4. Load universal AI model if present
+    # 4. Load universal AI model ONLY if valid (no audit warnings, positive OOS return, matching timeframe!)
     active_model = session.get(ModelVersion, bot.active_model_id) if bot.active_model_id else None
+    active_model_valid = False
+    active_model_invalid_reasons: list[str] = ["No valid model"]
     booster: lgb.Booster | None = None
-    if active_model is not None and Path(active_model.artifact_path).exists():
-        try:
-            booster = lgb.Booster(model_file=active_model.artifact_path)
-        except Exception:
+    if active_model is not None:
+        active_model_valid, active_model_invalid_reasons = is_model_valid_for_active(
+            active_model.metrics_json,
+            val_start=active_model.val_start,
+            val_end=active_model.val_end,
+            expected_timeframe=timeframe,
+            model_timeframe=active_model.timeframe,
+        )
+        if active_model_valid and Path(active_model.artifact_path).exists():
+            try:
+                booster = lgb.Booster(model_file=active_model.artifact_path)
+            except Exception:
+                booster = None
+                active_model_valid = False
+                active_model_invalid_reasons = ["Model artifact could not be loaded."]
+        elif not active_model_valid:
             booster = None
 
     # 5. Score every shortlisted coin with AI model + dynamic per-coin auto-leverage
@@ -1195,7 +1423,7 @@ def run_all_market_ai_scan(
         and bot.execution_mode == EXECUTION_MODE_EXPERIMENTAL_DEMO_AUTO
     )
     auto_model_approved = False
-    if bot.execution_mode == EXECUTION_MODE_AUTO_DEMO and active_model is not None:
+    if bot.execution_mode == EXECUTION_MODE_AUTO_DEMO and active_model is not None and active_model_valid:
         try:
             assert_execution_mode_allowed(
                 execution_mode=EXECUTION_MODE_AUTO_DEMO,
@@ -1225,7 +1453,14 @@ def run_all_market_ai_scan(
             )
         )
 
-        if coin_blocked:
+        # PAUSE MUST BE EVALUATED FIRST: never allow leverage (>0x) or new entries during PAUSE!
+        if safety_decision.decision == DECISION_PAUSE:
+            action = "paused_by_safety_filter"
+            reason = (
+                f"Paused by Market Safety Filter (0x leverage, entries blocked): "
+                f"{'; '.join(safety_decision.reasons)}"
+            )
+        elif coin_blocked:
             action = "skipped_by_trading_settings"
             reason = f"Skipped by Trading Settings: {filter_reason}"
         elif normalize_exchange_symbol(sym) in open_syms:
@@ -1256,9 +1491,6 @@ def run_all_market_ai_scan(
                 f"${item['min_order_risk_dollars']:.2f} > max allowed ${item['risk_dollars']:.2f} "
                 f"on ${eff_equity_base:.0f} capital."
             )
-        elif safety_decision.decision == DECISION_PAUSE:
-            action = "paused_by_safety_filter"
-            reason = f"Paused by Market Safety Filter: {'; '.join(safety_decision.reasons)}"
         else:
             p_engine = PortfolioRiskEngine(
                 leverage=lev_res.selected_leverage,
@@ -1302,8 +1534,12 @@ def run_all_market_ai_scan(
                     )
                 )
             elif not can_auto_execute:
-                action = "blocked_unapproved_model"
-                reason = "Blocked: auto_demo requires an active universal model with approved_for_auto=True (or switch demo bot to Experimental Demo Auto)."
+                action = "signal_only_no_valid_model" if not active_model_valid else "blocked_unapproved_model"
+                reason = (
+                    f"No valid model ({'; '.join(active_model_invalid_reasons)}): running signal-only."
+                    if not active_model_valid
+                    else "Blocked: auto_demo requires an active universal model with approved_for_auto=True (or switch demo bot to Experimental Demo Auto)."
+                )
             else:
                 # Approved auto_demo OR Experimental Demo Auto execution with RiskEngine + fail-close SL!
                 r_dec = RiskEngine().evaluate(
@@ -1430,6 +1666,12 @@ def run_all_market_ai_scan(
     return {
         "scan_batch_id": batch_id,
         "scanned_at_utc": now.isoformat(),
+        "timeframe": timeframe,
+        "active_model_valid": active_model_valid,
+        "active_model_display": (
+            active_model.version_tag if (active_model is not None and active_model_valid) else "No valid model"
+        ),
+        "active_model_invalid_reasons": active_model_invalid_reasons,
         "total_perpetuals_screened": len(all_screened),
         "shortlisted_count": len(shortlist),
         "candles_inserted": candles_inserted,

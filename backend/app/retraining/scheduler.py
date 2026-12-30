@@ -139,17 +139,22 @@ def train_and_evaluate_all_bots(
 
     If candle data is missing/insufficient for a bot, explicitly reports 'missing_data' — NEVER fakes a model.
     """
-    from app.scanner.all_coin import ALL_MARKET_AI_SYMBOL, train_universal_cross_coin_model
+    from app.scanner.all_coin import (
+        ALL_MARKET_AI_SYMBOL,
+        ALL_MARKET_AI_TIMEFRAME,
+        train_universal_cross_coin_model,
+    )
 
     results: list[dict[str, Any]] = []
 
-    # 1. ALL_MARKET_AI (prefer 30m closed candles; fall back to 1h if 30m not yet populated)
+    # 1. ALL_MARKET_AI (STRICTLY 30m closed candles to match live 30m auto-run; never silently fall back to 1h!)
+    ai_tf = ALL_MARKET_AI_TIMEFRAME
     cnt_30m_coins = int(
         session.scalar(
             select(func.count())
             .select_from(
                 select(Candle.symbol)
-                .where(Candle.market_type == MARKET_TYPE_FUTURES, Candle.timeframe == "30m")
+                .where(Candle.market_type == MARKET_TYPE_FUTURES, Candle.timeframe == ai_tf)
                 .group_by(Candle.symbol)
                 .having(func.count(Candle.open_time) >= 200)
                 .subquery()
@@ -157,43 +162,55 @@ def train_and_evaluate_all_bots(
         )
         or 0
     )
-    ai_tf = "30m" if cnt_30m_coins >= 1 else "1h"
-    try:
-        mv = train_universal_cross_coin_model(
-            session=session,
-            timeframe=ai_tf,
-            artifacts_dir=artifacts_dir,
-            target_symbol=ALL_MARKET_AI_SYMBOL,
-        )
-        results.append(
-            {
-                "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
-                "timeframe": ai_tf,
-                "status": mv.status,
-                "version_tag": mv.version_tag,
-                "approved_for_auto": mv.approved_for_auto,
-                "decision_reason": mv.decision_reason,
-                "same_period_comparison": (mv.baseline_comparison_json or {}).get("same_period_comparison"),
-            }
-        )
-    except ValueError as exc:
+    if cnt_30m_coins < 1:
         results.append(
             {
                 "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
                 "timeframe": ai_tf,
                 "status": "missing_data",
-                "reason": str(exc),
+                "reason": (
+                    f"Missing closed {ai_tf} candles for {ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}: "
+                    f"need >= 200 closed {ai_tf} bars (refusing 1h mismatch against 30m auto-run)."
+                ),
             }
         )
-    except Exception as exc:
-        results.append(
-            {
-                "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
-                "timeframe": ai_tf,
-                "status": "error",
-                "reason": redact_text(str(exc)),
-            }
-        )
+    else:
+        try:
+            mv = train_universal_cross_coin_model(
+                session=session,
+                timeframe=ai_tf,
+                artifacts_dir=artifacts_dir,
+                target_symbol=ALL_MARKET_AI_SYMBOL,
+            )
+            results.append(
+                {
+                    "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                    "timeframe": ai_tf,
+                    "status": mv.status,
+                    "version_tag": mv.version_tag,
+                    "approved_for_auto": mv.approved_for_auto,
+                    "decision_reason": mv.decision_reason,
+                    "same_period_comparison": (mv.baseline_comparison_json or {}).get("same_period_comparison"),
+                }
+            )
+        except ValueError as exc:
+            results.append(
+                {
+                    "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                    "timeframe": ai_tf,
+                    "status": "missing_data",
+                    "reason": str(exc),
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                    "timeframe": ai_tf,
+                    "status": "error",
+                    "reason": redact_text(str(exc)),
+                }
+            )
 
     # 2. SCANNER_TOP30 (usdtm_futures, 1h universal multi-coin model)
     try:

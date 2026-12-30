@@ -276,6 +276,65 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
                 onChange={(e) => updateField("max_leverage", Number(e.target.value))}
               />
             </label>
+          </div>
+
+          {(() => {
+            const levWarnings: string[] = [];
+            if (preview?.warnings && preview.warnings.length > 0) {
+              levWarnings.push(...preview.warnings);
+            } else {
+              if (draft.min_leverage > 5) {
+                levWarnings.push(
+                  `Min leverage (${draft.min_leverage}x) exceeds volatility safety caps (ATR > 1.5% caps at 5x, ATR > 4% caps at 2x, REDUCE caps at 1x). Safety always wins: trades with safe leverage < ${draft.min_leverage}x will be SKIPPED.`
+                );
+              } else if (draft.min_leverage > 2) {
+                levWarnings.push(
+                  `Min leverage (${draft.min_leverage}x) is above high-volatility (ATR > 4% -> 2x) and REDUCE (1x) safety caps — volatile or REDUCE trades will be SKIPPED.`
+                );
+              } else if (draft.min_leverage > 1) {
+                levWarnings.push(
+                  `Min leverage (${draft.min_leverage}x) exceeds the REDUCE safety cap (1x) — entries during REDUCE conditions will be SKIPPED.`
+                );
+              }
+            }
+            const exceedsCurrentCap = Boolean(
+              preview?.min_leverage_exceeds_safety_cap ||
+                (preview && draft.min_leverage > preview.safe_leverage)
+            );
+            if (levWarnings.length === 0 && !exceedsCurrentCap) return null;
+            return (
+              <div
+                className="inline-warn wrap-anywhere"
+                style={{
+                  marginTop: 10,
+                  marginBottom: 10,
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  border: exceedsCurrentCap
+                    ? "1px solid rgba(245, 158, 11, 0.7)"
+                    : "1px solid rgba(245, 158, 11, 0.35)",
+                  background: exceedsCurrentCap
+                    ? "rgba(245, 158, 11, 0.14)"
+                    : "rgba(245, 158, 11, 0.08)",
+                }}
+              >
+                <strong style={{ color: "#fbbf24" }}>
+                  {exceedsCurrentCap
+                    ? `Warning: Min Leverage (${draft.min_leverage}x) is above the current safety cap (${preview?.safe_leverage ?? 0}x)`
+                    : `Safety Cap Notice (Min Leverage = ${draft.min_leverage}x)`}
+                </strong>
+                <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: 12 }}>
+                  {levWarnings.map((w, idx) => (
+                    <li key={idx} style={{ marginBottom: 2 }}>
+                      {w}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            );
+          })()}
+
+          <div className="form-grid" style={{ marginTop: 10 }}>
 
             <label>
               Risk Per Trade % (max 1.00%)
@@ -527,6 +586,14 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               {preview.would_skip && preview.skip_reason && (
                 <div className="error-bar wrap-anywhere" style={{ marginBottom: 10 }}>
                   <strong>Trade Skipped:</strong> {preview.skip_reason}
+                </div>
+              )}
+              {preview.min_leverage_exceeds_safety_cap && (
+                <div className="inline-warn wrap-anywhere" style={{ marginBottom: 10 }}>
+                  <strong>Min Leverage Above Safety Cap:</strong> Safe cap is{" "}
+                  <strong>{preview.safe_leverage}x</strong>, below your min leverage (
+                  <strong>{preview.min_leverage}x</strong>). Safety limits always win — trade is
+                  SKIPPED (never raised).
                 </div>
               )}
 

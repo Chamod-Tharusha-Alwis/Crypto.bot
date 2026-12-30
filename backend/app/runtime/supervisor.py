@@ -714,12 +714,15 @@ class RuntimeSupervisor:
                 for bot in running_bots:
                     try:
                         if bot.symbol == "ALL_MARKET_AI":
-                            from app.scanner.all_coin import run_all_market_ai_scan
+                            from app.scanner.all_coin import (
+                                ALL_MARKET_AI_TIMEFRAME,
+                                run_all_market_ai_scan,
+                            )
 
                             run_all_market_ai_scan(
                                 session=session,
                                 collect_candles=False,
-                                timeframe=timeframe,
+                                timeframe=ALL_MARKET_AI_TIMEFRAME,
                                 now_utc=now,
                                 news_fetcher=lambda: news_snapshot,
                                 executor_factory=executor_factory,

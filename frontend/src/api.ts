@@ -11,6 +11,11 @@ export interface BotItem {
   kill_switch_reason: string | null;
   active_model_id: number | null;
   active_model_tag: string | null;
+  active_model_display?: string;
+  active_model_valid?: boolean;
+  active_model_invalid_reasons?: string[];
+  active_model_timeframe?: string | null;
+  expected_timeframe?: string;
   active_model_approved: boolean;
   day_start_equity: number | null;
   updated_at: string | null;
@@ -82,6 +87,8 @@ export interface ModelItem {
   version_tag: string;
   status: string;
   approved_for_auto: boolean;
+  valid_for_active?: boolean;
+  invalid_reasons?: string[];
   decision_reason: string | null;
   metrics: Record<string, unknown>;
   baseline_comparison: Record<string, unknown>;
@@ -140,6 +147,9 @@ export interface PerBotWhyNoTradesItem {
   execution_mode: string;
   kill_switch_triggered: boolean;
   active_model_tag: string | null;
+  active_model_display?: string;
+  active_model_valid?: boolean;
+  active_model_invalid_reasons?: string[];
   active_model_approved: boolean;
   candle_count: number;
   open_positions_count: number;
@@ -699,7 +709,12 @@ export function runSafetyFilterScan(
   );
 }
 
-export function backfillHistoricalData(limit = 800, includeTop30 = true, topN = 30): Promise<{
+export function backfillHistoricalData(
+  limit = 800,
+  includeTop30 = true,
+  topN = 30,
+  timeframe = "30m"
+): Promise<{
   collection: {
     btcusdt_futures_inserted: number;
     btcusdt_spot_inserted: number;
@@ -711,22 +726,24 @@ export function backfillHistoricalData(limit = 800, includeTop30 = true, topN = 
 }> {
   return apiRequest("/api/data/backfill", {
     method: "POST",
-    body: JSON.stringify({ limit, include_top30: includeTop30, top_n: topN, timeframe: "1h" }),
+    body: JSON.stringify({ limit, include_top30: includeTop30, top_n: topN, timeframe }),
   });
 }
 
 export function trainAndValidateModelNow(
   symbol = "ALL_MARKET_AI",
-  marketType = "usdtm_futures"
+  marketType = "usdtm_futures",
+  timeframe?: string
 ): Promise<{
   version_tag: string;
   status: string;
   approved_for_auto: boolean;
   decision_reason: string | null;
 }> {
+  const tf = timeframe ?? (symbol === "ALL_MARKET_AI" ? "30m" : "1h");
   return apiRequest("/api/models/train-now", {
     method: "POST",
-    body: JSON.stringify({ symbol, market_type: marketType, timeframe: "1h" }),
+    body: JSON.stringify({ symbol, market_type: marketType, timeframe: tf }),
   });
 }
 
@@ -792,6 +809,7 @@ export interface TradingSettingsData {
   updated_by?: string;
   updated_at?: string | null;
   applies_to_new_trades_only?: boolean;
+  warnings?: string[];
 }
 
 export interface TradingPresetItem extends TradingSettingsData {
@@ -833,6 +851,8 @@ export interface TradingSettingsPreviewResult {
   liquidation_price: number;
   sl_to_liq_buffer_pct: number;
   max_hold_bars: number;
+  min_leverage_exceeds_safety_cap?: boolean;
+  warnings?: string[];
 }
 
 export function fetchTradingSettings(): Promise<{

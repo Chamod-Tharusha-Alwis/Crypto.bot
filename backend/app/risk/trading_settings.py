@@ -236,8 +236,40 @@ def validate_trading_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def compute_min_leverage_warnings(
+    settings_dict: dict[str, Any],
+    preview_safe_leverage: int | None = None,
+    safety_filter_decision: str = "TRADE",
+) -> list[str]:
+    """Warn whenever user's min_leverage is above dynamic safety caps (trades will be SKIPPED)."""
+    min_lev = int(settings_dict.get("min_leverage", 1))
+    warnings: list[str] = []
+    if safety_filter_decision.upper() == "PAUSE":
+        warnings.append(
+            "Market Safety Filter is PAUSE (0x cap): all new entries are blocked regardless of leverage settings."
+        )
+    if preview_safe_leverage is not None and preview_safe_leverage > 0 and min_lev > preview_safe_leverage:
+        warnings.append(
+            f"Min leverage ({min_lev}x) is above the current safe leverage cap ({preview_safe_leverage}x) "
+            "— matching trades will be SKIPPED because safety limits always win."
+        )
+    if min_lev > 1:
+        warnings.append(
+            f"Min leverage ({min_lev}x) exceeds REDUCE safety cap (1x): all new trades are skipped during REDUCE."
+        )
+    if min_lev > 2:
+        warnings.append(
+            f"Min leverage ({min_lev}x) exceeds high-volatility cap (2x at ATR > 4%): volatile coins will be skipped."
+        )
+    if min_lev > 5:
+        warnings.append(
+            f"Min leverage ({min_lev}x) exceeds standard volatility cap (5x at ATR > 1.5%): most coins will be skipped."
+        )
+    return warnings
+
+
 def serialize_trading_settings(row: TradingSettings) -> dict[str, Any]:
-    return {
+    out = {
         "preset_name": row.preset_name,
         "simulated_capital_usdt": float(getattr(row, "simulated_capital_usdt", 100.0) or 100.0),
         "min_leverage": row.min_leverage,
@@ -258,6 +290,8 @@ def serialize_trading_settings(row: TradingSettings) -> dict[str, Any]:
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "applies_to_new_trades_only": True,
     }
+    out["warnings"] = compute_min_leverage_warnings(out)
+    return out
 
 
 def get_or_create_trading_settings(session: Session) -> TradingSettings:
@@ -485,34 +519,49 @@ def preview_trade_with_settings(
         max_leverage=clean["max_leverage"],
     )
 
-    # Buying-power cap at safe_leverage (never exceeds equity * safe_lev * 0.98)
-    max_notional_at_lev = eff_equity * lev_res.safe_leverage * 0.98
-    if notional_usdt > max_notional_at_lev:
-        notional_usdt = max_notional_at_lev
-        qty = notional_usdt / entry_price
-        max_loss_usdt = qty * sl_dist
+    # Under PAUSE, leverage is strictly 0x and NO position/margin is allowed!
+    if safety_filter_decision.upper() == "PAUSE" or lev_res.safe_leverage <= 0:
+        qty = 0.0
+        notional_usdt = 0.0
+        max_loss_usdt = 0.0
+        margin_required = 0.0
+        liq_price = 0.0
+        sl_to_liq_pct = 0.0
+    else:
+        # Buying-power cap at safe_leverage (never exceeds equity * safe_lev * 0.98)
+        max_notional_at_lev = eff_equity * lev_res.safe_leverage * 0.98
+        if notional_usdt > max_notional_at_lev:
+            notional_usdt = max_notional_at_lev
+            qty = notional_usdt / entry_price
+            max_loss_usdt = qty * sl_dist
 
-    margin_required = notional_usdt / lev_res.safe_leverage
-    liq_price = estimate_isolated_liquidation_price(
-        side=norm_side,
-        entry_price=entry_price,
-        leverage=lev_res.safe_leverage,
-        maintenance_margin_rate=eff_mmr,
-    )
-    sl_to_liq_pct = abs(stop_loss - liq_price) / entry_price
+        margin_required = notional_usdt / lev_res.safe_leverage
+        liq_price = estimate_isolated_liquidation_price(
+            side=norm_side,
+            entry_price=entry_price,
+            leverage=lev_res.safe_leverage,
+            maintenance_margin_rate=eff_mmr,
+        )
+        sl_to_liq_pct = abs(stop_loss - liq_price) / entry_price
 
     allowed_ok, filter_reason = check_symbol_and_direction_allowed(clean, sym, norm_side)
     would_skip = False
     skip_reason: str | None = None
     if safety_filter_decision.upper() == "PAUSE":
         would_skip = True
-        skip_reason = "Market Safety Filter is PAUSE — new entries blocked (active stops kept)."
+        skip_reason = "Market Safety Filter is PAUSE — 0x leverage, new entries blocked (active stops kept)."
     elif not allowed_ok:
         would_skip = True
         skip_reason = filter_reason
     elif lev_res.skipped_below_min_leverage:
         would_skip = True
         skip_reason = lev_res.skip_reason
+
+    warnings = compute_min_leverage_warnings(
+        clean,
+        preview_safe_leverage=lev_res.safe_leverage,
+        safety_filter_decision=safety_filter_decision,
+    )
 
     return {
         "symbol": sym,
@@ -523,6 +572,10 @@ def preview_trade_with_settings(
         "safety_filter_decision": safety_filter_decision.upper(),
         "would_skip": would_skip,
         "skip_reason": skip_reason,
+        "min_leverage_exceeds_safety_cap": bool(
+            clean["min_leverage"] > lev_res.safe_leverage
+        ),
+        "warnings": warnings,
         "selected_leverage": lev_res.selected_leverage,
         "safe_leverage": lev_res.safe_leverage,
         "min_leverage": clean["min_leverage"],

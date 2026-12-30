@@ -83,7 +83,9 @@ from app.safety import (
 )
 from app.scanner.all_coin import (
     ALL_MARKET_AI_SYMBOL,
+    ALL_MARKET_AI_TIMEFRAME,
     audit_model_metrics,
+    is_model_valid_for_active,
     run_all_market_ai_scan,
     train_universal_cross_coin_model,
 )
@@ -141,7 +143,7 @@ class BackfillRequest(BaseModel):
 class TrainNowRequest(BaseModel):
     symbol: str = Field(default="BTCUSDT", min_length=3, max_length=20)
     market_type: str = Field(default=MARKET_TYPE_FUTURES)
-    timeframe: str = Field(default="1h")
+    timeframe: str | None = Field(default=None)
 
 
 class TradingSettingsUpdateRequest(BaseModel):
@@ -176,8 +178,32 @@ class TradingSettingsPreviewRequest(BaseModel):
     mmr: float | None = Field(default=None, ge=0.0, le=0.25)
 
 
+def _bot_expected_timeframe(symbol: str) -> str:
+    return ALL_MARKET_AI_TIMEFRAME if symbol.upper().strip() == ALL_MARKET_AI_SYMBOL else "1h"
+
+
+def _evaluate_bot_model_validity(
+    bot_symbol: str, active_model: ModelVersion | None
+) -> tuple[bool, list[str]]:
+    if active_model is None:
+        return (False, ["No valid model"])
+    expected_tf = _bot_expected_timeframe(bot_symbol) if bot_symbol.upper().strip() == ALL_MARKET_AI_SYMBOL else None
+    return is_model_valid_for_active(
+        active_model.metrics_json,
+        val_start=active_model.val_start,
+        val_end=active_model.val_end,
+        expected_timeframe=expected_tf,
+        model_timeframe=active_model.timeframe,
+    )
+
+
 def _verify_auto_model_approval(db: Session, state: BotState, target_mode: str) -> None:
     active_model = db.get(ModelVersion, state.active_model_id) if state.active_model_id else None
+    valid_ok, invalid_reasons = _evaluate_bot_model_validity(state.symbol, active_model)
+    if target_mode == EXECUTION_MODE_AUTO_DEMO and not valid_ok:
+        raise SafetyViolationError(
+            f"auto_demo blocked: No valid model ({'; '.join(invalid_reasons)}). Running signal-only."
+        )
     assert_execution_mode_allowed(
         execution_mode=target_mode,
         active_model_status=active_model.status if active_model else None,
@@ -303,17 +329,22 @@ def build_dashboard_router(
 
         why_reasons: list[str] = []
         if primary_bot is not None:
+            p_act_m = model_map.get(primary_bot.active_model_id) if primary_bot.active_model_id else None
+            p_valid, p_invalid_reasons = _evaluate_bot_model_validity(primary_bot.symbol, p_act_m)
             if primary_bot.kill_switch_triggered:
                 why_reasons.append(f"Kill switch active on {primary_bot.symbol}: {primary_bot.kill_switch_reason or 'triggered'}")
             if not primary_bot.running:
                 why_reasons.append(f"{primary_bot.symbol} bot is STOPPED (click Start to run).")
+            if not p_valid:
+                why_reasons.append(
+                    f"No valid model ({'; '.join(p_invalid_reasons[:2])}) — signal-only until a valid {ALL_MARKET_AI_TIMEFRAME} model passes."
+                )
             if primary_bot.execution_mode == "signal_only":
                 why_reasons.append("Execution mode is signal_only (logs signals only; no orders sent).")
             elif primary_bot.execution_mode == "auto_demo":
-                act_m = model_map.get(primary_bot.active_model_id) if primary_bot.active_model_id else None
-                if act_m is None or not act_m.approved_for_auto:
+                if p_act_m is None or not p_act_m.approved_for_auto or not p_valid:
                     why_reasons.append(
-                        "Active model is NOT approved_for_auto (auto_demo blocked; switch demo bot to Experimental Demo Auto or train an approved model)."
+                        "Active model is NOT valid/approved_for_auto (auto_demo blocked; running signal-only)."
                     )
         if latest_safety is not None:
             if latest_safety.decision == "PAUSE":
@@ -346,9 +377,12 @@ def build_dashboard_router(
                 open_by_bot_key[k] = open_by_bot_key.get(k, 0) + 1
 
         per_bot_why: list[dict[str, object]] = []
+        bot_validity_map: dict[tuple[str, str], tuple[bool, list[str]]] = {}
         for b in bots:
             b_reasons: list[str] = []
             act_m = model_map.get(b.active_model_id) if b.active_model_id else None
+            b_valid, b_invalid_reasons = _evaluate_bot_model_validity(b.symbol, act_m)
+            bot_validity_map[(b.symbol, b.market_type)] = (b_valid, b_invalid_reasons)
             is_multi = b.symbol in (ALL_MARKET_AI_SYMBOL, "SCANNER_TOP30")
             c_cnt = (
                 sum(cnt for (s_k, mt_k), cnt in candle_count_map.items() if mt_k == MARKET_TYPE_FUTURES)
@@ -364,10 +398,12 @@ def build_dashboard_router(
                 b_reasons.append(f"Kill switch active: {b.kill_switch_reason or 'triggered'} (manual reset required).")
             if not b.running:
                 b_reasons.append("Bot is STOPPED.")
+            if not b_valid:
+                b_reasons.append(f"No valid model ({'; '.join(b_invalid_reasons[:2])}) — signal-only.")
             if b.execution_mode == "signal_only":
                 b_reasons.append("Mode is signal_only (logs signals only; switch to Experimental Demo Auto or approved Auto-Demo to trade).")
-            elif b.execution_mode == "auto_demo" and (act_m is None or not act_m.approved_for_auto):
-                b_reasons.append("auto_demo blocked: active model is not approved_for_auto.")
+            elif b.execution_mode == "auto_demo" and (act_m is None or not act_m.approved_for_auto or not b_valid):
+                b_reasons.append("auto_demo blocked: no valid approved_for_auto model (running signal-only).")
             if c_cnt < 60:
                 b_reasons.append(
                     f"Missing closed candles ({c_cnt} stored; "
@@ -394,8 +430,11 @@ def build_dashboard_router(
                     "running": bool(b.running),
                     "execution_mode": b.execution_mode,
                     "kill_switch_triggered": bool(b.kill_switch_triggered),
-                    "active_model_tag": act_m.version_tag if act_m else None,
-                    "active_model_approved": bool(act_m.approved_for_auto) if act_m else False,
+                    "active_model_tag": act_m.version_tag if (act_m and b_valid) else None,
+                    "active_model_display": act_m.version_tag if (act_m and b_valid) else "No valid model",
+                    "active_model_valid": b_valid,
+                    "active_model_invalid_reasons": b_invalid_reasons,
+                    "active_model_approved": bool(act_m.approved_for_auto and b_valid) if act_m else False,
                     "candle_count": c_cnt,
                     "open_positions_count": open_cnt,
                     "reasons": b_reasons,
@@ -498,13 +537,41 @@ def build_dashboard_router(
                     "running": b.running,
                     "kill_switch_triggered": b.kill_switch_triggered,
                     "kill_switch_reason": b.kill_switch_reason,
-                    "active_model_id": b.active_model_id,
-                    "active_model_tag": model_map[b.active_model_id].version_tag
-                    if b.active_model_id in model_map
-                    else None,
-                    "active_model_approved": bool(model_map[b.active_model_id].approved_for_auto)
-                    if b.active_model_id in model_map
-                    else False,
+                    "active_model_id": (
+                        b.active_model_id
+                        if bot_validity_map.get((b.symbol, b.market_type), (False, []))[0]
+                        else None
+                    ),
+                    "active_model_tag": (
+                        model_map[b.active_model_id].version_tag
+                        if (
+                            b.active_model_id in model_map
+                            and bot_validity_map.get((b.symbol, b.market_type), (False, []))[0]
+                        )
+                        else None
+                    ),
+                    "active_model_display": (
+                        model_map[b.active_model_id].version_tag
+                        if (
+                            b.active_model_id in model_map
+                            and bot_validity_map.get((b.symbol, b.market_type), (False, []))[0]
+                        )
+                        else "No valid model"
+                    ),
+                    "active_model_valid": bot_validity_map.get((b.symbol, b.market_type), (False, []))[0],
+                    "active_model_invalid_reasons": bot_validity_map.get((b.symbol, b.market_type), (False, []))[1],
+                    "active_model_timeframe": (
+                        model_map[b.active_model_id].timeframe
+                        if b.active_model_id in model_map
+                        else None
+                    ),
+                    "expected_timeframe": _bot_expected_timeframe(b.symbol),
+                    "active_model_approved": (
+                        bool(model_map[b.active_model_id].approved_for_auto)
+                        and bot_validity_map.get((b.symbol, b.market_type), (False, []))[0]
+                        if b.active_model_id in model_map
+                        else False
+                    ),
                     "day_start_equity": b.day_start_equity,
                     "updated_at": b.updated_at.isoformat() if b.updated_at else None,
                 }
@@ -591,8 +658,19 @@ def build_dashboard_router(
                     "market_type": m.market_type,
                     "timeframe": m.timeframe,
                     "version_tag": m.version_tag,
-                    "status": m.status,
-                    "approved_for_auto": m.approved_for_auto,
+                    "status": (
+                        "invalid"
+                        if (
+                            m.status == "active"
+                            and not _evaluate_bot_model_validity(m.symbol, m)[0]
+                        )
+                        else m.status
+                    ),
+                    "approved_for_auto": bool(
+                        m.approved_for_auto and _evaluate_bot_model_validity(m.symbol, m)[0]
+                    ),
+                    "valid_for_active": _evaluate_bot_model_validity(m.symbol, m)[0],
+                    "invalid_reasons": _evaluate_bot_model_validity(m.symbol, m)[1],
                     "decision_reason": m.decision_reason,
                     "metrics": m.metrics_json,
                     "baseline_comparison": m.baseline_comparison_json,
@@ -1000,18 +1078,20 @@ def build_dashboard_router(
         db: Session = Depends(db_dep),
     ) -> dict[str, object]:
         """Run purged walk-forward LightGBM training & unseen-data evaluation on demand."""
+        sym_u = body.symbol.upper().strip()
+        resolved_tf = body.timeframe or _bot_expected_timeframe(sym_u)
         try:
-            if body.symbol.upper().strip() == ALL_MARKET_AI_SYMBOL:
+            if sym_u == ALL_MARKET_AI_SYMBOL:
                 mv = train_universal_cross_coin_model(
                     session=db,
-                    timeframe=body.timeframe,
+                    timeframe=resolved_tf,
                 )
             else:
                 mv = retrain_and_maybe_promote(
                     session=db,
-                    symbol=body.symbol,
+                    symbol=sym_u,
                     market_type=body.market_type,
-                    timeframe=body.timeframe,
+                    timeframe=resolved_tf,
                 )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
