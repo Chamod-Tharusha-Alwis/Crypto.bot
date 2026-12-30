@@ -503,6 +503,101 @@ export function resetKillSwitch(symbol: string, marketType: string): Promise<unk
   return apiRequest(`/api/bots/${symbol}/${marketType}/kill-switch/reset`, { method: "POST" });
 }
 
+export interface TradingSettingsData {
+  preset_name: "conservative" | "balanced" | "aggressive" | "custom";
+  min_leverage: number;
+  max_leverage: number;
+  risk_per_trade_pct: number;
+  daily_loss_limit_pct: number;
+  max_total_open_risk_pct: number;
+  max_open_trades: number;
+  allowed_direction: "both" | "long_only" | "short_only";
+  coin_whitelist: string[];
+  coin_blacklist: string[];
+  min_ai_confidence: number;
+  min_expected_net_return_pct: number;
+  sl_atr_multiplier: number;
+  tp_rr_ratio: number;
+  max_hold_bars: number;
+  updated_by?: string;
+  updated_at?: string | null;
+  applies_to_new_trades_only?: boolean;
+}
+
+export interface TradingPresetItem extends TradingSettingsData {
+  label: string;
+  description: string;
+}
+
+export interface TradingSettingsHistoryItem {
+  id: number;
+  changed_by: string;
+  preset_name: string;
+  diff_summary: string;
+  note: string | null;
+  changed_at: string | null;
+}
+
+export interface TradingSettingsPreviewResult {
+  symbol: string;
+  side: "long" | "short";
+  entry_price: number;
+  atr_pct: number;
+  account_equity: number;
+  safety_filter_decision: string;
+  would_skip: boolean;
+  skip_reason: string | null;
+  selected_leverage: number;
+  safe_leverage: number;
+  min_leverage: number;
+  max_leverage: number;
+  coin_exchange_max_leverage: number;
+  leverage_reason: string;
+  position_qty: number;
+  notional_usdt: number;
+  isolated_margin_required_usdt: number;
+  max_loss_usdt: number;
+  max_loss_pct: number;
+  stop_loss_price: number;
+  take_profit_price: number;
+  liquidation_price: number;
+  sl_to_liq_buffer_pct: number;
+  max_hold_bars: number;
+}
+
+export function fetchTradingSettings(): Promise<{
+  settings: TradingSettingsData;
+  presets: TradingPresetItem[];
+  hard_limits: Record<string, unknown>;
+  history: TradingSettingsHistoryItem[];
+}> {
+  return apiRequest("/api/settings/trading");
+}
+
+export function updateTradingSettings(
+  payload: TradingSettingsData & { note?: string }
+): Promise<{ settings: TradingSettingsData; history_entry: TradingSettingsHistoryItem }> {
+  return apiRequest("/api/settings/trading", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function previewTradingSettings(params: {
+  settings: TradingSettingsData;
+  symbol: string;
+  side: "long" | "short";
+  entry_price: number;
+  atr_pct: number;
+  account_equity: number;
+  safety_filter_decision: "TRADE" | "REDUCE" | "PAUSE";
+}): Promise<TradingSettingsPreviewResult> {
+  return apiRequest("/api/settings/trading/preview", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
 export function rollbackModel(symbol: string, marketType: string): Promise<unknown> {
   return apiRequest(`/api/models/${symbol}/${marketType}/rollback`, {
     method: "POST",

@@ -26,8 +26,10 @@ import {
   triggerKillSwitch,
 } from "./api";
 import { LiveChart } from "./components/LiveChart";
+import { TradingSettingsPage } from "./components/TradingSettingsPage";
 
 type WorkspaceTab = "bots" | "scanner" | "models" | "history" | "system";
+type PageView = "terminal" | "settings";
 
 function fmtUsd(val: number, signed = false): string {
   if (!Number.isFinite(val)) return "$0.00";
@@ -68,6 +70,7 @@ export function App() {
   const [livePositions, setLivePositions] = useState<LivePosition[]>([]);
   const [marketSymbols, setMarketSymbols] = useState<MarketSymbolItem[]>([]);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("bots");
+  const [activePage, setActivePage] = useState<PageView>("terminal");
   const [chartSymbol, setChartSymbol] = useState("BTCUSDT");
   const [chartMarketType, setChartMarketType] = useState("usdtm_futures");
   const [safetyExpanded, setSafetyExpanded] = useState(false);
@@ -287,7 +290,7 @@ export function App() {
 
   const safety = data?.latest_safety_decision ?? null;
   const safetyClass = safety ? safety.decision.toLowerCase() : "unknown";
-  const maxLev = data?.futures_max_leverage ?? 5;
+  const maxLev = data?.futures_max_leverage ?? 20;
 
   const openCount = account?.open_positions_count ?? livePositions.length;
   const maxOpen = account?.max_open_trades ?? 5;
@@ -315,6 +318,23 @@ export function App() {
               <h1 className="brand-title">AegisQuant</h1>
               <div className="brand-sub">All-Coin USDT-M Futures AI · Spot · XAUUSD Demo</div>
             </div>
+          </div>
+
+          <div className="segmented" style={{ marginLeft: 4 }}>
+            <button
+              type="button"
+              className={activePage === "terminal" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setActivePage("terminal")}
+            >
+              Terminal
+            </button>
+            <button
+              type="button"
+              className={activePage === "settings" ? "seg-btn active" : "seg-btn"}
+              onClick={() => setActivePage("settings")}
+            >
+              Trading Settings
+            </button>
           </div>
 
           <div className="clock-group tabular">
@@ -484,6 +504,13 @@ export function App() {
       )}
 
       <main className="workspace">
+        {activePage === "settings" ? (
+          <TradingSettingsPage
+            defaultEquity={account?.margin_balance_usdt || account?.wallet_balance_usdt || 10000}
+            onSaved={() => void loadAll()}
+          />
+        ) : (
+          <>
         {error && (
           <div className="error-bar">
             <span className="wrap-anywhere">{error}</span>
@@ -917,7 +944,7 @@ export function App() {
                           }}
                         >
                           <option value="auto">Auto (AI Dynamic 1x–{maxLev}x)</option>
-                          {[1, 2, 3, 4, 5].filter((n) => n <= maxLev).map((n) => (
+                          {[1, 2, 3, 4, 5, 10, 15, 20].filter((n) => n <= maxLev).map((n) => (
                             <option key={n} value={String(n)}>
                               Manual Cap {n}x
                             </option>
@@ -1425,6 +1452,8 @@ export function App() {
             </div>
           )}
         </section>
+          </>
+        )}
       </main>
     </div>
   );

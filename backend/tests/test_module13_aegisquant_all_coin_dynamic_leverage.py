@@ -54,7 +54,7 @@ def test_alembic_0007_upgrade_downgrade_and_5x_db_constraint(migrated_db) -> Non
     db_url = migrated_db.url.render_as_string(hide_password=False)
     cfg = _alembic_cfg(db_url)
     command.downgrade(cfg, "base")
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0007_dynamic_leverage_all_coin")
     engine = create_engine(db_url, future=True)
 
     try:
@@ -142,11 +142,11 @@ def test_alembic_0007_upgrade_downgrade_and_5x_db_constraint(migrated_db) -> Non
 
 
 def test_dynamic_leverage_math_brackets_reduce_and_constant_1pct_risk(migrated_db) -> None:
-    assert FUTURES_MAX_LEVERAGE == 5
+    assert FUTURES_MAX_LEVERAGE == 20
     with pytest.raises(SafetyViolationError):
-        assert_market_config(MARKET_TYPE_FUTURES, 6, "isolated", "one_way")
+        assert_market_config(MARKET_TYPE_FUTURES, 21, "isolated", "one_way")
 
-    # 1. Calm liquid coin with tight 2% SL & 20x exchange bracket -> selects full 5x
+    # 1. Calm liquid coin with tight 2% SL, 20x bracket & user max_leverage=5 -> selects 5x
     r_calm = select_dynamic_leverage(
         symbol="BTCUSDT",
         stop_loss_distance_pct=0.02,
@@ -155,6 +155,7 @@ def test_dynamic_leverage_math_brackets_reduce_and_constant_1pct_risk(migrated_d
         coin_exchange_max_leverage=20,
         mmr=0.004,
         notional_usdt=5_000.0,
+        max_leverage=5,
     )
     assert r_calm.selected_leverage == 5
     assert r_calm.isolated_margin_required == pytest.approx(1_000.0)
@@ -443,7 +444,7 @@ def test_live_account_summary_candles_positions_and_manual_close_endpoints(
                 after_cnt = s.scalar(select(func.count()).select_from(Candle))
             assert after_cnt == before_cnt  # Unclosed forming candles NEVER persisted to DB!
 
-            # Leverage mode 'auto' & manual cap up to 5x allowed, 6x blocked
+            # Leverage mode 'auto' & manual cap up to 20x allowed, 21x blocked
             r_auto = client.post(
                 "/api/bots/ALL_MARKET_AI/usdtm_futures/leverage",
                 json={"leverage": 4, "leverage_mode": "auto"},
@@ -455,7 +456,7 @@ def test_live_account_summary_candles_positions_and_manual_close_endpoints(
             assert (
                 client.post(
                     "/api/bots/ALL_MARKET_AI/usdtm_futures/leverage",
-                    json={"leverage": 6, "leverage_mode": "manual"},
+                    json={"leverage": 21, "leverage_mode": "manual"},
                     headers=headers,
                 ).status_code
                 == 400

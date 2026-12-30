@@ -367,6 +367,8 @@ class BinanceDemoExecutor:
             entry_price=filled_price,
             stop_loss=stop_price,
             take_profit=tp_price,
+            max_hold_until=decision.max_hold_until,
+            risk_pct=decision.risk_pct,
             liquidation_price=liq_price,
             status="open",
             reason="risk_approved_demo_entry",

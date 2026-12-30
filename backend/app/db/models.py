@@ -123,14 +123,14 @@ class Trade(Base):
             "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
             name="ck_trades_market_type",
         ),
-        CheckConstraint("leverage >= 1 AND leverage <= 5", name="ck_trades_leverage_bounds"),
+        CheckConstraint("leverage >= 1 AND leverage <= 20", name="ck_trades_leverage_bounds"),
         CheckConstraint(
             "market_type != 'spot' OR (side = 'long' AND leverage = 1 AND margin_mode = 'cash')",
             name="ck_trades_spot_rules",
         ),
         CheckConstraint(
             "market_type NOT IN ('usdtm_futures', 'mt5_demo') OR "
-            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 5)",
+            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 20)",
             name="ck_trades_futures_rules",
         ),
     )
@@ -199,7 +199,7 @@ class BotState(Base):
             name="ck_bot_state_market_type",
         ),
         CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
-        CheckConstraint("leverage >= 1 AND leverage <= 5", name="ck_bot_state_leverage_bounds"),
+        CheckConstraint("leverage >= 1 AND leverage <= 20", name="ck_bot_state_leverage_bounds"),
         CheckConstraint(
             "execution_mode IN ('signal_only', 'auto_demo')",
             name="ck_bot_state_execution_mode",
@@ -209,7 +209,7 @@ class BotState(Base):
             name="ck_bot_state_leverage_mode",
         ),
         CheckConstraint(
-            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 5) "
+            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 20) "
             "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
             name="ck_bot_state_market_rules",
         ),
@@ -378,3 +378,100 @@ class RuntimeHeartbeat(Base):
     last_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
     cycle_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class TradingSettings(Base):
+    """Singleton user trading settings (applies to NEW trades only; bounded by hard DB CHECKs)."""
+
+    __tablename__ = "trading_settings"
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_trading_settings_singleton"),
+        CheckConstraint(
+            "min_leverage >= 1 AND min_leverage <= 20 AND max_leverage >= 1 AND max_leverage <= 20 "
+            "AND min_leverage <= max_leverage",
+            name="ck_trading_settings_leverage_range",
+        ),
+        CheckConstraint(
+            "risk_per_trade_pct > 0 AND risk_per_trade_pct <= 0.01",
+            name="ck_trading_settings_risk_per_trade",
+        ),
+        CheckConstraint(
+            "daily_loss_limit_pct > 0 AND daily_loss_limit_pct <= 0.03",
+            name="ck_trading_settings_daily_loss",
+        ),
+        CheckConstraint(
+            "max_total_open_risk_pct > 0 AND max_total_open_risk_pct <= 0.03",
+            name="ck_trading_settings_total_open_risk",
+        ),
+        CheckConstraint(
+            "max_open_trades >= 1 AND max_open_trades <= 5",
+            name="ck_trading_settings_max_open_trades",
+        ),
+        CheckConstraint(
+            "allowed_direction IN ('both', 'long_only', 'short_only')",
+            name="ck_trading_settings_direction",
+        ),
+        CheckConstraint(
+            "min_ai_confidence >= 0.5 AND min_ai_confidence <= 0.95",
+            name="ck_trading_settings_min_confidence",
+        ),
+        CheckConstraint(
+            "min_expected_net_return_pct >= 0.0 AND min_expected_net_return_pct <= 0.10",
+            name="ck_trading_settings_min_expected_return",
+        ),
+        CheckConstraint(
+            "sl_atr_multiplier >= 0.5 AND sl_atr_multiplier <= 5.0",
+            name="ck_trading_settings_sl_atr_mult",
+        ),
+        CheckConstraint(
+            "tp_rr_ratio >= 1.0 AND tp_rr_ratio <= 6.0",
+            name="ck_trading_settings_tp_rr_ratio",
+        ),
+        CheckConstraint(
+            "max_hold_bars >= 1 AND max_hold_bars <= 168",
+            name="ck_trading_settings_max_hold_bars",
+        ),
+        CheckConstraint(
+            "preset_name IN ('conservative', 'balanced', 'aggressive', 'custom')",
+            name="ck_trading_settings_preset",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    preset_name: Mapped[str] = mapped_column(String(24), nullable=False, default="conservative")
+    min_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    max_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    risk_per_trade_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.005)
+    daily_loss_limit_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.02)
+    max_total_open_risk_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.02)
+    max_open_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    allowed_direction: Mapped[str] = mapped_column(String(16), nullable=False, default="both")
+    coin_whitelist_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    coin_blacklist_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    min_ai_confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.60)
+    min_expected_net_return_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.003)
+    sl_atr_multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
+    tp_rr_ratio: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
+    max_hold_bars: Mapped[int] = mapped_column(Integer, nullable=False, default=24)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="system")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class TradingSettingsHistory(Base):
+    """Immutable audit trail of every Trading Settings modification."""
+
+    __tablename__ = "trading_settings_history"
+    __table_args__ = (Index("ix_trading_settings_hist_changed_at", "changed_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    changed_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    preset_name: Mapped[str] = mapped_column(String(24), nullable=False)
+    previous_settings_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    new_settings_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    diff_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    changed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )

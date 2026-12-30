@@ -17,12 +17,18 @@ ALLOWED_MARKET_TYPES: frozenset[str] = frozenset(
     {MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT, MARKET_TYPE_MT5_DEMO}
 )
 
-# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, hard max 5x).
+# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, hard max 20x).
 FUTURES_DEFAULT_LEVERAGE: int = 2
 FUTURES_MIN_LEVERAGE: int = 1
-FUTURES_MAX_LEVERAGE: int = 5
+FUTURES_MAX_LEVERAGE: int = 20
 FUTURES_REQUIRED_MARGIN_MODE: str = "isolated"
 FUTURES_REQUIRED_POSITION_MODE: str = "one_way"
+
+# Trading settings allowed enums (validated in Python & PostgreSQL).
+ALLOWED_TRADE_DIRECTIONS: frozenset[str] = frozenset({"both", "long_only", "short_only"})
+ALLOWED_SETTINGS_PRESETS: frozenset[str] = frozenset(
+    {"conservative", "balanced", "aggressive", "custom"}
+)
 
 # Leverage selection modes (auto = dynamic per-coin AI 1x..5x; manual = fixed/capped 1x..5x).
 LEVERAGE_MODE_AUTO: str = "auto"

@@ -38,6 +38,15 @@ from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log
 from app.retraining.service import retrain_and_maybe_promote, rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
+from app.risk.trading_settings import (
+    HARD_SAFETY_LIMITS,
+    TRADING_PRESETS,
+    get_or_create_trading_settings,
+    list_trading_settings_history,
+    preview_trade_with_settings,
+    serialize_trading_settings,
+    update_trading_settings,
+)
 from app.runtime.supervisor import (
     HOURLY_WORKER_NAME,
     DemoTradingSupervisor,
@@ -111,6 +120,37 @@ class TrainNowRequest(BaseModel):
     symbol: str = Field(default="BTCUSDT", min_length=3, max_length=20)
     market_type: str = Field(default=MARKET_TYPE_FUTURES)
     timeframe: str = Field(default="1h")
+
+
+class TradingSettingsUpdateRequest(BaseModel):
+    preset_name: str = Field(default="custom")
+    min_leverage: int = Field(ge=1, le=20)
+    max_leverage: int = Field(ge=1, le=20)
+    risk_per_trade_pct: float = Field(gt=0.0, le=0.01)
+    daily_loss_limit_pct: float = Field(gt=0.0, le=0.03)
+    max_total_open_risk_pct: float = Field(gt=0.0, le=0.03)
+    max_open_trades: int = Field(ge=1, le=5)
+    allowed_direction: str = Field(default="both")
+    coin_whitelist: list[str] = Field(default_factory=list)
+    coin_blacklist: list[str] = Field(default_factory=list)
+    min_ai_confidence: float = Field(ge=0.50, le=0.95)
+    min_expected_net_return_pct: float = Field(ge=0.0, le=0.10)
+    sl_atr_multiplier: float = Field(ge=0.5, le=5.0)
+    tp_rr_ratio: float = Field(ge=1.0, le=6.0)
+    max_hold_bars: int = Field(ge=1, le=168)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class TradingSettingsPreviewRequest(BaseModel):
+    settings: TradingSettingsUpdateRequest
+    symbol: str = Field(default="BTCUSDT", min_length=3, max_length=20)
+    side: str = Field(default="long")
+    entry_price: float = Field(default=65_000.0, gt=0.0)
+    atr_pct: float = Field(default=0.012, gt=0.0, le=0.5)
+    account_equity: float = Field(default=10_000.0, gt=0.0)
+    safety_filter_decision: str = Field(default="TRADE")
+    coin_exchange_max_leverage: int | None = Field(default=None, ge=1, le=125)
+    mmr: float | None = Field(default=None, ge=0.0, le=0.25)
 
 
 def _verify_auto_model_approval(db: Session, state: BotState, target_mode: str) -> None:
@@ -517,6 +557,73 @@ def build_dashboard_router(
             shortlist_n=body.shortlist_n,
             candle_limit=body.candle_limit,
         )
+
+    @router.get("/settings/trading")
+    def api_get_trading_settings(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Return active Trading Settings (Conservative default), presets, hard limits, and history."""
+        row = get_or_create_trading_settings(db)
+        return {
+            "settings": serialize_trading_settings(row),
+            "presets": list(TRADING_PRESETS.values()),
+            "hard_limits": HARD_SAFETY_LIMITS,
+            "history": list_trading_settings_history(db, limit=50),
+        }
+
+    @router.put("/settings/trading")
+    def api_update_trading_settings(
+        body: TradingSettingsUpdateRequest,
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Validate and save Trading Settings (DEMO ONLY; applies to NEW trades only)."""
+        try:
+            payload = body.model_dump(exclude={"note"})
+            row, hist = update_trading_settings(
+                db,
+                payload=payload,
+                changed_by=get_settings().admin_username or "admin",
+                note=body.note,
+            )
+        except (SafetyViolationError, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return {
+            "settings": serialize_trading_settings(row),
+            "history_entry": {
+                "id": hist.id,
+                "changed_by": hist.changed_by,
+                "preset_name": hist.preset_name,
+                "diff_summary": hist.diff_summary,
+                "note": hist.note,
+                "changed_at": hist.changed_at.isoformat() if hist.changed_at else None,
+            },
+        }
+
+    @router.post("/settings/trading/preview")
+    def api_preview_trading_settings(
+        body: TradingSettingsPreviewRequest,
+    ) -> dict[str, object]:
+        """Dry-run trade safety preview: shows leverage, margin, max loss, SL/TP, and liquidation price."""
+        try:
+            return preview_trade_with_settings(
+                settings_payload=body.settings.model_dump(exclude={"note"}),
+                symbol=body.symbol,
+                side=body.side,
+                entry_price=body.entry_price,
+                atr_pct=body.atr_pct,
+                account_equity=body.account_equity,
+                safety_filter_decision=body.safety_filter_decision,
+                coin_exchange_max_leverage=body.coin_exchange_max_leverage,
+                mmr=body.mmr,
+            )
+        except (SafetyViolationError, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.get("/settings/trading/history")
+    def api_get_trading_settings_history(
+        limit: int = Query(default=50, ge=1, le=200),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Return immutable audit log of all Trading Settings changes."""
+        return {"history": list_trading_settings_history(db, limit=limit)}
 
     @router.post("/models/train-now")
     def train_and_validate_model_now(

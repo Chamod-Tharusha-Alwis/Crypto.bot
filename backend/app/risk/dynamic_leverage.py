@@ -1,13 +1,16 @@
 """Dynamic Per-Coin Auto-Leverage Engine for USDT-M Futures (DEMO ONLY).
 
-Selects safe integer leverage in [1, FUTURES_MAX_LEVERAGE] per coin using:
+Selects safe integer leverage within user's [min_leverage, max_leverage] range (hard max 20x) using:
 1. Live Binance Demo leverage brackets (max_leverage & maintenance_margin_rate for notional)
 2. Pre-liquidation ceiling: floor(0.45 / (stop_loss_distance_pct + mmr))
 3. Volatility tier cap based on hourly ATR%
-4. Market Safety Filter cap (1x when REDUCE; global/bot cap otherwise)
+4. Market Safety Filter cap (1x when REDUCE; user max_leverage otherwise)
 
-Position sizing is ALWAYS computed strictly from 1% account risk and stop-loss distance FIRST;
-leverage only determines isolated margin required and NEVER increases dollar risk.
+SAFETY LIMITS ALWAYS WIN:
+- If `safe_leverage < user_min_leverage`, the trade is SKIPPED (`skipped_below_min_leverage=True`).
+  Safe leverage is NEVER raised to meet the user's minimum!
+- Position sizing is ALWAYS computed strictly from risk_per_trade_pct (<= 1%) and stop-loss
+  distance FIRST; leverage only determines isolated margin required and NEVER increases dollar risk.
 """
 
 from __future__ import annotations
@@ -18,11 +21,11 @@ import time
 from typing import Any
 
 from app.config import get_settings
-from app.execution.binance_demo import build_binance_demo_client
 from app.safety import (
     FUTURES_MAX_LEVERAGE,
     FUTURES_MIN_LEVERAGE,
     MARKET_TYPE_FUTURES,
+    SafetyViolationError,
     assert_paper_demo_mode,
 )
 
@@ -44,6 +47,9 @@ class LeverageBracket:
 class DynamicLeverageResult:
     symbol: str
     selected_leverage: int
+    safe_leverage: int
+    min_leverage_requested: int
+    max_leverage_requested: int
     coin_exchange_max_leverage: int
     mmr: float
     sl_ceiling_leverage: int
@@ -51,11 +57,16 @@ class DynamicLeverageResult:
     safety_cap: int
     isolated_margin_required: float
     leverage_reason: str
+    skipped_below_min_leverage: bool = False
+    skip_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "symbol": self.symbol,
             "selected_leverage": self.selected_leverage,
+            "safe_leverage": self.safe_leverage,
+            "min_leverage_requested": self.min_leverage_requested,
+            "max_leverage_requested": self.max_leverage_requested,
             "coin_exchange_max_leverage": self.coin_exchange_max_leverage,
             "mmr": self.mmr,
             "sl_ceiling_leverage": self.sl_ceiling_leverage,
@@ -63,6 +74,8 @@ class DynamicLeverageResult:
             "safety_cap": self.safety_cap,
             "isolated_margin_required": round(self.isolated_margin_required, 4),
             "leverage_reason": self.leverage_reason,
+            "skipped_below_min_leverage": self.skipped_below_min_leverage,
+            "skip_reason": self.skip_reason,
         }
 
 
@@ -88,6 +101,8 @@ class LeverageBracketCache:
         ):
             return
         try:
+            from app.execution.binance_demo import build_binance_demo_client
+
             client = exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
             raw = client.fetch_leverage_tiers()
             parsed: dict[str, list[dict[str, Any]]] = {}
@@ -100,7 +115,6 @@ class LeverageBracketCache:
                 self._tiers_by_symbol = parsed
                 self._fetched_at = now
         except Exception:
-            # Never crash scanning or trading if leverageBracket endpoint is temporarily unavailable.
             pass
 
     def get_bracket(
@@ -120,7 +134,6 @@ class LeverageBracketCache:
                 source="fallback_default",
             )
 
-        # Pick the first bracket whose maxNotional covers our planned notional size.
         sorted_tiers = sorted(
             tiers,
             key=lambda t: float(t.get("minNotional") or t.get("floor") or 0.0),
@@ -157,7 +170,7 @@ def get_leverage_bracket_cache() -> LeverageBracketCache:
 
 
 def volatility_tier_cap_from_atr(atr_pct: float | None) -> int:
-    """Map hourly ATR% to conservative integer leverage cap (up to FUTURES_MAX_LEVERAGE=5)."""
+    """Map hourly ATR% to conservative integer leverage cap (up to FUTURES_MAX_LEVERAGE=20)."""
     if atr_pct is None or not math.isfinite(atr_pct) or atr_pct <= 0:
         return 2
     if atr_pct > 0.06:
@@ -167,7 +180,11 @@ def volatility_tier_cap_from_atr(atr_pct: float | None) -> int:
     if atr_pct > 0.025:
         return 3
     if atr_pct > 0.015:
-        return 4
+        return 5
+    if atr_pct > 0.010:
+        return 10
+    if atr_pct > 0.006:
+        return 15
     return FUTURES_MAX_LEVERAGE
 
 
@@ -181,10 +198,25 @@ def select_dynamic_leverage(
     notional_usdt: float = 0.0,
     manual_cap: int | None = None,
     leverage_mode: str = "auto",
+    min_leverage: int = 1,
+    max_leverage: int | None = None,
 ) -> DynamicLeverageResult:
-    """Compute safe integer leverage in [1, FUTURES_MAX_LEVERAGE] with full audit explanation."""
+    """Compute safe integer leverage within [min_leverage, max_leverage] (capped at 20x).
+
+    SAFETY LIMITS ALWAYS WIN: if `safe_leverage < min_leverage`, returns
+    `skipped_below_min_leverage=True` and NEVER raises `safe_leverage` up to `min_leverage`.
+    """
     assert_paper_demo_mode(get_settings().trading_mode)
     sym = symbol.upper().strip()
+
+    req_min = int(min_leverage)
+    req_max = int(max_leverage) if max_leverage is not None else FUTURES_MAX_LEVERAGE
+    if req_min < FUTURES_MIN_LEVERAGE or req_max > FUTURES_MAX_LEVERAGE or req_min > req_max:
+        raise SafetyViolationError(
+            f"Invalid leverage range [{req_min}x, {req_max}x]; must satisfy "
+            f"1 <= min_leverage <= max_leverage <= {FUTURES_MAX_LEVERAGE}."
+        )
+
     exch_max = max(1, int(coin_exchange_max_leverage))
     safe_mmr = max(0.0, min(float(mmr), 0.25))
     sl_dist = max(float(stop_loss_distance_pct), 1e-4)
@@ -195,33 +227,49 @@ def select_dynamic_leverage(
     # 2. Volatility tier cap from hourly ATR%.
     vol_cap = volatility_tier_cap_from_atr(atr_pct)
 
-    # 3. Safety filter & global/bot cap.
-    effective_cap = FUTURES_MAX_LEVERAGE
+    # 3. Safety filter & user/bot cap.
+    effective_cap = req_max
     if manual_cap is not None:
-        effective_cap = max(FUTURES_MIN_LEVERAGE, min(int(manual_cap), FUTURES_MAX_LEVERAGE))
+        effective_cap = min(
+            effective_cap, max(FUTURES_MIN_LEVERAGE, min(int(manual_cap), FUTURES_MAX_LEVERAGE))
+        )
     safety_upper = (safety_filter_decision or "TRADE").upper()
     safety_cap = 1 if safety_upper == "REDUCE" else effective_cap
 
     if leverage_mode == "manual" and manual_cap is not None:
-        # Even manual leverage is clamped against exchange max, pre-liquidation SL ceiling, and REDUCE safety cap.
-        selected = min(exch_max, sl_ceiling, safety_cap, FUTURES_MAX_LEVERAGE)
+        safe_lev = min(exch_max, sl_ceiling, safety_cap, FUTURES_MAX_LEVERAGE)
         mode_tag = f"Manual cap {effective_cap}x"
     else:
-        selected = min(exch_max, sl_ceiling, vol_cap, safety_cap, FUTURES_MAX_LEVERAGE)
-        mode_tag = f"Auto {selected}x"
+        safe_lev = min(exch_max, sl_ceiling, vol_cap, safety_cap, FUTURES_MAX_LEVERAGE)
+        mode_tag = f"Auto {safe_lev}x"
 
-    selected = max(FUTURES_MIN_LEVERAGE, min(int(selected), FUTURES_MAX_LEVERAGE))
-    margin_req = (float(notional_usdt) / selected) if notional_usdt > 0 else 0.0
+    safe_lev = max(FUTURES_MIN_LEVERAGE, min(int(safe_lev), FUTURES_MAX_LEVERAGE))
 
+    # 4. SAFETY LIMITS ALWAYS WIN: if safe_lev < user min_leverage -> SKIP, never raise!
+    skipped = safe_lev < req_min
+    skip_reason: str | None = None
+    if skipped:
+        skip_reason = (
+            f"Safe leverage ({safe_lev}x) is below user minimum ({req_min}x); "
+            f"skipping trade — safety limits always win (never raised)."
+        )
+
+    margin_req = (float(notional_usdt) / safe_lev) if notional_usdt > 0 else 0.0
     atr_str = f"{atr_pct:.2%}" if (atr_pct is not None and math.isfinite(atr_pct)) else "n/a"
     reason = (
-        f"{mode_tag} (exch {exch_max}x, SL {sl_dist:.2%}+MMR {safe_mmr:.2%} -> {sl_ceiling}x, "
+        f"{mode_tag} [range {req_min}x–{req_max}x] "
+        f"(exch {exch_max}x, SL {sl_dist:.2%}+MMR {safe_mmr:.2%} -> {sl_ceiling}x, "
         f"ATR {atr_str} -> {vol_cap}x, safety {safety_upper} -> {safety_cap}x)"
     )
+    if skipped and skip_reason:
+        reason = f"SKIPPED: {skip_reason} | {reason}"
 
     return DynamicLeverageResult(
         symbol=sym,
-        selected_leverage=selected,
+        selected_leverage=safe_lev,
+        safe_leverage=safe_lev,
+        min_leverage_requested=req_min,
+        max_leverage_requested=req_max,
         coin_exchange_max_leverage=exch_max,
         mmr=safe_mmr,
         sl_ceiling_leverage=sl_ceiling,
@@ -229,4 +277,6 @@ def select_dynamic_leverage(
         safety_cap=safety_cap,
         isolated_margin_required=margin_req,
         leverage_reason=reason,
+        skipped_below_min_leverage=skipped,
+        skip_reason=skip_reason,
     )

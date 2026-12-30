@@ -3,7 +3,7 @@ collection, Market Safety Filter enforcement, signal_only / auto_demo bot execut
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -37,6 +37,11 @@ from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
 from app.risk.dynamic_leverage import get_leverage_bracket_cache, select_dynamic_leverage
 from app.risk.engine import AccountState, MarketSnapshot, OrderIntent, RiskEngine, get_or_create_bot_state
+from app.risk.trading_settings import (
+    check_symbol_and_direction_allowed,
+    get_or_create_trading_settings,
+    serialize_trading_settings,
+)
 from app.runtime.reconciler import (
     ExchangePositionSnapshot,
     ExchangeStopOrderSnapshot,
@@ -444,10 +449,31 @@ class RuntimeSupervisor:
         coin_exch_max: int | None = None
         lev_reason: str | None = None
         mmr = 0.004
+        ts_row = get_or_create_trading_settings(session)
+        ts_dict = serialize_trading_settings(ts_row)
+        allowed_ok, filter_reason = check_symbol_and_direction_allowed(ts_dict, sym, side)
+        if not allowed_ok:
+            sig_row = ScannerSignal(
+                scan_batch_id=batch_id,
+                symbol=bot.symbol,
+                market_type=bot.market_type,
+                side=side,
+                expected_gross_return=confidence - 0.5,
+                expected_net_return=0.0,
+                estimated_cost=0.0018,
+                entry_price=close_px,
+                action_taken="skipped_by_trading_settings",
+                reason=filter_reason,
+                model_version_id=active_model.id if active_model else None,
+            )
+            session.add(sig_row)
+            session.commit()
+            return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "skipped_by_trading_settings"}
+
         if bot.market_type == MARKET_TYPE_FUTURES and close_px > 0:
             atr_pct = atr_14 / close_px
-            sl_dist_pct = max((atr_14 * 2.0) / close_px, 0.006)
-            planned_notional = (effective_equity * 0.01) / sl_dist_pct
+            sl_dist_pct = max((atr_14 * float(ts_row.sl_atr_multiplier)) / close_px, 0.005)
+            planned_notional = (effective_equity * float(ts_row.risk_per_trade_pct)) / sl_dist_pct
             bracket = get_leverage_bracket_cache().get_bracket(sym, notional_usdt=planned_notional)
             mmr = bracket.mmr
             lev_res = select_dynamic_leverage(
@@ -460,7 +486,32 @@ class RuntimeSupervisor:
                 notional_usdt=planned_notional,
                 manual_cap=bot.leverage if bot.leverage_mode == "manual" else None,
                 leverage_mode=bot.leverage_mode,
+                min_leverage=int(ts_row.min_leverage),
+                max_leverage=int(ts_row.max_leverage),
             )
+            if lev_res.skipped_below_min_leverage:
+                sig_row = ScannerSignal(
+                    scan_batch_id=batch_id,
+                    symbol=bot.symbol,
+                    market_type=bot.market_type,
+                    side=side,
+                    expected_gross_return=confidence - 0.5,
+                    expected_net_return=0.0,
+                    estimated_cost=0.0018,
+                    entry_price=close_px,
+                    selected_leverage=lev_res.selected_leverage,
+                    coin_exchange_max_leverage=lev_res.coin_exchange_max_leverage,
+                    leverage_reason=lev_res.leverage_reason,
+                    action_taken="skipped_safe_leverage_below_min",
+                    reason=lev_res.skip_reason,
+                    model_version_id=active_model.id if active_model else None,
+                )
+                session.add(sig_row)
+                session.commit()
+                return {
+                    "bot": f"{bot.symbol}/{bot.market_type}",
+                    "action": "skipped_safe_leverage_below_min",
+                }
             lev_override = lev_res.selected_leverage
             coin_exch_max = lev_res.coin_exchange_max_leverage
             lev_reason = lev_res.leverage_reason
@@ -486,6 +537,7 @@ class RuntimeSupervisor:
             leverage_override=lev_override,
             coin_exchange_max_leverage=coin_exch_max,
             leverage_reason=lev_reason,
+            max_hold_until=now + timedelta(hours=int(ts_row.max_hold_bars)),
         )
         if not decision.approved:
             sig_row = ScannerSignal(

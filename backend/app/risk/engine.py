@@ -14,7 +14,8 @@ import math
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db.models import BotState
+from app.db.models import BotState, TradingSettings
+from app.risk.trading_settings import check_symbol_and_direction_allowed, serialize_trading_settings
 from app.safety import (
     MARKET_TYPE_SPOT,
     MAX_DAILY_LOSS_PCT,
@@ -70,12 +71,14 @@ class RiskDecision:
     entry_price: float = 0.0
     stop_loss: float = 0.0
     take_profit: float | None = None
+    max_hold_until: datetime | None = None
     liquidation_price: float | None = None
     leverage: int = 1
     selected_leverage: int | None = None
     coin_exchange_max_leverage: int | None = None
     leverage_reason: str | None = None
     margin_mode: str = "cash"
+    risk_pct: float = MAX_RISK_PER_TRADE_PCT
     risk_amount: float = 0.0
     kill_switch_tripped: bool = False
     model_version_id: int | None = None
@@ -182,6 +185,7 @@ class RiskEngine:
         coin_exchange_max_leverage: int | None = None,
         leverage_reason: str | None = None,
         take_profit: float | None = None,
+        max_hold_until: datetime | None = None,
     ) -> RiskDecision:
         assert_paper_demo_mode(get_settings().trading_mode)
 
@@ -190,6 +194,23 @@ class RiskEngine:
         now = now_utc or datetime.now(timezone.utc)
         today_str = now.strftime("%Y-%m-%d")
 
+        # Load persisted TradingSettings when present (applies to NEW trades only;
+        # clamped strictly beneath hardcoded MAX_RISK_PER_TRADE_PCT / MAX_DAILY_LOSS_PCT).
+        ts_row = session.get(TradingSettings, 1)
+        eff_max_risk_pct = (
+            min(float(ts_row.risk_per_trade_pct), self._max_risk_per_trade_pct)
+            if ts_row is not None
+            else self._max_risk_per_trade_pct
+        )
+        eff_max_daily_loss_pct = (
+            min(float(ts_row.daily_loss_limit_pct), self._max_daily_loss_pct)
+            if ts_row is not None
+            else self._max_daily_loss_pct
+        )
+        eff_sl_atr_mult = (
+            float(ts_row.sl_atr_multiplier) if ts_row is not None else self._sl_atr_mult
+        )
+
         state = get_or_create_bot_state(session, sym, intent.market_type)
         eff_leverage = (
             int(leverage_override)
@@ -197,7 +218,7 @@ class RiskEngine:
             else state.leverage
         )
 
-        # 1. Enforce market/leverage/margin/position-mode/side locks.
+        # 1. Enforce market/leverage/margin/position-mode/side locks + user direction/coin filters.
         try:
             assert_market_config(
                 state.market_type, eff_leverage, state.margin_mode, state.position_mode
@@ -217,6 +238,25 @@ class RiskEngine:
                 margin_mode=state.margin_mode,
                 model_version_id=intent.model_version_id,
             )
+
+        if ts_row is not None:
+            allowed_ok, filter_reason = check_symbol_and_direction_allowed(
+                serialize_trading_settings(ts_row), sym, side
+            )
+            if not allowed_ok:
+                return RiskDecision(
+                    approved=False,
+                    reason=f"trading_settings_filter: {filter_reason}",
+                    symbol=sym,
+                    market_type=state.market_type,
+                    side=side,
+                    leverage=eff_leverage,
+                    selected_leverage=eff_leverage,
+                    coin_exchange_max_leverage=coin_exchange_max_leverage,
+                    leverage_reason=leverage_reason,
+                    margin_mode=state.margin_mode,
+                    model_version_id=intent.model_version_id,
+                )
 
         # 2. Persistent kill switch check.
         if state.kill_switch_triggered:
@@ -261,10 +301,10 @@ class RiskEngine:
         )
         assert day_ref is not None and day_ref > 0
         daily_return = (account.equity - day_ref) / day_ref
-        if daily_return <= -self._max_daily_loss_pct:
+        if daily_return <= -eff_max_daily_loss_pct:
             reason = (
                 f"daily_loss_limit_breached: daily_return={daily_return:.4%} "
-                f"<= -{self._max_daily_loss_pct:.2%}"
+                f"<= -{eff_max_daily_loss_pct:.2%}"
             )
             trigger_kill_switch(session, sym, state.market_type, reason)
             return RiskDecision(
@@ -294,7 +334,7 @@ class RiskEngine:
 
         # 5. Mandatory stop-loss placed strictly well before isolated liquidation price.
         if market.atr_14 is not None and math.isfinite(market.atr_14) and market.atr_14 > 0:
-            sl_dist = market.atr_14 * self._sl_atr_mult
+            sl_dist = market.atr_14 * eff_sl_atr_mult
         else:
             sl_dist = market.price * self._fallback_sl_pct
 
@@ -331,8 +371,8 @@ class RiskEngine:
                 model_version_id=intent.model_version_id,
             )
 
-        # 6. Strict 1% risk sizing — leverage NEVER increases dollar risk!
-        max_risk_dollars = account.equity * self._max_risk_per_trade_pct
+        # 6. Strict <=1% risk sizing — leverage NEVER increases dollar risk!
+        max_risk_dollars = account.equity * eff_max_risk_pct
         raw_qty_by_risk = max_risk_dollars / abs(market.price - stop_loss)
 
         # Buying power cap: never exceed equity * eff_leverage * 0.98.
@@ -354,7 +394,7 @@ class RiskEngine:
         actual_risk = qty * abs(market.price - stop_loss)
         if actual_risk > max_risk_dollars + 1e-9:
             raise SafetyViolationError(
-                f"Calculated trade risk {actual_risk:.4f} exceeded 1% cap {max_risk_dollars:.4f}."
+                f"Calculated trade risk {actual_risk:.4f} exceeded {eff_max_risk_pct:.2%} cap {max_risk_dollars:.4f}."
             )
 
         return RiskDecision(
@@ -367,12 +407,14 @@ class RiskEngine:
             entry_price=market.price,
             stop_loss=stop_loss,
             take_profit=take_profit,
+            max_hold_until=max_hold_until,
             liquidation_price=liq_price,
             leverage=eff_leverage,
             selected_leverage=eff_leverage,
             coin_exchange_max_leverage=coin_exchange_max_leverage,
             leverage_reason=leverage_reason,
             margin_mode=state.margin_mode,
+            risk_pct=eff_max_risk_pct,
             risk_amount=actual_risk,
             kill_switch_tripped=False,
             model_version_id=intent.model_version_id,

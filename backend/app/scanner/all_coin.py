@@ -46,6 +46,11 @@ from app.risk.dynamic_leverage import (
     get_leverage_bracket_cache,
     select_dynamic_leverage,
 )
+from app.risk.trading_settings import (
+    check_symbol_and_direction_allowed,
+    get_or_create_trading_settings,
+    serialize_trading_settings,
+)
 from app.risk.engine import (
     AccountState,
     MarketSnapshot,
@@ -627,7 +632,7 @@ def run_all_market_ai_scan(
     collect_candles: bool = True,
     shortlist_n: int = 40,
     candle_limit: int = 60,
-    min_edge_pct: float = 0.0020,
+    min_edge_pct: float | None = None,
     now_utc: datetime | None = None,
     news_fetcher=None,
     executor_factory=None,
@@ -635,12 +640,27 @@ def run_all_market_ai_scan(
     http_client: httpx.Client | None = None,
     screened_override: tuple[list[ScreenedCoin], list[ScreenedCoin]] | None = None,
 ) -> dict[str, Any]:
-    """Run full two-stage ALL-COIN AI scan + dynamic per-coin auto-leverage + safety filter."""
+    """Run full two-stage ALL-COIN AI scan + dynamic per-coin auto-leverage + TradingSettings."""
     assert_paper_demo_mode(get_settings().trading_mode)
     now = now_utc or datetime.now(timezone.utc)
     bot = get_or_create_bot_state(
         session, ALL_MARKET_AI_SYMBOL, MARKET_TYPE_FUTURES, leverage=2, leverage_mode="auto"
     )
+    ts_row = get_or_create_trading_settings(session)
+    ts_dict = serialize_trading_settings(ts_row)
+    eff_min_edge = (
+        float(min_edge_pct)
+        if min_edge_pct is not None
+        else float(ts_row.min_expected_net_return_pct)
+    )
+    eff_min_conf = float(ts_row.min_ai_confidence)
+    eff_sl_mult = float(ts_row.sl_atr_multiplier)
+    eff_tp_rr = float(ts_row.tp_rr_ratio)
+    eff_max_hold = int(ts_row.max_hold_bars)
+    eff_risk_pct = min(float(ts_row.risk_per_trade_pct), MAX_RISK_PER_TRADE_PCT)
+    eff_open_risk_pct = min(float(ts_row.max_total_open_risk_pct), MAX_TOTAL_OPEN_RISK_PCT)
+    eff_daily_loss_pct = min(float(ts_row.daily_loss_limit_pct), 0.03)
+    eff_max_open = min(int(ts_row.max_open_trades), MAX_OPEN_TRADES)
 
     # 1. Stage 1: Full-market screener
     if screened_override is not None:
@@ -778,18 +798,22 @@ def run_all_market_ai_scan(
         est_cost = 0.0008 + spread_frac + 0.0004 + max(funding_cost, 0.0)
         expected_net = (expected_gross - est_cost) if direction != "no_trade" else -est_cost
 
-        sl_dist = max(atr_14 * 2.0, close_px * 0.006)
+        sl_dist = max(atr_14 * eff_sl_mult, close_px * 0.005)
         sl_dist_pct = sl_dist / close_px
         stop_loss = (close_px - sl_dist) if direction != "short" else (close_px + sl_dist)
-        take_profit = (close_px + sl_dist * 2.0) if direction != "short" else (close_px - sl_dist * 2.0)
+        take_profit = (
+            (close_px + sl_dist * eff_tp_rr)
+            if direction != "short"
+            else (close_px - sl_dist * eff_tp_rr)
+        )
 
-        # Size strictly from 1% account risk FIRST (leverage NEVER increases dollar risk!)
+        # Size strictly from user risk_per_trade_pct (<= 1%) FIRST — leverage NEVER increases dollar risk!
         effective_equity = account_equity * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0)
-        risk_dollars = effective_equity * MAX_RISK_PER_TRADE_PCT
+        risk_dollars = effective_equity * eff_risk_pct
         qty_by_risk = risk_dollars / max(sl_dist, 1e-9)
         planned_notional = qty_by_risk * close_px
 
-        # Dynamic per-coin leverage selection
+        # Dynamic per-coin leverage selection within user's [min_leverage, max_leverage] range
         bracket = bracket_cache.get_bracket(coin.symbol, notional_usdt=planned_notional)
         lev_res = select_dynamic_leverage(
             symbol=coin.symbol,
@@ -799,8 +823,10 @@ def run_all_market_ai_scan(
             coin_exchange_max_leverage=bracket.max_leverage,
             mmr=bracket.mmr,
             notional_usdt=planned_notional,
-            manual_cap=bot.leverage if bot.leverage_mode == "manual" else FUTURES_MAX_LEVERAGE,
+            manual_cap=bot.leverage if bot.leverage_mode == "manual" else None,
             leverage_mode=bot.leverage_mode,
+            min_leverage=int(ts_row.min_leverage),
+            max_leverage=int(ts_row.max_leverage),
         )
 
         scored_rows.append(
@@ -862,17 +888,43 @@ def run_all_market_ai_scan(
         lev_res = item["lev"]
         corr_max = 0.0
 
-        if direction == "no_trade" or item["expected_net"] < min_edge_pct:
+        allowed_ok, filter_reason = check_symbol_and_direction_allowed(
+            ts_dict, sym, direction if direction in ("long", "short") else "long"
+        )
+        coin_blocked = (
+            sym in [s.upper() for s in (ts_dict.get("coin_blacklist") or [])]
+            or (
+                bool(ts_dict.get("coin_whitelist"))
+                and sym not in [s.upper() for s in (ts_dict.get("coin_whitelist") or [])]
+            )
+        )
+
+        if coin_blocked:
+            action = "skipped_by_trading_settings"
+            reason = f"Skipped by Trading Settings: {filter_reason}"
+        elif direction == "no_trade" or item["expected_net"] < eff_min_edge or item["confidence"] < eff_min_conf:
             action = "no_trade_below_min_edge"
             reason = (
-                f"Skipped: dir={direction}, net_edge={item['expected_net']:.2%} < {min_edge_pct:.2%}, "
-                f"conf={item['confidence']:.1%}, MTF={item['mtf_bias']:+d}."
+                f"Skipped: dir={direction}, net_edge={item['expected_net']:.2%} (min {eff_min_edge:.2%}), "
+                f"conf={item['confidence']:.1%} (min {eff_min_conf:.0%}), MTF={item['mtf_bias']:+d}."
             )
+        elif not allowed_ok:
+            action = "skipped_by_trading_settings"
+            reason = f"Skipped by Trading Settings: {filter_reason}"
+        elif lev_res.skipped_below_min_leverage:
+            action = "skipped_safe_leverage_below_min"
+            reason = lev_res.skip_reason or "Safe leverage below user min_leverage."
         elif safety_decision.decision == DECISION_PAUSE:
             action = "paused_by_safety_filter"
             reason = f"Paused by Market Safety Filter: {'; '.join(safety_decision.reasons)}"
         else:
-            p_engine = PortfolioRiskEngine(leverage=lev_res.selected_leverage)
+            p_engine = PortfolioRiskEngine(
+                leverage=lev_res.selected_leverage,
+                max_open_trades=eff_max_open,
+                max_risk_per_trade_pct=eff_risk_pct,
+                max_total_open_risk_pct=eff_open_risk_pct,
+                max_daily_loss_pct=eff_daily_loss_pct,
+            )
             p_dec = p_engine.evaluate_candidate(
                 symbol=sym,
                 side=direction,
@@ -937,6 +989,7 @@ def run_all_market_ai_scan(
                     coin_exchange_max_leverage=lev_res.coin_exchange_max_leverage,
                     leverage_reason=lev_res.leverage_reason,
                     take_profit=item["take_profit"],
+                    max_hold_until=now + timedelta(hours=eff_max_hold),
                 )
                 if not r_dec.approved:
                     action = "rejected_by_risk_engine"
@@ -987,7 +1040,7 @@ def run_all_market_ai_scan(
             entry_price=item["entry_price"],
             stop_loss=item["stop_loss"],
             take_profit=item["take_profit"],
-            max_hold_bars=12,
+            max_hold_bars=eff_max_hold,
             correlation_max=corr_max,
             selected_leverage=lev_res.selected_leverage,
             coin_exchange_max_leverage=lev_res.coin_exchange_max_leverage,
