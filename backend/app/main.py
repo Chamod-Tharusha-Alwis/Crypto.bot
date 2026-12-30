@@ -17,7 +17,7 @@ from app.config import get_settings
 from app.db.session import get_db, get_session_factory
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
-from app.retraining.scheduler import create_weekly_scheduler
+from app.retraining.scheduler import create_weekly_scheduler, set_active_scheduler
 from app.runtime.supervisor import DemoTradingSupervisor
 from app.safety import (
     ALLOWED_BINANCE_DEMO_HOSTS,
@@ -58,9 +58,11 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     if os.environ.get("DISABLE_SCHEDULER") != "1":
         scheduler = create_weekly_scheduler()
         scheduler.start()
+        set_active_scheduler(scheduler)
     try:
         yield
     finally:
+        set_active_scheduler(None)
         if scheduler is not None:
             scheduler.shutdown(wait=False)
 

@@ -26,9 +26,11 @@ import {
   setBotLeverage,
   startBot,
   stopBot,
+  trainAllBotsNow,
   trainAndValidateModelNow,
   triggerKillSwitch,
 } from "./api";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { LiveChart } from "./components/LiveChart";
 import { PerformanceTab } from "./components/PerformanceTab";
 import { TradingSettingsPage } from "./components/TradingSettingsPage";
@@ -519,22 +521,23 @@ export function App() {
             onClick={async () => {
               setBusy(true);
               setError(null);
-              setNotice("Training Universal Cross-Coin LightGBM model (purged walk-forward)...");
+              setNotice("Training & evaluating all 5 bots (same unseen period; missing data reported honestly)...");
               try {
-                const r = await trainAndValidateModelNow("ALL_MARKET_AI", "usdtm_futures");
-                setNotice(
-                  `Universal AI ${r.version_tag}: status=${r.status}, approved_for_auto=${r.approved_for_auto}. ${r.decision_reason || ""}`
-                );
+                const r = await trainAllBotsNow();
+                const summary = r.results
+                  .map((x) => `${x.bot}: ${x.status}${x.version_tag ? ` (${x.version_tag})` : x.reason ? ` — ${x.reason}` : ""}`)
+                  .join(" | ");
+                setNotice(`Multi-Bot Training (${r.count}): ${summary}`);
                 await loadAll();
               } catch (err) {
-                setError(err instanceof Error ? err.message : "Model training failed");
+                setError(err instanceof Error ? err.message : "Multi-bot training failed");
                 setNotice(null);
               } finally {
                 setBusy(false);
               }
             }}
           >
-            Train AI Model
+            Train All Bots
           </button>
 
           <button
@@ -832,18 +835,64 @@ export function App() {
               </ul>
             )}
 
-            {Object.keys(whyNoTrades.skip_counts).length > 0 && (
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {Object.keys(whyNoTrades.skip_counts ?? {}).length > 0 && (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
                 <span className="muted" style={{ fontSize: 11.5 }}>
                   Latest scan ({whyNoTrades.last_scan_signals_total} coins) skips:
                 </span>
-                {Object.entries(whyNoTrades.skip_counts)
+                {Object.entries(whyNoTrades.skip_counts ?? {})
                   .sort((a, b) => b[1] - a[1])
                   .map(([k, cnt]) => (
                     <span key={k} className="pill idle">
                       {k}: {cnt}
                     </span>
                   ))}
+              </div>
+            )}
+
+            {(whyNoTrades.per_bot ?? []).length > 0 && (
+              <div className="table-scroll" style={{ marginTop: 6 }}>
+                <table className="tabular" style={{ fontSize: 11.5 }}>
+                  <thead>
+                    <tr>
+                      <th>Bot</th>
+                      <th>Status / Mode</th>
+                      <th>Candles</th>
+                      <th>Why No Trades / Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(whyNoTrades.per_bot ?? []).map((pb) => (
+                      <tr key={`${pb.symbol}:${pb.market_type}`}>
+                        <td>
+                          <strong>{pb.symbol}</strong>{" "}
+                          <span className="muted">({pb.market_type})</span>
+                        </td>
+                        <td>
+                          <span className={`pill ${pb.kill_switch_triggered ? "danger" : pb.running ? "ok" : "idle"}`}>
+                            {pb.kill_switch_triggered ? "KILL SWITCH" : pb.running ? "RUNNING" : "STOPPED"}
+                          </span>{" "}
+                          <span className="pill info">{pb.execution_mode}</span>
+                        </td>
+                        <td>{pb.candle_count}</td>
+                        <td className="reason-cell">{(pb.reasons ?? []).join(" · ")}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {(data?.scheduler_jobs ?? []).length > 0 && (
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 8, fontSize: 11.5 }} className="muted tabular">
+                {(data?.scheduler_jobs ?? []).slice(0, 2).map((j) => (
+                  <span key={j.id}>
+                    <strong>{j.id === "auto_run_30m_cycle" ? "30m Auto-Run" : "Daily Retrain"}:</strong>{" "}
+                    Last {j.last_run_at ? new Date(j.last_run_at).toLocaleTimeString() : "Pending"} ·{" "}
+                    Next {j.next_run_at ? new Date(j.next_run_at).toLocaleTimeString() : "—"}
+                    {j.last_error ? <span className="neg"> · Err: {j.last_error}</span> : null}
+                  </span>
+                ))}
               </div>
             )}
           </section>
@@ -1060,13 +1109,13 @@ export function App() {
               className={`tab-btn ${activeTab === "scanner" ? "active" : ""}`}
               onClick={() => setActiveTab("scanner")}
             >
-              2. All-Coin AI Scanner &amp; Safety Log ({marketSymbols.length || data?.scanner_signals.length || 0})
+              2. All-Coin AI Scanner &amp; Safety Log ({marketSymbols.length || (data?.scanner_signals ?? []).length})
             </button>
             <button
               className={`tab-btn ${activeTab === "models" ? "active" : ""}`}
               onClick={() => setActiveTab("models")}
             >
-              3. Models &amp; Walk-Forward OOS ({data?.models.length ?? 0})
+              3. Models &amp; Walk-Forward OOS ({(data?.models ?? []).length})
             </button>
             <button
               className={`tab-btn ${activeTab === "performance" ? "active" : ""}`}
@@ -1084,9 +1133,11 @@ export function App() {
               className={`tab-btn ${activeTab === "system" ? "active" : ""}`}
               onClick={() => setActiveTab("system")}
             >
-              6. Stored Candles &amp; 24/7 Worker ({data?.candle_counts.length ?? 0})
+              6. Stored Candles &amp; 24/7 Worker ({(data?.candle_counts ?? []).length})
             </button>
           </div>
+
+          <ErrorBoundary fallbackTitle="Workspace Tab Error" resetKey={activeTab}>
 
           {/* TAB 1: BOT CONTROLS */}
           {activeTab === "bots" && (
@@ -1225,23 +1276,41 @@ export function App() {
                         <button
                           className="btn-danger btn-sm"
                           disabled={busy}
-                          onClick={() =>
-                            void runAction(() =>
-                              triggerKillSwitch(bot.symbol, bot.market_type, "manual_dashboard_kill")
-                            )
-                          }
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                `Trigger Kill Switch on ${bot.symbol} (${bot.market_type})?\n\nThis stops the bot immediately and blocks new orders until manually reset.`
+                              )
+                            ) {
+                              void runAction(
+                                () => triggerKillSwitch(bot.symbol, bot.market_type, "manual_dashboard_kill"),
+                                `Kill switch triggered on ${bot.symbol}/${bot.market_type}.`
+                              );
+                            }
+                          }}
                         >
                           Kill Switch
                         </button>
                       ) : (
                         <button
-                          className="btn-ghost btn-sm"
+                          className="btn-warn btn-sm"
                           disabled={busy}
-                          onClick={() =>
-                            void runAction(() => resetKillSwitch(bot.symbol, bot.market_type))
-                          }
+                          onClick={() => {
+                            if (
+                              window.confirm(
+                                `Confirm MANUAL RESET of Kill Switch for ${bot.symbol} (${bot.market_type})?\n\n` +
+                                  `Previous reason: ${bot.kill_switch_reason || "kill switch triggered"}\n` +
+                                  `The bot will stay STOPPED after reset until you explicitly click Start.`
+                              )
+                            ) {
+                              void runAction(
+                                () => resetKillSwitch(bot.symbol, bot.market_type),
+                                `Kill switch reset for ${bot.symbol}/${bot.market_type} (bot remains STOPPED).`
+                              );
+                            }
+                          }}
                         >
-                          Reset Kill
+                          Reset Kill Switch
                         </button>
                       )}
                     </div>
@@ -1518,7 +1587,7 @@ export function App() {
                       </tr>
                     );
                   })}
-                  {(data?.models.length ?? 0) === 0 && (
+                  {(data?.models ?? []).length === 0 && (
                     <tr>
                       <td colSpan={9} className="muted" style={{ textAlign: "center", padding: 16 }}>
                         No models trained yet. Click <strong>Backfill Data</strong> then <strong>Train AI Model</strong>.
@@ -1595,16 +1664,74 @@ export function App() {
           {activeTab === "performance" && <PerformanceTab bots={sortedBots} />}
 
           {/* TAB 6: STORED CANDLES & 24/7 WORKER STATUS */}
-          {activeTab === "system" && (
+          {activeTab === "system" && (() => {
+            const heartbeats = data?.heartbeats ?? data?.runtime_heartbeats ?? [];
+            const schedJobs = data?.scheduler_jobs ?? [];
+            return (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+              <div>
+                <h3 className="panel-title" style={{ marginBottom: 8 }}>
+                  24/7 Automated Schedule (Last Run, Next Run &amp; Errors)
+                </h3>
+                <div className="table-scroll">
+                  <table className="tabular">
+                    <thead>
+                      <tr>
+                        <th>Job</th>
+                        <th>Schedule</th>
+                        <th>Status</th>
+                        <th>Cycles</th>
+                        <th>Last Run</th>
+                        <th>Next Run</th>
+                        <th>Last Error</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {schedJobs.map((j) => (
+                        <tr key={j.id}>
+                          <td><strong>{j.label}</strong></td>
+                          <td className="muted">{j.schedule}</td>
+                          <td>
+                            <span
+                              className={`pill ${
+                                j.last_error || j.status === "degraded"
+                                  ? "danger"
+                                  : j.status === "running" || j.status === "scheduled"
+                                  ? "ok"
+                                  : "idle"
+                              }`}
+                            >
+                              {j.status}
+                            </span>
+                          </td>
+                          <td>{j.cycle_count}</td>
+                          <td>{j.last_run_at ? new Date(j.last_run_at).toLocaleString() : "Pending"}</td>
+                          <td>{j.next_run_at ? new Date(j.next_run_at).toLocaleString() : "—"}</td>
+                          <td className={j.last_error ? "neg reason-cell" : "muted"}>
+                            {j.last_error || "None"}
+                          </td>
+                        </tr>
+                      ))}
+                      {schedJobs.length === 0 && (
+                        <tr>
+                          <td colSpan={7} className="muted" style={{ textAlign: "center", padding: 14 }}>
+                            Scheduler metadata unavailable.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
               <div className="info-grid">
                 <div className="info-box">
                   <h4>24/7 Runtime Workers &amp; Reconciliation</h4>
-                  {(data?.heartbeats ?? []).map((hb) => (
+                  {heartbeats.map((hb) => (
                     <div key={hb.worker_name} style={{ marginBottom: 8 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                         <strong>{hb.worker_name}</strong>
-                        <span className={`pill ${hb.status === "running" ? "ok" : "warn"}`}>
+                        <span className={`pill ${hb.status === "running" || hb.status === "reconciled" ? "ok" : "warn"}`}>
                           {hb.status}
                         </span>
                       </div>
@@ -1617,13 +1744,13 @@ export function App() {
                       {hb.last_error && <div className="neg wrap-anywhere">{hb.last_error}</div>}
                     </div>
                   ))}
-                  {(data?.heartbeats.length ?? 0) === 0 && (
+                  {heartbeats.length === 0 && (
                     <div className="muted">No worker heartbeat recorded yet.</div>
                   )}
                 </div>
 
                 <div className="info-box">
-                  <h4>Resend Email Alerts &amp; Hourly Schedule</h4>
+                  <h4>Resend Email Alerts &amp; Schedule Info</h4>
                   <div className="muted" style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                     <div>
                       Email Alerts:{" "}
@@ -1642,6 +1769,7 @@ export function App() {
                           : "Pending (:01 UTC)"}
                       </strong>
                     </div>
+                    <div>30m Auto-Run: :01 &amp; :31 UTC · Daily Retrain: 00:15 UTC</div>
                     <div>Daily Summary Email: 20:00 Asia/Colombo (always sent, even with 0 trades)</div>
                   </div>
                 </div>
@@ -1735,7 +1863,9 @@ export function App() {
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
+          </ErrorBoundary>
         </section>
           </>
         )}

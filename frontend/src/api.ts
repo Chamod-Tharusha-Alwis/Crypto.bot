@@ -120,6 +120,32 @@ export interface SafetyDecisionItem {
   evaluated_at: string | null;
 }
 
+export interface SchedulerJobItem {
+  id: string;
+  label: string;
+  schedule: string;
+  scheduler_active: boolean;
+  status: string;
+  cycle_count: number;
+  last_run_at: string | null;
+  next_run_at: string | null;
+  last_decision: string | null;
+  last_error: string | null;
+}
+
+export interface PerBotWhyNoTradesItem {
+  symbol: string;
+  market_type: string;
+  running: boolean;
+  execution_mode: string;
+  kill_switch_triggered: boolean;
+  active_model_tag: string | null;
+  active_model_approved: boolean;
+  candle_count: number;
+  open_positions_count: number;
+  reasons: string[];
+}
+
 export interface HeartbeatItem {
   worker_name: string;
   status: string;
@@ -174,6 +200,7 @@ export interface DashboardOverview {
     last_scan_signals_total: number;
     skip_counts: Record<string, number>;
     top_reasons: string[];
+    per_bot?: PerBotWhyNoTradesItem[];
   };
   futures_max_leverage: number;
   alert_email_configured: boolean;
@@ -219,10 +246,12 @@ export interface DashboardOverview {
     created_at: string | null;
   }>;
   latest_safety_decision: SafetyDecisionItem | null;
-  safety_decisions: SafetyDecisionItem[];
-  heartbeats: HeartbeatItem[];
+  safety_decisions?: SafetyDecisionItem[];
+  heartbeats?: HeartbeatItem[];
+  runtime_heartbeats?: HeartbeatItem[];
+  scheduler_jobs?: SchedulerJobItem[];
   last_hourly_scan_at: string | null;
-  candle_counts: CandleCountItem[];
+  candle_counts?: CandleCountItem[];
 }
 
 export interface AccountSummary {
@@ -884,6 +913,21 @@ export function rollbackModel(symbol: string, marketType: string): Promise<unkno
     method: "POST",
     body: JSON.stringify({}),
   });
+}
+
+export function trainAllBotsNow(): Promise<{
+  count: number;
+  results: Array<{
+    bot: string;
+    timeframe: string;
+    status: string;
+    version_tag?: string;
+    approved_for_auto?: boolean;
+    decision_reason?: string;
+    reason?: string;
+  }>;
+}> {
+  return apiRequest("/api/models/train-all", { method: "POST" });
 }
 
 export function fetchLiveTicker(

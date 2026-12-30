@@ -20,6 +20,7 @@ from app.analysis.safety_filter import (
     DECISION_REDUCE,
     SafetyFilterDecision,
     evaluate_market_safety,
+    load_incident_first_seen_from_db,
     persist_and_notify_safety_decision,
 )
 from app.collector.binance_public import fetch_binance_funding_rates, fetch_binance_klines
@@ -63,6 +64,8 @@ from app.scanner.service import SCANNER_BOT_SYMBOL
 from app.scanner.universe import fetch_top_usdtm_perpetuals
 
 HOURLY_WORKER_NAME = "hourly_demo_trading_supervisor"
+AUTO_30M_WORKER_NAME = "auto_run_30m_cycle"
+DAILY_RETRAIN_WORKER_NAME = "daily_model_retraining"
 
 
 def update_heartbeat(
@@ -336,6 +339,29 @@ class RuntimeSupervisor:
 
         if bot.kill_switch_triggered:
             return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "skipped_kill_switch"}
+
+        # Cross-bot duplicate position guard: never open a second position on the same coin across bots!
+        norm_sym = normalize_exchange_symbol(sym)
+        existing_open = session.scalar(
+            select(Trade).where(
+                Trade.account_env == "demo",
+                Trade.symbol == norm_sym,
+                Trade.status == "open",
+            )
+        )
+        if existing_open is not None:
+            return {
+                "bot": f"{bot.symbol}/{bot.market_type}",
+                "action": "skipped_duplicate_open_position",
+                "existing_trade_id": existing_open.id,
+            }
+
+        # Single-coin hack pause guard
+        if norm_sym in (safety_decision.paused_symbols or []):
+            return {
+                "bot": f"{bot.symbol}/{bot.market_type}",
+                "action": "paused_single_coin_hack",
+            }
 
         # Load closed UTC candles for this bot's strictly separated (symbol, market_type)
         df = load_candles_df(session, sym, bot.market_type, timeframe)
@@ -629,6 +655,7 @@ class RuntimeSupervisor:
         last_bar_abs_return: float | None = None,
         news_fetcher: Callable[[], NewsFeedSnapshot] = fetch_untrusted_news_snapshot,
         symbol: str = "PORTFOLIO",
+        timeframe: str = "1h",
         now_utc: datetime | None = None,
         notify_email: bool = True,
         execute_running_bots: bool = False,
@@ -658,6 +685,7 @@ class RuntimeSupervisor:
                             last_bar_abs_return = abs(float(last_r["ret_1"]))
 
             news_snapshot = news_fetcher()
+            incident_reg = load_incident_first_seen_from_db(session)
             decision = evaluate_market_safety(
                 now_utc=now,
                 latest_candle_close_utc=latest_candle_close_utc,
@@ -665,6 +693,7 @@ class RuntimeSupervisor:
                 atr_zscore_72=atr_zscore_72,
                 last_bar_abs_return=last_bar_abs_return,
                 news_snapshot=news_snapshot,
+                incident_first_seen=incident_reg,
             )
             persist_and_notify_safety_decision(
                 session=session,
@@ -676,7 +705,10 @@ class RuntimeSupervisor:
             if execute_running_bots:
                 running_bots = list(
                     session.scalars(
-                        select(BotState).where(BotState.running.is_(True))
+                        select(BotState).where(
+                            BotState.account_env == "demo",
+                            BotState.running.is_(True),
+                        )
                     ).all()
                 )
                 for bot in running_bots:
@@ -687,6 +719,7 @@ class RuntimeSupervisor:
                             run_all_market_ai_scan(
                                 session=session,
                                 collect_candles=False,
+                                timeframe=timeframe,
                                 now_utc=now,
                                 news_fetcher=lambda: news_snapshot,
                                 executor_factory=executor_factory,
@@ -696,6 +729,7 @@ class RuntimeSupervisor:
                                 session=session,
                                 bot=bot,
                                 safety_decision=decision,
+                                timeframe=timeframe,
                                 now_utc=now,
                                 executor_factory=executor_factory,
                             )
@@ -826,10 +860,19 @@ class RuntimeSupervisor:
             latest_candle_close_utc=latest_c.close_time if latest_c else None,
             news_fetcher=news_fetcher,
             symbol="ALL_MARKET_AI",
+            timeframe="30m",
             now_utc=now,
             notify_email=False,
             execute_running_bots=True,
             executor_factory=executor_factory,
+        )
+        col_err = collection_summary.get("error") if isinstance(collection_summary, dict) else None
+        update_heartbeat(
+            session,
+            AUTO_30M_WORKER_NAME,
+            status="degraded" if col_err else "running",
+            last_decision=decision.decision,
+            last_error=str(col_err) if col_err else None,
         )
         return {
             "timeframe": "30m",

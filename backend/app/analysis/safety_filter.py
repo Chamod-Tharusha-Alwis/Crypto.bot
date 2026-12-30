@@ -9,14 +9,17 @@ Hard invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.analysis.macro_calendar import check_macro_release_window
 from app.analysis.news import (
     NewsFeedSnapshot,
+    compute_incident_fingerprint,
     extract_affected_coins_and_scope,
+    extract_incident_datetime,
     filter_recent_items,
 )
 from app.db.models import MarketSafetyDecision
@@ -26,6 +29,46 @@ from app.observability.logging import record_system_log
 DECISION_TRADE = "TRADE"
 DECISION_REDUCE = "REDUCE"
 DECISION_PAUSE = "PAUSE"
+
+# In-memory monotonic registry of first-seen timestamps per incident fingerprint.
+# Repeated stories about the same incident NEVER push first_seen forward, so events
+# reliably expire 24h after the incident / first report date.
+_INCIDENT_FIRST_SEEN: dict[str, datetime] = {}
+
+
+def reset_incident_first_seen_cache() -> None:
+    """Clear in-memory incident first-seen registry (used in unit tests)."""
+    _INCIDENT_FIRST_SEEN.clear()
+
+
+def load_incident_first_seen_from_db(session: Session, lookback_days: int = 7) -> dict[str, datetime]:
+    """Hydrate incident first-seen timestamps from recent persisted MarketSafetyDecision rows."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=lookback_days)
+    rows = list(
+        session.scalars(
+            select(MarketSafetyDecision)
+            .where(MarketSafetyDecision.evaluated_at >= cutoff)
+            .order_by(MarketSafetyDecision.evaluated_at.asc())
+        ).all()
+    )
+    registry: dict[str, datetime] = dict(_INCIDENT_FIRST_SEEN)
+    for r in rows:
+        for h in (r.severe_headlines_json or []):
+            if not isinstance(h, dict):
+                continue
+            fp = h.get("fingerprint")
+            fs_raw = h.get("first_seen_utc") or h.get("published_utc")
+            if not fp or not fs_raw:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(fs_raw).replace("Z", "+00:00"))
+                dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            if fp not in registry or dt < registry[fp]:
+                registry[fp] = dt
+    _INCIDENT_FIRST_SEEN.update(registry)
+    return registry
 
 
 @dataclass(frozen=True)
@@ -37,7 +80,7 @@ class SafetyFilterThresholds:
     pause_atr_zscore: float = 3.5
     reduce_atr_zscore: float = 2.2
     pause_single_bar_move: float = 0.05  # 5% single 1h candle shock -> PAUSE
-    news_lookback_hours: int = 6
+    news_lookback_hours: int = 24  # Expire news 24h after incident / first report date
 
 
 @dataclass(frozen=True)
@@ -81,19 +124,28 @@ def evaluate_market_safety(
     proposed_side: str | None = None,
     thresholds: SafetyFilterThresholds = SafetyFilterThresholds(),
     target_symbol: str | None = None,
+    incident_first_seen: dict[str, datetime] | None = None,
 ) -> SafetyFilterDecision:
     """Evaluate macro calendar, untrusted RSS news, extreme volatility, and data freshness.
 
-    Single-coin hack headlines pause ONLY the affected coin(s) (`paused_symbols`) instead of
-    halting the entire market; systemic exchange/stablecoin/regulatory headlines still pause globally.
+    Hard rules:
+    - Single-coin hack pauses ONLY the affected coin(s) (`paused_symbols`).
+    - Another exchange's hack triggers REDUCE (50% size, 1x leverage), NOT PAUSE.
+    - Binance or market-wide emergencies trigger PAUSE.
+    - Incidents age from incident date & first report date; expire after 24h and repeated
+      stories NEVER restart the 24h clock.
     """
     now = now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
     pause_reasons: list[str] = []
     reduce_reasons: list[str] = []
     severe_headlines: list[dict[str, str]] = []
     global_severe_headlines: list[dict[str, str]] = []
+    other_exchange_headlines: list[dict[str, str]] = []
     paused_symbol_reasons: dict[str, list[str]] = {}
+    expired_incidents_ignored: list[str] = []
     norm_target = target_symbol.upper().strip() if target_symbol else None
+    seen_registry = incident_first_seen if incident_first_seen is not None else _INCIDENT_FIRST_SEEN
+    expiry_delta = timedelta(hours=thresholds.news_lookback_hours)
 
     # 1. Market data staleness check -> PAUSE if stale or missing
     market_age_min: float | None = None
@@ -149,31 +201,67 @@ def evaluate_market_safety(
                 f"Partial RSS feed outage ({list(news_snapshot.feeds_failed.keys())}); remaining feeds healthy."
             )
 
-        recent = filter_recent_items(news_snapshot, now, lookback_hours=thresholds.news_lookback_hours)
-        for item in recent:
+        # Inspect all items and age strictly from incident date + earliest first report date
+        recent_caution: list[object] = []
+        for item in news_snapshot.items:
+            inc_dt = item.incident_utc or extract_incident_datetime(
+                item.title, item.summary, item.published_utc, now
+            )
+            pub_dt = (
+                item.published_utc.astimezone(timezone.utc)
+                if (item.published_utc and item.published_utc.tzinfo)
+                else (item.published_utc.replace(tzinfo=timezone.utc) if item.published_utc else None)
+            )
+            base_dt = min([d for d in (inc_dt, pub_dt) if d is not None], default=now)
+
             if item.severity in ("SEVERE_HACK", "SEVERE_REGULATION"):
-                # Resolve scope/affected coins even if UntrustedNewsItem was constructed directly
                 item_scope = item.scope
                 item_syms = item.affected_symbols
                 if item.severity == "SEVERE_HACK" and item_scope == "global" and not item_syms:
                     item_scope, item_syms = extract_affected_coins_and_scope(
                         item.title, item.summary, item.severity
                     )
+                fp = item.fingerprint or compute_incident_fingerprint(
+                    item.title, item.summary, item_scope, item_syms, item.severity
+                )
+                # Monotonic first_seen_utc: repeated stories NEVER move first_seen forward!
+                prev_seen = seen_registry.get(fp)
+                if prev_seen is not None:
+                    prev_utc = prev_seen.astimezone(timezone.utc) if prev_seen.tzinfo else prev_seen.replace(tzinfo=timezone.utc)
+                    first_seen = min(prev_utc, base_dt)
+                else:
+                    first_seen = base_dt
+                seen_registry[fp] = first_seen
+
+                # Expire strictly after 24h from incident / first report date
+                if (now - first_seen) > expiry_delta:
+                    expired_incidents_ignored.append(
+                        f"{fp} (started {first_seen.isoformat()}, expired >{thresholds.news_lookback_hours}h)"
+                    )
+                    continue
+
                 entry = {
                     "source": item.source,
                     "severity": item.severity,
                     "scope": item_scope,
                     "affected_symbols": ",".join(item_syms),
+                    "fingerprint": fp,
+                    "first_seen_utc": first_seen.isoformat(),
                     "title": item.title,
-                    "published_utc": item.published_utc.isoformat() if item.published_utc else "",
+                    "published_utc": pub_dt.isoformat() if pub_dt else "",
                 }
                 severe_headlines.append(entry)
                 if item_scope == "coin" and item_syms:
                     coin_reason = f"Single-coin hack ({item.source}): {item.title}"
                     for c_sym in item_syms:
                         paused_symbol_reasons.setdefault(c_sym, []).append(coin_reason)
+                elif item_scope == "other_exchange":
+                    other_exchange_headlines.append(entry)
                 else:
                     global_severe_headlines.append(entry)
+            elif item.severity == "CAUTION":
+                if (now - base_dt) <= expiry_delta:
+                    recent_caution.append(item)
 
         if global_severe_headlines:
             top = global_severe_headlines[0]
@@ -182,12 +270,16 @@ def evaluate_market_safety(
             )
         elif norm_target and norm_target in paused_symbol_reasons:
             pause_reasons.append(paused_symbol_reasons[norm_target][0])
-        else:
-            caution_items = [it for it in recent if it.severity == "CAUTION"]
-            if caution_items:
-                reduce_reasons.append(
-                    f"Caution news ({caution_items[0].source}): {caution_items[0].title}"
-                )
+        elif other_exchange_headlines:
+            top_ex = other_exchange_headlines[0]
+            reduce_reasons.append(
+                f"Other-exchange hack REDUCE ({top_ex['source']}): {top_ex['title']}"
+            )
+        elif recent_caution:
+            c0 = recent_caution[0]
+            reduce_reasons.append(
+                f"Caution news ({getattr(c0, 'source', 'rss')}): {getattr(c0, 'title', '')}"
+            )
 
     # 4. Extreme volatility check
     vol_metrics: dict[str, float] = {}
@@ -234,6 +326,7 @@ def evaluate_market_safety(
         "feeds_failed": feeds_failed,
         "paused_symbols": paused_symbols,
         "paused_symbol_reasons": paused_symbol_reasons,
+        "expired_incidents_ignored": expired_incidents_ignored[:10],
     }
 
     if pause_reasons:

@@ -33,8 +33,10 @@ from app.analysis.safety_filter import (
     DECISION_PAUSE,
     DECISION_REDUCE,
     evaluate_market_safety,
+    load_incident_first_seen_from_db,
     persist_and_notify_safety_decision,
 )
+from app.runtime.reconciler import normalize_exchange_symbol
 from app.backtest.engine import bars_per_year_for_timeframe
 from app.collector.binance_public import fetch_binance_klines
 from app.collector.service import ingest_candles, load_candles_df, load_funding_rates_df
@@ -444,6 +446,7 @@ def train_universal_cross_coin_model(
     horizon: int = 8,
     min_bars_per_coin: int = 200,
     artifacts_dir: Path | None = None,
+    target_symbol: str = ALL_MARKET_AI_SYMBOL,
 ) -> ModelVersion:
     """Train ONE universal cross-coin LightGBM model with purged walk-forward validation.
 
@@ -581,6 +584,7 @@ def train_universal_cross_coin_model(
             ma_r = (ma_sig * float(r["fwd_ret"]) - round_trip_cost) if ma_sig != 0 else 0.0
             oos_records.append(
                 {
+                    "panel_idx": int(row_idx),
                     "open_time": pd.Timestamp(r["open_time"]),
                     "symbol": r["symbol"],
                     "prob": float(prob),
@@ -589,6 +593,7 @@ def train_universal_cross_coin_model(
                     "net_ret": net_r,
                     "bh_ret": bh_r,
                     "ma_ret": ma_r,
+                    "fwd_ret": float(r["fwd_ret"]),
                 }
             )
 
@@ -744,58 +749,135 @@ def train_universal_cross_coin_model(
         "honest_assessment": assessment,
     }
 
+    target_sym = target_symbol.upper().strip() or ALL_MARKET_AI_SYMBOL
     art_path = save_model_artifact(
         final_booster,
         out_dir,
-        ALL_MARKET_AI_SYMBOL,
+        target_sym,
         MARKET_TYPE_FUTURES,
         tag,
         {"metrics": metrics_json, "baselines": baseline_json, "features": feature_cols},
     )
 
     now = datetime.now(timezone.utc)
-    # Archive previous active ALL_MARKET_AI model only if new one is approved or no active model exists
+    # Archive previous active model ONLY if challenger beats active on the EXACT SAME unseen OOS period!
     prev_active = session.scalar(
         select(ModelVersion).where(
-            ModelVersion.symbol == ALL_MARKET_AI_SYMBOL,
+            ModelVersion.symbol == target_sym,
             ModelVersion.market_type == MARKET_TYPE_FUTURES,
             ModelVersion.status == "active",
         )
     )
-    # Daily retraining replacement gate: replace active model ONLY if challenger is strictly better
-    # on unseen OOS data after all costs (or if no active model exists yet).
     beats_prev = True
+    same_period_cmp: dict[str, Any] | None = None
     if prev_active is not None:
-        prev_ret = float((prev_active.metrics_json or {}).get("total_return_pct", -999.0))
-        prev_sharpe = float((prev_active.metrics_json or {}).get("sharpe", -999.0))
+        prev_stored_ret = float((prev_active.metrics_json or {}).get("total_return_pct", -999.0))
+        prev_stored_sharpe = float((prev_active.metrics_json or {}).get("sharpe", -999.0))
+        prev_art_ok = bool(prev_active.artifact_path and Path(prev_active.artifact_path).is_file())
+        active_eval_ret = prev_stored_ret
+        active_eval_sharpe = prev_stored_sharpe
+        active_eval_dd = float((prev_active.metrics_json or {}).get("max_drawdown_pct", 0.0))
+        active_eval_trades = int((prev_active.metrics_json or {}).get("oos_trades", 0))
+        comparison_mode = "stored_fallback_missing_artifact"
+
+        if prev_art_ok:
+            try:
+                prev_booster = lgb.Booster(model_file=str(prev_active.artifact_path))
+                prev_feat_names = prev_booster.feature_name()
+                use_cols = (
+                    list(prev_feat_names)
+                    if prev_feat_names and all(c in panel.columns for c in prev_feat_names)
+                    else feature_cols
+                )
+                if len(use_cols) == prev_booster.num_feature():
+                    eval_rows = panel.loc[oos_nonoverlap["panel_idx"].values]
+                    prev_probs = prev_booster.predict(eval_rows[use_cols])
+                    prev_df = oos_nonoverlap[["open_time", "symbol", "fwd_ret"]].copy()
+                    prev_df["prob"] = np.asarray(prev_probs, dtype=float)
+                    prev_df["conviction"] = (prev_df["prob"] - 0.5).abs()
+                    prev_df["signal"] = np.where(
+                        prev_df["prob"] >= 0.56, 1, np.where(prev_df["prob"] <= 0.44, -1, 0)
+                    )
+                    prev_df["net_ret"] = np.where(
+                        prev_df["signal"] != 0,
+                        prev_df["signal"] * prev_df["fwd_ret"] - round_trip_cost,
+                        0.0,
+                    )
+                    prev_period_rets: list[float] = []
+                    prev_sel_trades = 0
+                    for _ts, pgrp in prev_df.groupby("open_time", sort=True):
+                        p_act = (
+                            pgrp[pgrp["signal"] != 0]
+                            .sort_values("conviction", ascending=False)
+                            .head(MAX_OPEN_TRADES)
+                        )
+                        prev_period_rets.append(
+                            float(p_act["net_ret"].sum() / MAX_OPEN_TRADES) if not p_act.empty else 0.0
+                        )
+                        prev_sel_trades += int(len(p_act))
+                    prev_stats_same = _portfolio_stats(pd.Series(prev_period_rets, dtype=float))
+                    active_eval_ret = prev_stats_same["total_return_pct"]
+                    active_eval_sharpe = prev_stats_same["sharpe"]
+                    active_eval_dd = prev_stats_same["max_drawdown_pct"]
+                    active_eval_trades = prev_sel_trades
+                    comparison_mode = "same_unseen_period_head_to_head"
+            except Exception as cmp_exc:
+                comparison_mode = f"stored_fallback_eval_error:{type(cmp_exc).__name__}"
+
         beats_prev = (
-            m_stats["total_return_pct"] > prev_ret and m_stats["sharpe"] > prev_sharpe
+            m_stats["total_return_pct"] > active_eval_ret
+            and m_stats["sharpe"] >= active_eval_sharpe
         )
+        same_period_cmp = {
+            "comparison_mode": comparison_mode,
+            "active_version_tag": prev_active.version_tag,
+            "eval_start_utc": val_start_dt.isoformat(),
+            "eval_end_utc": val_end_dt.isoformat(),
+            "round_trip_cost": round_trip_cost,
+            "challenger_return_pct": m_stats["total_return_pct"],
+            "challenger_sharpe": m_stats["sharpe"],
+            "challenger_max_drawdown_pct": m_stats["max_drawdown_pct"],
+            "challenger_trades": n_trades,
+            "active_same_period_return_pct": active_eval_ret,
+            "active_same_period_sharpe": active_eval_sharpe,
+            "active_same_period_max_drawdown_pct": active_eval_dd,
+            "active_same_period_trades": active_eval_trades,
+            "active_stored_legacy_return_pct": prev_stored_ret,
+            "active_stored_legacy_sharpe": prev_stored_sharpe,
+            "challenger_wins": beats_prev,
+        }
+        baseline_json["same_period_comparison"] = same_period_cmp
+        baseline_json["beats_active_model"] = beats_prev
         if not beats_prev:
             assessment = (
-                f"CHALLENGER REJECTED (kept {prev_active.version_tag}): new OOS net="
-                f"{m_stats['total_return_pct']:.2%}/Sharpe={m_stats['sharpe']:.2f} did not beat "
-                f"active {prev_ret:.2%}/{prev_sharpe:.2f} after all costs."
+                f"CHALLENGER REJECTED (kept {prev_active.version_tag}, {comparison_mode}): "
+                f"challenger OOS net={m_stats['total_return_pct']:.2%}/Sharpe={m_stats['sharpe']:.2f} "
+                f"did not beat active {active_eval_ret:.2%}/{active_eval_sharpe:.2f} on same unseen period."
             )
             baseline_json["honest_assessment"] = assessment
-            baseline_json["beats_active_model"] = False
         else:
-            baseline_json["beats_active_model"] = True
+            assessment = (
+                f"CHALLENGER BEAT ACTIVE ({prev_active.version_tag}, {comparison_mode}): "
+                f"challenger {m_stats['total_return_pct']:.2%}/Sharpe={m_stats['sharpe']:.2f} vs "
+                f"active {active_eval_ret:.2%}/{active_eval_sharpe:.2f}. "
+                + ("Approved & promoted." if approved else "Blocked from auto_demo by approval gate.")
+            )
+            baseline_json["honest_assessment"] = assessment
 
     status_val = "active" if ((approved and beats_prev) or prev_active is None) else "rejected"
     if status_val == "active" and prev_active is not None:
         prev_active.status = "archived"
 
     mv = ModelVersion(
-        symbol=ALL_MARKET_AI_SYMBOL,
+        symbol=target_sym,
         market_type=MARKET_TYPE_FUTURES,
         timeframe=timeframe,
         version_tag=tag,
         artifact_path=str(art_path),
         train_start=pd.Timestamp(unique_times[0]).to_pydatetime(),
         train_end=pd.Timestamp(unique_times[min_train_ts - 1]).to_pydatetime(),
-        val_start=pd.Timestamp(unique_times[min_train_ts]).to_pydatetime(),
-        val_end=pd.Timestamp(unique_times[-1]).to_pydatetime(),
+        val_start=val_start_dt,
+        val_end=val_end_dt,
         metrics_json=metrics_json,
         baseline_comparison_json=baseline_json,
         status=status_val,
@@ -807,7 +889,7 @@ def train_universal_cross_coin_model(
     session.flush()
 
     bot = get_or_create_bot_state(
-        session, ALL_MARKET_AI_SYMBOL, MARKET_TYPE_FUTURES, leverage=2, leverage_mode="auto"
+        session, target_sym, MARKET_TYPE_FUTURES, leverage=2, leverage_mode="auto"
     )
     if status_val == "active":
         bot.active_model_id = mv.id
@@ -818,7 +900,7 @@ def train_universal_cross_coin_model(
         session,
         "INFO",
         "universal_ai",
-        f"Trained universal model {tag} across {len(panels)} coins: status={status_val} approved={approved}",
+        f"Trained {target_sym} model {tag} across {len(panels)} coins: status={status_val} approved={approved}",
     )
     return mv
 
@@ -885,16 +967,16 @@ def run_all_market_ai_scan(
             shortlist_n=shortlist_n, now_utc=now, client=http_client
         )
 
+    # Cross-bot duplicate position guard: read ALL open demo positions across all bots & markets
     open_trades = list(
         session.scalars(
             select(Trade).where(
                 Trade.account_env == ACCOUNT_ENV_DEMO,
-                Trade.market_type == MARKET_TYPE_FUTURES,
                 Trade.status == "open",
             )
         ).all()
     )
-    open_syms = {t.symbol for t in open_trades}
+    open_syms = {normalize_exchange_symbol(t.symbol) for t in open_trades}
     shortlist_syms = [c.symbol for c in shortlist]
     symbols_to_sync = list(dict.fromkeys(["BTCUSDT"] + shortlist_syms + sorted(open_syms)))
 
@@ -945,6 +1027,7 @@ def run_all_market_ai_scan(
             last_abs_ret_btc = abs(float(last_b["log_ret_1"]))
 
     news_snap = news_fetcher() if news_fetcher is not None else fetch_untrusted_news_snapshot(now_utc=now)
+    incident_reg = load_incident_first_seen_from_db(session)
     safety_decision = evaluate_market_safety(
         now_utc=now,
         latest_candle_close_utc=latest_btc_close,
@@ -952,6 +1035,7 @@ def run_all_market_ai_scan(
         atr_pct_14=atr_pct_btc,
         atr_zscore_72=atr_z_btc,
         last_bar_abs_return=last_abs_ret_btc,
+        incident_first_seen=incident_reg,
     )
     persist_and_notify_safety_decision(
         session, safety_decision, symbol=ALL_MARKET_AI_SYMBOL, notify_email=False
@@ -1144,6 +1228,9 @@ def run_all_market_ai_scan(
         if coin_blocked:
             action = "skipped_by_trading_settings"
             reason = f"Skipped by Trading Settings: {filter_reason}"
+        elif normalize_exchange_symbol(sym) in open_syms:
+            action = "skipped_duplicate_open_position"
+            reason = f"Skipped: open position already active on {sym} (no duplicate positions across bots)."
         elif sym in safety_decision.paused_symbols:
             action = "paused_single_coin_hack"
             c_reasons = safety_decision.paused_symbol_reasons.get(sym) or [

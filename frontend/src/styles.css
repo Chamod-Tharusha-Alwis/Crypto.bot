@@ -264,6 +264,16 @@ button.btn-danger:hover:not(:disabled) {
   background: #9f1239;
 }
 
+button.btn-warn {
+  background: #b45309;
+  color: #fffbeb;
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+button.btn-warn:hover:not(:disabled) {
+  background: #92400e;
+}
+
 button.btn-ghost {
   background: var(--bg-card);
   color: var(--text);

@@ -1,18 +1,32 @@
-"""APScheduler setup: hourly UTC demo loop (minute 1), daily 20:00 Asia/Colombo email, weekly retraining."""
+"""APScheduler setup: 30m UTC Auto Run (:01,:31), hourly UTC loop, daily 00:15 UTC multi-bot
+retraining, daily 20:00 Asia/Colombo email, weekly retraining, and live scheduler telemetry."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
+from app.db.models import Candle, RuntimeHeartbeat
 from app.db.session import get_session_factory
 from app.observability.daily_report import send_daily_summary_email
+from app.observability.logging import record_system_log, redact_text
 from app.retraining.service import retrain_and_maybe_promote
-from app.runtime.supervisor import DemoTradingSupervisor
+from app.runtime.supervisor import (
+    AUTO_30M_WORKER_NAME,
+    DAILY_RETRAIN_WORKER_NAME,
+    HOURLY_WORKER_NAME,
+    DemoTradingSupervisor,
+    update_heartbeat,
+)
 from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO, MARKET_TYPE_SPOT
+from app.scanner.service import SCANNER_BOT_SYMBOL
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +36,262 @@ DEFAULT_RETRAIN_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("XAUUSD", MARKET_TYPE_MT5_DEMO, "1h"),
 )
 
+_ACTIVE_SCHEDULER: BackgroundScheduler | None = None
+
+_JOB_METADATA: tuple[dict[str, Any], ...] = (
+    {
+        "id": "auto_run_30m_cycle",
+        "heartbeat_key": AUTO_30M_WORKER_NAME,
+        "label": "30m Auto-Run (Data + Safety + AI Scan & Trades)",
+        "schedule": "Every 30m at :01 & :31 UTC",
+        "trigger": lambda: CronTrigger(minute="1,31", timezone="UTC"),
+    },
+    {
+        "id": "daily_model_retraining",
+        "heartbeat_key": DAILY_RETRAIN_WORKER_NAME,
+        "label": "Daily Multi-Bot Retraining & Same-Period Eval",
+        "schedule": "Daily at 00:15 UTC",
+        "trigger": lambda: CronTrigger(hour=0, minute=15, timezone="UTC"),
+    },
+    {
+        "id": "hourly_demo_trading_cycle",
+        "heartbeat_key": HOURLY_WORKER_NAME,
+        "label": "Hourly 1h Data & Safety Filter Cycle",
+        "schedule": "Hourly at :01 UTC",
+        "trigger": lambda: CronTrigger(minute=1, timezone="UTC"),
+    },
+    {
+        "id": "daily_summary_email_colombo",
+        "heartbeat_key": "daily_summary_email_colombo",
+        "label": "Daily Summary Email (Resend)",
+        "schedule": "Daily at 20:00 Asia/Colombo",
+        "trigger": lambda: CronTrigger(hour=20, minute=0, timezone="Asia/Colombo"),
+    },
+    {
+        "id": "weekly_model_retraining",
+        "heartbeat_key": "weekly_model_retraining",
+        "label": "Weekly Single-Symbol Retraining",
+        "schedule": "Sundays at 01:00 UTC",
+        "trigger": lambda: CronTrigger(day_of_week="sun", hour=1, minute=0, timezone="UTC"),
+    },
+)
+
+
+def set_active_scheduler(scheduler: BackgroundScheduler | None) -> None:
+    global _ACTIVE_SCHEDULER
+    _ACTIVE_SCHEDULER = scheduler
+
+
+def get_scheduler_status(session: Session, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+    """Return last run, next run, cycle count, status, and last error for every scheduled job."""
+    now = now_utc or datetime.now(timezone.utc)
+    heartbeats = {
+        hb.worker_name: hb for hb in session.scalars(select(RuntimeHeartbeat)).all()
+    }
+    sched = _ACTIVE_SCHEDULER
+    sched_running = bool(sched is not None and sched.running)
+
+    rows: list[dict[str, Any]] = []
+    for meta in _JOB_METADATA:
+        jid = meta["id"]
+        hb = heartbeats.get(meta["heartbeat_key"]) or heartbeats.get(jid)
+        next_run_dt: datetime | None = None
+        if sched_running and sched is not None:
+            job = sched.get_job(jid)
+            if job is not None and job.next_run_time is not None:
+                next_run_dt = job.next_run_time.astimezone(timezone.utc)
+        if next_run_dt is None:
+            try:
+                trig = meta["trigger"]()
+                nxt = trig.get_next_fire_time(None, now)
+                if nxt is not None:
+                    next_run_dt = nxt.astimezone(timezone.utc)
+            except Exception:
+                next_run_dt = None
+
+        rows.append(
+            {
+                "id": jid,
+                "label": meta["label"],
+                "schedule": meta["schedule"],
+                "scheduler_active": sched_running,
+                "status": hb.status if hb else ("scheduled" if sched_running else "idle"),
+                "cycle_count": int(hb.cycle_count) if hb else 0,
+                "last_run_at": hb.last_heartbeat_at.isoformat() if hb else None,
+                "next_run_at": next_run_dt.isoformat() if next_run_dt else None,
+                "last_decision": hb.last_decision if hb else None,
+                "last_error": hb.last_error if hb else None,
+            }
+        )
+    return rows
+
+
+def train_and_evaluate_all_bots(
+    session: Session,
+    artifacts_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Train & evaluate ALL 5 bots honestly:
+    1. ALL_MARKET_AI (usdtm_futures, 30m preferred, 1h fallback)
+    2. BTCUSDT (usdtm_futures, 1h)
+    3. BTCUSDT (spot, 1h)
+    4. SCANNER_TOP30 (usdtm_futures, 1h)
+    5. XAUUSD (mt5_demo, 1h)
+
+    If candle data is missing/insufficient for a bot, explicitly reports 'missing_data' — NEVER fakes a model.
+    """
+    from app.scanner.all_coin import ALL_MARKET_AI_SYMBOL, train_universal_cross_coin_model
+
+    results: list[dict[str, Any]] = []
+
+    # 1. ALL_MARKET_AI (prefer 30m closed candles; fall back to 1h if 30m not yet populated)
+    cnt_30m_coins = int(
+        session.scalar(
+            select(func.count())
+            .select_from(
+                select(Candle.symbol)
+                .where(Candle.market_type == MARKET_TYPE_FUTURES, Candle.timeframe == "30m")
+                .group_by(Candle.symbol)
+                .having(func.count(Candle.open_time) >= 200)
+                .subquery()
+            )
+        )
+        or 0
+    )
+    ai_tf = "30m" if cnt_30m_coins >= 1 else "1h"
+    try:
+        mv = train_universal_cross_coin_model(
+            session=session,
+            timeframe=ai_tf,
+            artifacts_dir=artifacts_dir,
+            target_symbol=ALL_MARKET_AI_SYMBOL,
+        )
+        results.append(
+            {
+                "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                "timeframe": ai_tf,
+                "status": mv.status,
+                "version_tag": mv.version_tag,
+                "approved_for_auto": mv.approved_for_auto,
+                "decision_reason": mv.decision_reason,
+                "same_period_comparison": (mv.baseline_comparison_json or {}).get("same_period_comparison"),
+            }
+        )
+    except ValueError as exc:
+        results.append(
+            {
+                "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                "timeframe": ai_tf,
+                "status": "missing_data",
+                "reason": str(exc),
+            }
+        )
+    except Exception as exc:
+        results.append(
+            {
+                "bot": f"{ALL_MARKET_AI_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                "timeframe": ai_tf,
+                "status": "error",
+                "reason": redact_text(str(exc)),
+            }
+        )
+
+    # 2. SCANNER_TOP30 (usdtm_futures, 1h universal multi-coin model)
+    try:
+        mv_sc = train_universal_cross_coin_model(
+            session=session,
+            timeframe="1h",
+            artifacts_dir=artifacts_dir,
+            target_symbol=SCANNER_BOT_SYMBOL,
+        )
+        results.append(
+            {
+                "bot": f"{SCANNER_BOT_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                "timeframe": "1h",
+                "status": mv_sc.status,
+                "version_tag": mv_sc.version_tag,
+                "approved_for_auto": mv_sc.approved_for_auto,
+                "decision_reason": mv_sc.decision_reason,
+                "same_period_comparison": (mv_sc.baseline_comparison_json or {}).get("same_period_comparison"),
+            }
+        )
+    except ValueError as exc:
+        results.append(
+            {
+                "bot": f"{SCANNER_BOT_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                "timeframe": "1h",
+                "status": "missing_data",
+                "reason": str(exc),
+            }
+        )
+    except Exception as exc:
+        results.append(
+            {
+                "bot": f"{SCANNER_BOT_SYMBOL}/{MARKET_TYPE_FUTURES}",
+                "timeframe": "1h",
+                "status": "error",
+                "reason": redact_text(str(exc)),
+            }
+        )
+
+    # 3, 4, 5. Single-symbol bots: BTCUSDT futures, BTCUSDT spot, XAUUSD mt5_demo
+    for sym, mt, tf in DEFAULT_RETRAIN_TARGETS:
+        have_bars = int(
+            session.scalar(
+                select(func.count(Candle.open_time)).where(
+                    Candle.symbol == sym,
+                    Candle.market_type == mt,
+                    Candle.timeframe == tf,
+                )
+            )
+            or 0
+        )
+        if have_bars < 260:
+            results.append(
+                {
+                    "bot": f"{sym}/{mt}",
+                    "timeframe": tf,
+                    "status": "missing_data",
+                    "candles_available": have_bars,
+                    "candles_required": 260,
+                    "reason": (
+                        f"Missing closed {tf} candles for {sym}/{mt}: have {have_bars}, need >= 260. "
+                        + ("Connect MT5 Demo EA to upload XAUUSD history." if mt == MARKET_TYPE_MT5_DEMO else "Run Backfill Data first.")
+                    ),
+                }
+            )
+            continue
+        try:
+            mv_s = retrain_and_maybe_promote(
+                session=session,
+                symbol=sym,
+                market_type=mt,
+                timeframe=tf,
+                artifacts_root=artifacts_dir,
+            )
+            results.append(
+                {
+                    "bot": f"{sym}/{mt}",
+                    "timeframe": tf,
+                    "status": mv_s.status,
+                    "version_tag": mv_s.version_tag,
+                    "approved_for_auto": mv_s.approved_for_auto,
+                    "decision_reason": mv_s.decision_reason,
+                }
+            )
+        except Exception as exc:
+            results.append(
+                {
+                    "bot": f"{sym}/{mt}",
+                    "timeframe": tf,
+                    "status": "error",
+                    "reason": redact_text(str(exc)),
+                }
+            )
+
+    summary_txt = "; ".join(f"{r['bot']}={r['status']}" for r in results)
+    record_system_log(session, "INFO", "retraining", f"Multi-bot training cycle: {summary_txt}")
+    return results
+
 
 def run_weekly_retraining_cycle(
     targets: tuple[tuple[str, str, str], ...] = DEFAULT_RETRAIN_TARGETS,
@@ -29,6 +299,7 @@ def run_weekly_retraining_cycle(
     """Run retraining & unseen-data promotion checks for each separated (symbol, market_type)."""
     results: list[dict[str, object]] = []
     session_factory = get_session_factory()
+    errors: list[str] = []
     for symbol, market_type, timeframe in targets:
         with session_factory() as session:
             try:
@@ -51,6 +322,7 @@ def run_weekly_retraining_cycle(
                 logger.warning(
                     "Weekly retraining skipped/failed for %s/%s: %s", symbol, market_type, exc
                 )
+                errors.append(f"{symbol}/{market_type}: {redact_text(str(exc))}")
                 results.append(
                     {
                         "symbol": symbol,
@@ -59,21 +331,31 @@ def run_weekly_retraining_cycle(
                         "error": str(exc),
                     }
                 )
+    with session_factory() as session:
+        update_heartbeat(
+            session,
+            "weekly_model_retraining",
+            status="degraded" if errors else "running",
+            last_error="; ".join(errors) if errors else None,
+        )
     return results
 
 
 def run_daily_summary_job() -> dict[str, object]:
     """Scheduled daily 20:00 Asia/Colombo summary email job (always runs even with 0 trades)."""
     with get_session_factory()() as session:
-        return send_daily_summary_email(session)
+        try:
+            res = send_daily_summary_email(session)
+            update_heartbeat(session, "daily_summary_email_colombo", status="running", last_error=None)
+            return res
+        except Exception as exc:
+            err = redact_text(str(exc))
+            update_heartbeat(session, "daily_summary_email_colombo", status="degraded", last_error=err)
+            raise
 
 
 def run_hourly_demo_trading_job() -> dict[str, object]:
-    """Scheduled hourly UTC job (at minute 1 after 1h candles close):
-    (a) collect closed 1h BTCUSDT futures/spot + funding + top-30 futures,
-    (b) run Market Safety Filter,
-    (c) run DemoTradingSupervisor for all bots with running=True.
-    """
+    """Scheduled hourly UTC job (at minute 1 after 1h candles close)."""
     with get_session_factory()() as session:
         return DemoTradingSupervisor().run_hourly_cycle(session=session)
 
@@ -81,29 +363,35 @@ def run_hourly_demo_trading_job() -> dict[str, object]:
 def run_30m_auto_trading_job() -> dict[str, object]:
     """Scheduled 30-minute UTC job (at :01 and :31 UTC after 30m candles close):
     auto-collect & fill missing 30m candles, auto-close SL/TP/time-limit exits,
-    run Market Safety Filter, and execute running demo bots."""
+    run Market Safety Filter, and execute running demo bots without button clicks."""
     with get_session_factory()() as session:
-        return DemoTradingSupervisor().run_30m_auto_cycle(session=session)
+        try:
+            return DemoTradingSupervisor().run_30m_auto_cycle(session=session)
+        except Exception as exc:
+            err = redact_text(str(exc))
+            update_heartbeat(session, AUTO_30M_WORKER_NAME, status="degraded", last_error=err)
+            raise
 
 
 def run_daily_retraining_job() -> dict[str, object]:
-    """Daily 00:15 UTC universal 30m cross-coin retraining; promotes ONLY if better on unseen OOS data."""
-    from app.scanner.all_coin import train_universal_cross_coin_model
-
+    """Daily 00:15 UTC multi-bot retraining; keeps a new model ONLY if better on same unseen period."""
     with get_session_factory()() as session:
         try:
-            mv = train_universal_cross_coin_model(session=session, timeframe="30m")
-            return {
-                "symbol": mv.symbol,
-                "timeframe": mv.timeframe,
-                "version_tag": mv.version_tag,
-                "status": mv.status,
-                "approved_for_auto": mv.approved_for_auto,
-                "decision_reason": mv.decision_reason,
-            }
+            results = train_and_evaluate_all_bots(session=session)
+            errs = [f"{r['bot']}: {r.get('reason')}" for r in results if r.get("status") == "error"]
+            update_heartbeat(
+                session,
+                DAILY_RETRAIN_WORKER_NAME,
+                status="degraded" if errs else "running",
+                last_decision=f"{sum(1 for r in results if r.get('status') == 'active')} active",
+                last_error="; ".join(errs) if errs else None,
+            )
+            return {"status": "ok", "results": results}
         except Exception as exc:
-            logger.warning("Daily 30m universal retraining skipped/failed: %s", exc)
-            return {"status": "error", "error": str(exc)}
+            err = redact_text(str(exc))
+            logger.warning("Daily multi-bot retraining failed: %s", err)
+            update_heartbeat(session, DAILY_RETRAIN_WORKER_NAME, status="degraded", last_error=err)
+            return {"status": "error", "error": err}
 
 
 def create_weekly_scheduler(
@@ -116,9 +404,9 @@ def create_weekly_scheduler(
     """Create BackgroundScheduler with:
     1. 30-minute UTC Auto Run (:01 and :31 UTC after 30m candle close)
     2. Hourly UTC trading/collection/safety scan at minute 1
-    3. Daily 00:15 UTC universal model retraining (replace only if better OOS)
+    3. Daily 00:15 UTC multi-bot model retraining (replace only if better on same unseen period)
     4. Daily 20:00 Asia/Colombo summary email via Resend
-    5. Weekly Sunday 01:00 UTC per-symbol model retraining
+    5. Weekly Sunday 01:00 UTC single-symbol model retraining
     """
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(

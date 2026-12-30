@@ -11,7 +11,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.analysis.news import fetch_untrusted_news_snapshot
-from app.analysis.safety_filter import evaluate_market_safety, persist_and_notify_safety_decision
+from app.analysis.safety_filter import (
+    evaluate_market_safety,
+    load_incident_first_seen_from_db,
+    persist_and_notify_safety_decision,
+)
 from app.config import get_settings
 from app.db.models import (
     Alert,
@@ -40,6 +44,7 @@ from app.execution.binance_demo import StopLossPlacementFailedError
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log, redact_text
+from app.retraining.scheduler import get_scheduler_status, train_and_evaluate_all_bots
 from app.retraining.service import retrain_and_maybe_promote, rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
 from app.risk.real_account import (
@@ -329,6 +334,110 @@ def build_dashboard_router(
         elif not batch_signals:
             why_reasons.append("No AI scan signals recorded yet (click Run AI Scan Now or wait for 30m cycle).")
 
+        # Per-bot "Why no trades" diagnostics across ALL bots
+        candle_count_map: dict[tuple[str, str], int] = {}
+        for row in candle_agg:
+            k = (str(row.symbol).upper(), str(row.market_type))
+            candle_count_map[k] = candle_count_map.get(k, 0) + int(row.candle_count)
+        open_by_bot_key: dict[tuple[str, str], int] = {}
+        for t in trades:
+            if t.status == "open":
+                k = (t.symbol.upper(), t.market_type)
+                open_by_bot_key[k] = open_by_bot_key.get(k, 0) + 1
+
+        per_bot_why: list[dict[str, object]] = []
+        for b in bots:
+            b_reasons: list[str] = []
+            act_m = model_map.get(b.active_model_id) if b.active_model_id else None
+            is_multi = b.symbol in (ALL_MARKET_AI_SYMBOL, "SCANNER_TOP30")
+            c_cnt = (
+                sum(cnt for (s_k, mt_k), cnt in candle_count_map.items() if mt_k == MARKET_TYPE_FUTURES)
+                if is_multi
+                else candle_count_map.get((b.symbol.upper(), b.market_type), 0)
+            )
+            open_cnt = (
+                sum(cnt for (_s, mt_k), cnt in open_by_bot_key.items() if mt_k == MARKET_TYPE_FUTURES)
+                if is_multi
+                else open_by_bot_key.get((b.symbol.upper(), b.market_type), 0)
+            )
+            if b.kill_switch_triggered:
+                b_reasons.append(f"Kill switch active: {b.kill_switch_reason or 'triggered'} (manual reset required).")
+            if not b.running:
+                b_reasons.append("Bot is STOPPED.")
+            if b.execution_mode == "signal_only":
+                b_reasons.append("Mode is signal_only (logs signals only; switch to Experimental Demo Auto or approved Auto-Demo to trade).")
+            elif b.execution_mode == "auto_demo" and (act_m is None or not act_m.approved_for_auto):
+                b_reasons.append("auto_demo blocked: active model is not approved_for_auto.")
+            if c_cnt < 60:
+                b_reasons.append(
+                    f"Missing closed candles ({c_cnt} stored; "
+                    + ("connect MT5 Demo EA for XAUUSD" if b.market_type == MARKET_TYPE_MT5_DEMO else "run Backfill Data")
+                    + ")."
+                )
+            if latest_safety is not None and latest_safety.decision == "PAUSE":
+                b_reasons.append(f"Safety Filter PAUSE: {'; '.join(latest_safety.reasons_json or [])}")
+            elif b.symbol.upper() in paused_syms:
+                b_reasons.append(f"Coin paused by single-coin hack alert ({b.symbol}).")
+            if is_multi and skip_counts:
+                top_s = ", ".join(f"{k}={v}" for k, v in sorted(skip_counts.items(), key=lambda kv: -kv[1])[:3])
+                b_reasons.append(f"Latest scan skips: {top_s}")
+            if not b_reasons:
+                b_reasons.append(
+                    "Ready and scanning on 30m/1h schedule (no qualifying signal above edge/risk gates yet)."
+                    if open_cnt == 0
+                    else f"Active ({open_cnt} open trade(s))."
+                )
+            per_bot_why.append(
+                {
+                    "symbol": b.symbol,
+                    "market_type": b.market_type,
+                    "running": bool(b.running),
+                    "execution_mode": b.execution_mode,
+                    "kill_switch_triggered": bool(b.kill_switch_triggered),
+                    "active_model_tag": act_m.version_tag if act_m else None,
+                    "active_model_approved": bool(act_m.approved_for_auto) if act_m else False,
+                    "candle_count": c_cnt,
+                    "open_positions_count": open_cnt,
+                    "reasons": b_reasons,
+                }
+            )
+
+        hb_serialized = [
+            {
+                "worker_name": h.worker_name,
+                "status": h.status,
+                "last_heartbeat_at": h.last_heartbeat_at.isoformat(),
+                "last_reconciled_at": h.last_reconciled_at.isoformat()
+                if h.last_reconciled_at
+                else None,
+                "last_decision": h.last_decision,
+                "cycle_count": h.cycle_count,
+                "last_error": h.last_error,
+            }
+            for h in heartbeats
+        ]
+        sd_serialized = [
+            {
+                "id": sd.id,
+                "symbol": sd.symbol,
+                "decision": sd.decision,
+                "size_multiplier": sd.size_multiplier,
+                "reasons": list(sd.reasons_json or []),
+                "active_stop_losses_preserved": sd.active_stop_losses_preserved,
+                "macro_event": sd.macro_event,
+                "severe_headlines": sd.severe_headlines_json or [],
+                "volatility_metrics": sd.volatility_metrics_json or {},
+                "data_freshness": sd.data_freshness_json or {},
+                "paused_symbols": list((sd.data_freshness_json or {}).get("paused_symbols") or []),
+                "paused_symbol_reasons": dict(
+                    (sd.data_freshness_json or {}).get("paused_symbol_reasons") or {}
+                ),
+                "evaluated_at": sd.evaluated_at.isoformat(),
+            }
+            for sd in safety_decisions
+        ]
+        scheduler_jobs = get_scheduler_status(db)
+
         return {
             "mode": LOCKED_TRADING_MODE,
             "real_money_enabled": REAL_MONEY_ENABLED,
@@ -363,6 +472,7 @@ def build_dashboard_router(
                 "last_scan_signals_total": len(batch_signals),
                 "skip_counts": skip_counts,
                 "top_reasons": why_reasons,
+                "per_bot": per_bot_why,
             },
             "futures_max_leverage": FUTURES_MAX_LEVERAGE,
             "alert_email_configured": bool(settings.resend_api_key and settings.alert_email_to),
@@ -530,43 +640,11 @@ def build_dashboard_router(
                 }
                 for l in sys_logs
             ],
-            "latest_safety_decision": (
-                {
-                    "id": safety_decisions[0].id,
-                    "symbol": safety_decisions[0].symbol,
-                    "decision": safety_decisions[0].decision,
-                    "size_multiplier": safety_decisions[0].size_multiplier,
-                    "reasons": safety_decisions[0].reasons_json,
-                    "active_stop_losses_preserved": safety_decisions[0].active_stop_losses_preserved,
-                    "macro_event": safety_decisions[0].macro_event,
-                    "severe_headlines": safety_decisions[0].severe_headlines_json or [],
-                    "volatility_metrics": safety_decisions[0].volatility_metrics_json or {},
-                    "data_freshness": safety_decisions[0].data_freshness_json or {},
-                    "paused_symbols": list(
-                        (safety_decisions[0].data_freshness_json or {}).get("paused_symbols") or []
-                    ),
-                    "paused_symbol_reasons": dict(
-                        (safety_decisions[0].data_freshness_json or {}).get("paused_symbol_reasons") or {}
-                    ),
-                    "evaluated_at": safety_decisions[0].evaluated_at.isoformat(),
-                }
-                if safety_decisions
-                else None
-            ),
-            "runtime_heartbeats": [
-                {
-                    "worker_name": h.worker_name,
-                    "status": h.status,
-                    "last_heartbeat_at": h.last_heartbeat_at.isoformat(),
-                    "last_reconciled_at": h.last_reconciled_at.isoformat()
-                    if h.last_reconciled_at
-                    else None,
-                    "last_decision": h.last_decision,
-                    "cycle_count": h.cycle_count,
-                    "last_error": h.last_error,
-                }
-                for h in heartbeats
-            ],
+            "latest_safety_decision": sd_serialized[0] if sd_serialized else None,
+            "safety_decisions": sd_serialized,
+            "heartbeats": hb_serialized,
+            "runtime_heartbeats": hb_serialized,
+            "scheduler_jobs": scheduler_jobs,
             "last_hourly_scan_at": (
                 hourly_hb.last_heartbeat_at.isoformat() if hourly_hb else None
             ),
@@ -954,6 +1032,13 @@ def build_dashboard_router(
             "baseline_comparison": mv.baseline_comparison_json,
         }
 
+    @router.post("/models/train-all")
+    def train_and_evaluate_all_bots_now(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Train & evaluate ALL 5 bots honestly (ALL_MARKET_AI, BTC fut/spot, SCANNER_TOP30, XAUUSD).
+        Never fakes a model when closed candles are missing."""
+        results = train_and_evaluate_all_bots(db)
+        return {"count": len(results), "results": results}
+
     @router.post("/safety-filter/evaluate")
     def run_safety_filter_scan(
         symbol: str = Query(default="BTCUSDT"),
@@ -968,10 +1053,12 @@ def build_dashboard_router(
             .order_by(Candle.close_time.desc())
         )
         news_snap = fetch_untrusted_news_snapshot(now_utc=now)
+        incident_reg = load_incident_first_seen_from_db(db)
         decision = evaluate_market_safety(
             now_utc=now,
             latest_candle_close_utc=latest_candle.close_time if latest_candle else None,
             news_snapshot=news_snap,
+            incident_first_seen=incident_reg,
         )
         row = persist_and_notify_safety_decision(
             db, decision, symbol=symbol.upper(), notify_email=True
