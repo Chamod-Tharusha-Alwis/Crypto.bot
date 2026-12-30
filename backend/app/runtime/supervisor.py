@@ -1,27 +1,61 @@
-"""24/7 crash-resilient runtime supervisor with heartbeat persistence and safety-filter loop."""
+"""24/7 crash-resilient DemoTradingSupervisor with startup reconciliation, hourly closed-candle
+collection, Market Safety Filter enforcement, signal_only / auto_demo bot execution, and heartbeats."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
+import httpx
+import lightgbm as lgb
+import pandas as pd
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.analysis.mtf import compute_mtf_analysis
 from app.analysis.news import NewsFeedSnapshot, fetch_untrusted_news_snapshot
 from app.analysis.safety_filter import (
+    DECISION_PAUSE,
+    DECISION_REDUCE,
     SafetyFilterDecision,
     evaluate_market_safety,
     persist_and_notify_safety_decision,
 )
-from app.db.models import RuntimeHeartbeat
+from app.collector.binance_public import fetch_binance_funding_rates, fetch_binance_klines
+from app.collector.service import ingest_candles, ingest_funding_rates, load_candles_df, load_funding_rates_df
+from app.config import get_settings
+from app.db.models import BotState, Candle, ModelVersion, RuntimeHeartbeat, ScannerSignal, Trade
+from app.execution.binance_demo import (
+    BinanceDemoExecutor,
+    build_binance_demo_client,
+    make_deterministic_client_order_id,
+)
+from app.execution.mt5_ea_executor import enqueue_mt5_demo_order
+from app.ml.walk_forward import load_model_and_predict_latest
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
+from app.risk.engine import AccountState, MarketSnapshot, OrderIntent, RiskEngine, get_or_create_bot_state
 from app.runtime.reconciler import (
     ExchangePositionSnapshot,
     ExchangeStopOrderSnapshot,
     ReconciliationReport,
     reconcile_positions_after_restart,
 )
+from app.safety import (
+    EXECUTION_MODE_AUTO_DEMO,
+    EXECUTION_MODE_SIGNAL_ONLY,
+    MARKET_TYPE_FUTURES,
+    MARKET_TYPE_MT5_DEMO,
+    MARKET_TYPE_SPOT,
+    SafetyViolationError,
+    assert_execution_mode_allowed,
+    assert_paper_demo_mode,
+)
+from app.scanner.service import SCANNER_BOT_SYMBOL
+from app.scanner.universe import fetch_top_usdtm_perpetuals
+
+HOURLY_WORKER_NAME = "hourly_demo_trading_supervisor"
 
 
 def update_heartbeat(
@@ -59,36 +93,422 @@ def update_heartbeat(
     return hb
 
 
-class RuntimeSupervisor:
-    """Manages startup reconciliation, 24/7 guarded safety-filter scans, and heartbeat persistence."""
+def collect_latest_demo_market_data(
+    session: Session,
+    candle_limit: int = 50,
+    funding_limit: int = 30,
+    include_top30: bool = True,
+    top_n: int = 30,
+    timeframe: str = "1h",
+    http_client: httpx.Client | None = None,
+) -> dict[str, object]:
+    """Collect closed UTC 1h candles for BTCUSDT (futures + spot), funding rates, and top-N futures."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    now = datetime.now(timezone.utc)
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=15.0)
 
-    def __init__(self, worker_name: str = "demo_trading_supervisor") -> None:
+    summary: dict[str, Any] = {
+        "timeframe": timeframe,
+        "collected_at_utc": now.isoformat(),
+        "btcusdt_futures_inserted": 0,
+        "btcusdt_spot_inserted": 0,
+        "funding_inserted": 0,
+        "top30_symbols_collected": 0,
+        "top30_candles_inserted": 0,
+        "errors": [],
+    }
+
+    try:
+        # 1. BTCUSDT USDT-M Futures closed 1h candles
+        fut_raw = fetch_binance_klines(
+            "BTCUSDT", MARKET_TYPE_FUTURES, timeframe, limit=candle_limit, client=client
+        )
+        rep_fut = ingest_candles(
+            session, fut_raw, "BTCUSDT", MARKET_TYPE_FUTURES, timeframe, "binance_demo_futures", now_utc=now
+        )
+        summary["btcusdt_futures_inserted"] = rep_fut.rows_inserted
+
+        # 2. BTCUSDT Spot closed 1h candles (strictly separated market_type="spot")
+        spot_raw = fetch_binance_klines(
+            "BTCUSDT", MARKET_TYPE_SPOT, timeframe, limit=candle_limit, client=client
+        )
+        rep_spot = ingest_candles(
+            session, spot_raw, "BTCUSDT", MARKET_TYPE_SPOT, timeframe, "binance_demo_spot", now_utc=now
+        )
+        summary["btcusdt_spot_inserted"] = rep_spot.rows_inserted
+
+        # 3. BTCUSDT Perpetual 8h funding rates
+        fr_raw = fetch_binance_funding_rates("BTCUSDT", limit=funding_limit, client=client)
+        rep_fr = ingest_funding_rates(session, fr_raw, "BTCUSDT", now_utc=now)
+        summary["funding_inserted"] = rep_fr["rows_inserted"]
+
+        # 4. Top-N USDT-M perpetual universe (excludes new listings & wide spreads)
+        if include_top30 and top_n > 0:
+            try:
+                universe = fetch_top_usdtm_perpetuals(
+                    top_n=top_n, min_listing_age_days=90, max_spread_bps=10.0, now_utc=now, client=client
+                )
+                collected_syms = 0
+                inserted_total = 0
+                for coin in universe:
+                    if coin.symbol == "BTCUSDT":
+                        collected_syms += 1
+                        continue
+                    try:
+                        c_raw = fetch_binance_klines(
+                            coin.symbol, MARKET_TYPE_FUTURES, timeframe, limit=candle_limit, client=client
+                        )
+                        c_rep = ingest_candles(
+                            session,
+                            c_raw,
+                            coin.symbol,
+                            MARKET_TYPE_FUTURES,
+                            timeframe,
+                            "binance_demo_futures",
+                            now_utc=now,
+                        )
+                        collected_syms += 1
+                        inserted_total += c_rep.rows_inserted
+                    except Exception as exc:
+                        summary["errors"].append(f"{coin.symbol}: {redact_text(str(exc))}")
+                summary["top30_symbols_collected"] = collected_syms
+                summary["top30_candles_inserted"] = inserted_total
+            except Exception as exc:
+                summary["errors"].append(f"universe: {redact_text(str(exc))}")
+    finally:
+        if owns_client:
+            client.close()
+
+    record_system_log(
+        session,
+        "INFO",
+        "collector",
+        (
+            f"Collected closed {timeframe} data: BTCUSDT_fut=+{summary['btcusdt_futures_inserted']}, "
+            f"BTCUSDT_spot=+{summary['btcusdt_spot_inserted']}, funding=+{summary['funding_inserted']}, "
+            f"top30={summary['top30_symbols_collected']} symbols (+{summary['top30_candles_inserted']} bars)"
+        ),
+    )
+    return summary
+
+
+def fetch_demo_exchange_snapshots_safe(
+    market_type: str = MARKET_TYPE_FUTURES,
+) -> tuple[list[ExchangePositionSnapshot], list[ExchangeStopOrderSnapshot]]:
+    """Fetch open demo positions & stop orders via CCXT enable_demo_trading(True) when keys exist."""
+    settings = get_settings()
+    if not settings.binance_demo_api_key or not settings.binance_demo_api_secret:
+        return [], []
+
+    exchange = build_binance_demo_client(market_type=market_type)
+    positions: list[ExchangePositionSnapshot] = []
+    stops: list[ExchangeStopOrderSnapshot] = []
+
+    if market_type == MARKET_TYPE_FUTURES:
+        exchange.options["warnOnFetchOpenOrdersWithoutSymbol"] = False
+        fetch_oo_opts = exchange.options.get("fetchOpenOrders")
+        if isinstance(fetch_oo_opts, dict):
+            fetch_oo_opts["warnWithoutSymbol"] = False
+        else:
+            exchange.options["fetchOpenOrders"] = {"warnWithoutSymbol": False}
+
+        raw_pos = exchange.fetch_positions()
+        for p in raw_pos:
+            contracts = float(p.get("contracts") or 0.0)
+            if contracts <= 0:
+                continue
+            sym = str(p.get("symbol", "")).split(":")[0].replace("/", "")
+            side = "long" if str(p.get("side", "long")).lower() == "long" else "short"
+            positions.append(
+                ExchangePositionSnapshot(
+                    symbol=sym,
+                    side=side,
+                    qty=contracts,
+                    entry_price=float(p.get("entryPrice") or 0.0),
+                    leverage=int(p.get("leverage") or 2),
+                    margin_mode=str(p.get("marginMode") or "isolated").lower(),
+                )
+            )
+        open_orders = exchange.fetch_open_orders()
+        for o in open_orders:
+            otype = str(o.get("type") or "").upper()
+            stop_px = float(o.get("stopPrice") or (o.get("info") or {}).get("stopPrice") or 0.0)
+            if "STOP" in otype and stop_px > 0:
+                sym = str(o.get("symbol", "")).split(":")[0].replace("/", "")
+                stops.append(
+                    ExchangeStopOrderSnapshot(
+                        order_id=str(o.get("id") or ""),
+                        symbol=sym,
+                        stop_price=stop_px,
+                        qty=float(o.get("amount") or 0.0),
+                    )
+                )
+    return positions, stops
+
+
+class RuntimeSupervisor:
+    """Manages startup reconciliation, 24/7 guarded safety-filter scans, bot execution, and heartbeats."""
+
+    def __init__(self, worker_name: str = HOURLY_WORKER_NAME) -> None:
         self.worker_name = worker_name
 
     def startup_reconcile(
         self,
         session: Session,
-        market_type: str,
-        exchange_positions: list[ExchangePositionSnapshot],
-        exchange_stop_orders: list[ExchangeStopOrderSnapshot],
+        market_type: str = MARKET_TYPE_FUTURES,
+        exchange_positions: list[ExchangePositionSnapshot] | None = None,
+        exchange_stop_orders: list[ExchangeStopOrderSnapshot] | None = None,
         place_stop_fn=None,
         close_position_fn=None,
     ) -> ReconciliationReport:
-        report = reconcile_positions_after_restart(
-            session=session,
-            market_type=market_type,
-            exchange_positions=exchange_positions,
-            exchange_stop_orders=exchange_stop_orders,
-            place_stop_fn=place_stop_fn,
-            close_position_fn=close_position_fn,
+        assert_paper_demo_mode(get_settings().trading_mode)
+        try:
+            if exchange_positions is None or exchange_stop_orders is None:
+                ex_pos, ex_stops = fetch_demo_exchange_snapshots_safe(market_type=market_type)
+            else:
+                ex_pos, ex_stops = exchange_positions, exchange_stop_orders
+
+            report = reconcile_positions_after_restart(
+                session=session,
+                market_type=market_type,
+                exchange_positions=ex_pos,
+                exchange_stop_orders=ex_stops,
+                place_stop_fn=place_stop_fn,
+                close_position_fn=close_position_fn,
+            )
+            update_heartbeat(session, self.worker_name, status="reconciled", reconciled=True)
+            return report
+        except Exception as exc:
+            err_msg = redact_text(f"Startup reconciliation failed ({market_type}): {exc}")
+            record_system_log(session, "ERROR", "reconciler", err_msg)
+            dispatch_alert(session, "CRITICAL", "startup_reconcile_error", err_msg)
+            update_heartbeat(session, self.worker_name, status="degraded", last_error=err_msg)
+            return ReconciliationReport(warnings=[err_msg])
+
+    def _evaluate_running_bot(
+        self,
+        session: Session,
+        bot: BotState,
+        safety_decision: SafetyFilterDecision,
+        timeframe: str = "1h",
+        now_utc: datetime | None = None,
+        executor_factory: Callable[[str], BinanceDemoExecutor] | None = None,
+        account_equity: float = 10_000.0,
+    ) -> dict[str, object]:
+        """Execute one guarded cycle for a single running bot (signal_only or approved auto_demo)."""
+        now = now_utc or datetime.now(timezone.utc)
+        sym = "BTCUSDT" if bot.symbol == SCANNER_BOT_SYMBOL else bot.symbol
+        batch_id = f"hourly_{now.strftime('%Y%m%dT%H%M%SZ')}"
+
+        if bot.kill_switch_triggered:
+            return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "skipped_kill_switch"}
+
+        # Load closed UTC candles for this bot's strictly separated (symbol, market_type)
+        df = load_candles_df(session, sym, bot.market_type, timeframe)
+        if len(df) < 60:
+            return {
+                "bot": f"{bot.symbol}/{bot.market_type}",
+                "action": "skipped_insufficient_candles",
+                "candles": len(df),
+            }
+
+        funding_df = (
+            load_funding_rates_df(session, sym) if bot.market_type == MARKET_TYPE_FUTURES else None
         )
-        update_heartbeat(session, self.worker_name, status="reconciled", reconciled=True)
-        return report
+        mtf = compute_mtf_analysis(df, funding_df=funding_df, compute_volume_profile=False)
+        latest = mtf.iloc[-1]
+        close_px = float(latest["close"])
+        atr_14 = float(latest["atr_14"]) if pd.notna(latest["atr_14"]) else close_px * 0.015
+        bar_close_dt = pd.Timestamp(latest["close_time"]).to_pydatetime()
+
+        active_model = (
+            session.get(ModelVersion, bot.active_model_id) if bot.active_model_id else None
+        )
+
+        # Compute directional signal strictly from closed bars
+        signal_int = 0
+        confidence = 0.5
+        if active_model is not None and Path(active_model.artifact_path).exists():
+            signal_int, confidence = load_model_and_predict_latest(
+                active_model.artifact_path, df, market_type=bot.market_type
+            )
+        else:
+            # Causal MTF fallback signal strictly for signal_only observation
+            signal_int = int(latest["mtf_entry_signal"])
+            if bot.market_type == MARKET_TYPE_SPOT and signal_int < 0:
+                signal_int = 0
+            confidence = 0.6 if signal_int != 0 else 0.5
+
+        if signal_int == 0:
+            return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "no_signal"}
+
+        side = "long" if signal_int > 0 else "short"
+
+        # 1. PAUSE from Market Safety Filter -> block NEW entries, keep existing stop-losses active!
+        if safety_decision.decision == DECISION_PAUSE:
+            sig_row = ScannerSignal(
+                scan_batch_id=batch_id,
+                symbol=bot.symbol,
+                market_type=bot.market_type,
+                side=side,
+                expected_gross_return=confidence - 0.5,
+                expected_net_return=0.0,
+                estimated_cost=0.0018,
+                entry_price=close_px,
+                action_taken="paused_by_safety_filter",
+                reason="; ".join(safety_decision.reasons),
+                model_version_id=active_model.id if active_model else None,
+            )
+            session.add(sig_row)
+            session.commit()
+            return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "paused_by_safety_filter"}
+
+        # 2. signal_only mode (default) -> record signal, NEVER place orders!
+        if bot.execution_mode == EXECUTION_MODE_SIGNAL_ONLY:
+            sig_row = ScannerSignal(
+                scan_batch_id=batch_id,
+                symbol=bot.symbol,
+                market_type=bot.market_type,
+                side=side,
+                expected_gross_return=confidence - 0.5,
+                expected_net_return=confidence - 0.5,
+                estimated_cost=0.0018,
+                entry_price=close_px,
+                action_taken="signal_only",
+                reason=(
+                    f"Signal recorded ({safety_decision.decision}, size_mult={safety_decision.size_multiplier}); "
+                    f"bot in signal_only mode."
+                ),
+                model_version_id=active_model.id if active_model else None,
+            )
+            session.add(sig_row)
+            session.commit()
+            return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "signal_only", "side": side}
+
+        # 3. auto_demo mode -> MUST have active + approved_for_auto=True model!
+        try:
+            assert_execution_mode_allowed(
+                execution_mode=EXECUTION_MODE_AUTO_DEMO,
+                active_model_status=active_model.status if active_model else None,
+                active_model_approved_for_auto=bool(active_model.approved_for_auto)
+                if active_model
+                else False,
+            )
+        except SafetyViolationError as exc:
+            sig_row = ScannerSignal(
+                scan_batch_id=batch_id,
+                symbol=bot.symbol,
+                market_type=bot.market_type,
+                side=side,
+                expected_gross_return=confidence - 0.5,
+                expected_net_return=0.0,
+                estimated_cost=0.0018,
+                entry_price=close_px,
+                action_taken="blocked_unapproved_model",
+                reason=str(exc),
+                model_version_id=active_model.id if active_model else None,
+            )
+            session.add(sig_row)
+            session.commit()
+            return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "blocked_unapproved_model"}
+
+        # 4. Evaluate through non-overridable RiskEngine (applying REDUCE size_multiplier cleanly)
+        open_same = session.scalar(
+            select(Trade).where(
+                Trade.symbol == sym,
+                Trade.market_type == bot.market_type,
+                Trade.status == "open",
+            )
+        )
+        day_start = bot.day_start_equity if bot.day_start_equity else account_equity
+        effective_equity = account_equity * (
+            0.5 if safety_decision.decision == DECISION_REDUCE else 1.0
+        )
+        decision = RiskEngine().evaluate(
+            session=session,
+            intent=OrderIntent(
+                symbol=sym,
+                market_type=bot.market_type,
+                side=side,
+                confidence=confidence,
+                model_version_id=active_model.id if active_model else None,
+            ),
+            account=AccountState(
+                equity=effective_equity,
+                balance=effective_equity,
+                day_start_equity=day_start,
+                has_open_position=(open_same is not None),
+                open_position_side=open_same.side if open_same else None,
+            ),
+            market=MarketSnapshot(price=close_px, atr_14=atr_14),
+            now_utc=now,
+        )
+        if not decision.approved:
+            sig_row = ScannerSignal(
+                scan_batch_id=batch_id,
+                symbol=bot.symbol,
+                market_type=bot.market_type,
+                side=side,
+                expected_gross_return=confidence - 0.5,
+                expected_net_return=0.0,
+                estimated_cost=0.0018,
+                entry_price=close_px,
+                action_taken="rejected_by_risk_engine",
+                reason=decision.reason,
+                model_version_id=active_model.id if active_model else None,
+            )
+            session.add(sig_row)
+            session.commit()
+            return {
+                "bot": f"{bot.symbol}/{bot.market_type}",
+                "action": "rejected_by_risk_engine",
+                "reason": decision.reason,
+            }
+
+        # 5. Execute demo order with deterministic idempotent client_order_id + exchange SL
+        if bot.market_type == MARKET_TYPE_MT5_DEMO:
+            trade, _cmd = enqueue_mt5_demo_order(session, decision)
+            return {
+                "bot": f"{bot.symbol}/{bot.market_type}",
+                "action": "enqueued_mt5_demo",
+                "trade_id": trade.id,
+            }
+
+        cid = make_deterministic_client_order_id(sym, bot.market_type, bar_close_dt, side)
+        executor = (
+            executor_factory(bot.market_type)
+            if executor_factory is not None
+            else BinanceDemoExecutor(market_type=bot.market_type)
+        )
+        trade = executor.execute(session, decision, client_order_id=cid)
+        sig_row = ScannerSignal(
+            scan_batch_id=batch_id,
+            symbol=bot.symbol,
+            market_type=bot.market_type,
+            side=side,
+            expected_gross_return=confidence - 0.5,
+            expected_net_return=confidence - 0.5,
+            estimated_cost=0.0018,
+            entry_price=trade.entry_price,
+            stop_loss=trade.stop_loss,
+            action_taken="auto_demo_executed",
+            reason=f"trade_id={trade.id} stop_order_id={trade.stop_order_id}",
+            model_version_id=active_model.id if active_model else None,
+        )
+        session.add(sig_row)
+        session.commit()
+        return {
+            "bot": f"{bot.symbol}/{bot.market_type}",
+            "action": "auto_demo_executed",
+            "trade_id": trade.id,
+            "stop_order_id": trade.stop_order_id,
+        }
 
     def run_guarded_scan_cycle(
         self,
         session: Session,
-        latest_candle_close_utc: datetime | None,
+        latest_candle_close_utc: datetime | None = None,
         atr_pct_14: float | None = None,
         atr_zscore_72: float | None = None,
         last_bar_abs_return: float | None = None,
@@ -96,10 +516,32 @@ class RuntimeSupervisor:
         symbol: str = "PORTFOLIO",
         now_utc: datetime | None = None,
         notify_email: bool = True,
+        execute_running_bots: bool = False,
+        executor_factory: Callable[[str], BinanceDemoExecutor] | None = None,
     ) -> SafetyFilterDecision:
-        """Run one 24/7 safety-filter & scan cycle; never crashes the worker loop on transient errors."""
+        """Run one 24/7 safety-filter & optional running-bot scan cycle; crash-isolated."""
         now = now_utc or datetime.now(timezone.utc)
         try:
+            # Infer latest candle freshness & volatility from DB if caller omitted explicit values
+            if latest_candle_close_utc is None:
+                latest_c = session.scalar(
+                    select(Candle)
+                    .where(Candle.symbol == "BTCUSDT", Candle.market_type == MARKET_TYPE_FUTURES)
+                    .order_by(Candle.close_time.desc())
+                )
+                if latest_c is not None:
+                    latest_candle_close_utc = latest_c.close_time
+                    btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, "1h")
+                    if len(btc_df) >= 30:
+                        ind = compute_mtf_analysis(btc_df, compute_volume_profile=False)
+                        last_r = ind.iloc[-1]
+                        if atr_pct_14 is None and pd.notna(last_r["atr_pct_14"]):
+                            atr_pct_14 = float(last_r["atr_pct_14"])
+                        if atr_zscore_72 is None and pd.notna(last_r["atr_zscore_72"]):
+                            atr_zscore_72 = float(last_r["atr_zscore_72"])
+                        if last_bar_abs_return is None and pd.notna(last_r["ret_1"]):
+                            last_bar_abs_return = abs(float(last_r["ret_1"]))
+
             news_snapshot = news_fetcher()
             decision = evaluate_market_safety(
                 now_utc=now,
@@ -115,6 +557,29 @@ class RuntimeSupervisor:
                 symbol=symbol,
                 notify_email=notify_email,
             )
+
+            if execute_running_bots:
+                running_bots = list(
+                    session.scalars(
+                        select(BotState).where(BotState.running.is_(True))
+                    ).all()
+                )
+                for bot in running_bots:
+                    try:
+                        self._evaluate_running_bot(
+                            session=session,
+                            bot=bot,
+                            safety_decision=decision,
+                            now_utc=now,
+                            executor_factory=executor_factory,
+                        )
+                    except Exception as bot_exc:
+                        b_err = redact_text(
+                            f"Bot cycle error ({bot.symbol}/{bot.market_type}): {bot_exc}"
+                        )
+                        record_system_log(session, "ERROR", "supervisor", b_err)
+                        dispatch_alert(session, "CRITICAL", "bot_cycle_error", b_err)
+
             update_heartbeat(
                 session,
                 self.worker_name,
@@ -131,14 +596,59 @@ class RuntimeSupervisor:
                 session,
                 self.worker_name,
                 status="degraded",
-                last_decision="PAUSE",
+                last_decision=DECISION_PAUSE,
                 last_error=err_msg,
             )
-            # Fail-safe: return PAUSE on unhandled supervisor error while preserving active stops!
             return SafetyFilterDecision(
-                decision="PAUSE",
+                decision=DECISION_PAUSE,
                 size_multiplier=0.0,
                 reasons=[f"Supervisor fail-safe PAUSE after error: {err_msg}"],
                 active_stop_losses_preserved=True,
                 evaluated_at_utc=now,
             )
+
+    def run_hourly_cycle(
+        self,
+        session: Session,
+        collect_data: bool = True,
+        candle_limit: int = 24,
+        include_top30: bool = True,
+        top_n: int = 30,
+        news_fetcher: Callable[[], NewsFeedSnapshot] = fetch_untrusted_news_snapshot,
+        executor_factory: Callable[[str], BinanceDemoExecutor] | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, object]:
+        """Full hourly UTC cycle: (a) collect closed 1h data, (b) Market Safety Filter, (c) run running=True bots."""
+        assert_paper_demo_mode(get_settings().trading_mode)
+        collection_summary: dict[str, object] | None = None
+        if collect_data:
+            try:
+                collection_summary = collect_latest_demo_market_data(
+                    session=session,
+                    candle_limit=candle_limit,
+                    include_top30=include_top30,
+                    top_n=top_n,
+                )
+            except Exception as exc:
+                err_msg = redact_text(f"Hourly collection error: {exc}")
+                record_system_log(session, "ERROR", "collector", err_msg)
+                dispatch_alert(session, "CRITICAL", "hourly_collection_error", err_msg)
+                collection_summary = {"error": err_msg}
+
+        decision = self.run_guarded_scan_cycle(
+            session=session,
+            news_fetcher=news_fetcher,
+            symbol="BTCUSDT",
+            now_utc=now_utc,
+            notify_email=True,
+            execute_running_bots=True,
+            executor_factory=executor_factory,
+        )
+        return {
+            "collection": collection_summary,
+            "safety_decision": decision.to_dict(),
+        }
+
+
+# Public alias matching operational naming.
+DemoTradingSupervisor = RuntimeSupervisor

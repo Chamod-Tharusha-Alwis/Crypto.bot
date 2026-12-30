@@ -18,10 +18,12 @@ from app.db.session import get_db, get_session_factory
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
 from app.retraining.scheduler import create_weekly_scheduler
+from app.runtime.supervisor import DemoTradingSupervisor
 from app.safety import (
     ALLOWED_BINANCE_DEMO_HOSTS,
     FUTURES_MAX_LEVERAGE,
     LOCKED_TRADING_MODE,
+    MARKET_TYPE_FUTURES,
     MAX_DAILY_LOSS_PCT,
     MAX_RISK_PER_TRADE_PCT,
     REAL_MONEY_ENABLED,
@@ -34,11 +36,21 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     assert_paper_demo_mode(settings.trading_mode)
 
-    # Seed admin user if ADMIN_PASSWORD is provided in .env (skip cleanly if DB not initialized in unit tests).
+    # Seed admin user if ADMIN_PASSWORD is provided in .env.
     if os.environ.get("DISABLE_STARTUP_DB_SEED") != "1":
         try:
             with get_session_factory()() as session:
                 ensure_admin_user(session)
+        except Exception:
+            pass
+
+    # Reconcile open DB trades vs demo exchange positions & active stop-losses on startup.
+    if os.environ.get("DISABLE_STARTUP_RECONCILE") != "1":
+        try:
+            with get_session_factory()() as session:
+                DemoTradingSupervisor().startup_reconcile(
+                    session=session, market_type=MARKET_TYPE_FUTURES
+                )
         except Exception:
             pass
 

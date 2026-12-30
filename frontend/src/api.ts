@@ -162,6 +162,14 @@ export interface OverviewResponse {
     cycle_count: number;
     last_error: string | null;
   }>;
+  last_hourly_scan_at: string | null;
+  candle_counts: Array<{
+    symbol: string;
+    market_type: string;
+    timeframe: string;
+    count: number;
+    latest_close_time: string | null;
+  }>;
 }
 
 const TOKEN_KEY = "demo_trading_jwt";
@@ -234,6 +242,40 @@ export function runSafetyFilterScan(symbol = "BTCUSDT", marketType = "usdtm_futu
     `/api/safety-filter/evaluate?symbol=${encodeURIComponent(symbol)}&market_type=${encodeURIComponent(marketType)}`,
     { method: "POST" }
   );
+}
+
+export function backfillHistoricalData(limit = 800, includeTop30 = true, topN = 30): Promise<{
+  collection: {
+    btcusdt_futures_inserted: number;
+    btcusdt_spot_inserted: number;
+    funding_inserted: number;
+    top30_symbols_collected: number;
+    top30_candles_inserted: number;
+  };
+  safety_decision: {
+    decision: string;
+    reasons: string[];
+  };
+}> {
+  return apiRequest("/api/data/backfill", {
+    method: "POST",
+    body: JSON.stringify({ limit, include_top30: includeTop30, top_n: topN, timeframe: "1h" }),
+  });
+}
+
+export function trainAndValidateModelNow(
+  symbol = "BTCUSDT",
+  marketType = "usdtm_futures"
+): Promise<{
+  version_tag: string;
+  status: string;
+  approved_for_auto: boolean;
+  decision_reason: string | null;
+}> {
+  return apiRequest("/api/models/train-now", {
+    method: "POST",
+    body: JSON.stringify({ symbol, market_type: marketType, timeframe: "1h" }),
+  });
 }
 
 export function startBot(symbol: string, marketType: string): Promise<unknown> {

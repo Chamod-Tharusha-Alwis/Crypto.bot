@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  backfillHistoricalData,
   fetchOverview,
   login,
   resetKillSwitch,
@@ -11,6 +12,7 @@ import {
   setBotLeverage,
   startBot,
   stopBot,
+  trainAndValidateModelNow,
   triggerKillSwitch,
   type OverviewResponse,
 } from "./api";
@@ -70,6 +72,45 @@ export default function App() {
     try {
       await fn();
       if (okMsg) setNotice(okMsg);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleBackfill() {
+    setBusy(true);
+    setError(null);
+    setNotice("Backfilling closed 1h BTCUSDT (futures + spot), funding rates, and top-30 futures...");
+    try {
+      const res = await backfillHistoricalData(500, true, 30);
+      setNotice(
+        `Backfill complete: BTCUSDT fut +${res.collection.btcusdt_futures_inserted}, ` +
+          `spot +${res.collection.btcusdt_spot_inserted}, funding +${res.collection.funding_inserted}, ` +
+          `top30=${res.collection.top30_symbols_collected} symbols (+${res.collection.top30_candles_inserted} bars). ` +
+          `Safety filter: ${res.safety_decision.decision}.`
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTrainNow() {
+    setBusy(true);
+    setError(null);
+    setNotice("Running purged walk-forward LightGBM training & honest baseline evaluation...");
+    try {
+      const targetMarket = marketFilter === "spot" ? "spot" : "usdtm_futures";
+      const res = await trainAndValidateModelNow("BTCUSDT", targetMarket);
+      setNotice(
+        `Model ${res.version_tag} -> status=${res.status} (approved_for_auto=${res.approved_for_auto}). ` +
+          `${res.decision_reason || ""}`
+      );
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -150,6 +191,12 @@ export default function App() {
             <option value="spot">Spot (Long Only)</option>
             <option value="mt5_demo">MT5 Demo (XAUUSD)</option>
           </select>
+          <button onClick={() => void handleBackfill()} disabled={busy}>
+            Backfill Historical Data
+          </button>
+          <button onClick={() => void handleTrainNow()} disabled={busy}>
+            Train &amp; Validate Model Now
+          </button>
           <button className="secondary" onClick={() => void handleTestAlert()} disabled={busy}>
             Send Test Alert
           </button>
@@ -260,7 +307,51 @@ export default function App() {
                 {data.alert_email_configured ? data.alert_email_to : "Not configured"}
               </strong>
             </div>
+            <div className="card kpi">
+              <span className="muted">Last Hourly Scan (UTC)</span>
+              <strong>
+                {data.last_hourly_scan_at
+                  ? data.last_hourly_scan_at.replace("T", " ").slice(0, 19)
+                  : "Not run yet"}
+              </strong>
+            </div>
+            <div className="card kpi">
+              <span className="muted">Active Closed Candles</span>
+              <strong>
+                {data.candle_counts.reduce((acc, c) => acc + c.count, 0).toLocaleString()} ({data.candle_counts.length} series)
+              </strong>
+            </div>
           </section>
+
+          {data.candle_counts.length > 0 && (
+            <section className="card">
+              <h2>Stored Closed Candles &amp; 24/7 Worker Status</h2>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>Market Type</th>
+                      <th>TF</th>
+                      <th>Closed Candles</th>
+                      <th>Latest Closed Bar (UTC)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.candle_counts.slice(0, 12).map((c) => (
+                      <tr key={`${c.symbol}_${c.market_type}_${c.timeframe}`}>
+                        <td><strong>{c.symbol}</strong></td>
+                        <td>{c.market_type}</td>
+                        <td>{c.timeframe}</td>
+                        <td>{c.count}</td>
+                        <td>{c.latest_close_time || "-"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
 
           <section className="bot-grid">
             {data.bots.map((bot) => (

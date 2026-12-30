@@ -1,4 +1,4 @@
-"""Weekly APScheduler setup for automated Sunday UTC retraining."""
+"""APScheduler setup: hourly UTC demo loop (minute 1), daily 20:00 Asia/Colombo email, weekly retraining."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from apscheduler.triggers.cron import CronTrigger
 from app.db.session import get_session_factory
 from app.observability.daily_report import send_daily_summary_email
 from app.retraining.service import retrain_and_maybe_promote
+from app.runtime.supervisor import DemoTradingSupervisor
 from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO, MARKET_TYPE_SPOT
 
 logger = logging.getLogger(__name__)
@@ -67,15 +68,34 @@ def run_daily_summary_job() -> dict[str, object]:
         return send_daily_summary_email(session)
 
 
+def run_hourly_demo_trading_job() -> dict[str, object]:
+    """Scheduled hourly UTC job (at minute 1 after 1h candles close):
+    (a) collect closed 1h BTCUSDT futures/spot + funding + top-30 futures,
+    (b) run Market Safety Filter,
+    (c) run DemoTradingSupervisor for all bots with running=True.
+    """
+    with get_session_factory()() as session:
+        return DemoTradingSupervisor().run_hourly_cycle(session=session)
+
+
 def create_weekly_scheduler(
     job_func: Callable[[], object] = run_weekly_retraining_cycle,
     daily_email_func: Callable[[], object] = run_daily_summary_job,
+    hourly_trading_func: Callable[[], object] = run_hourly_demo_trading_job,
 ) -> BackgroundScheduler:
     """Create BackgroundScheduler with:
-    1. Weekly Sunday 01:00 UTC model retraining
+    1. Hourly UTC trading/collection/safety scan at minute 1 (after 1h candle close)
     2. Daily 20:00 Asia/Colombo summary email via Resend
+    3. Weekly Sunday 01:00 UTC model retraining
     """
     scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler.add_job(
+        hourly_trading_func,
+        trigger=CronTrigger(minute=1, timezone="UTC"),
+        id="hourly_demo_trading_cycle",
+        replace_existing=True,
+        max_instances=1,
+    )
     scheduler.add_job(
         job_func,
         trigger=CronTrigger(day_of_week="sun", hour=1, minute=0, timezone="UTC"),

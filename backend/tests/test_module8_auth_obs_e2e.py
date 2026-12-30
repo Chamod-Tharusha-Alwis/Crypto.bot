@@ -88,6 +88,8 @@ def test_secret_redaction_and_alert_webhook_dispatch(
     fake_bridge_tok = "MT5_SUPER_TOKEN_888"
     monkeypatch.setenv("BINANCE_DEMO_API_SECRET", fake_api_secret)
     monkeypatch.setenv("MT5_EA_BRIDGE_TOKEN", fake_bridge_tok)
+    monkeypatch.setenv("RESEND_API_KEY", "")
+    monkeypatch.setenv("ALERT_EMAIL_TO", "")
     get_settings.cache_clear()
 
     sent_payloads: list[dict[str, Any]] = []

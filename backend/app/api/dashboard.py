@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.analysis.news import fetch_untrusted_news_snapshot
@@ -29,8 +29,13 @@ from app.db.models import (
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log
-from app.retraining.service import rollback_model
+from app.retraining.service import retrain_and_maybe_promote, rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
+from app.runtime.supervisor import (
+    HOURLY_WORKER_NAME,
+    DemoTradingSupervisor,
+    collect_latest_demo_market_data,
+)
 from app.safety import (
     EXECUTION_MODE_AUTO_DEMO,
     FUTURES_MAX_LEVERAGE,
@@ -68,6 +73,19 @@ class ExecutionModeUpdateRequest(BaseModel):
 
 class RollbackRequest(BaseModel):
     target_model_id: int | None = None
+
+
+class BackfillRequest(BaseModel):
+    limit: int = Field(default=800, ge=50, le=1000)
+    include_top30: bool = Field(default=True)
+    top_n: int = Field(default=30, ge=0, le=30)
+    timeframe: str = Field(default="1h")
+
+
+class TrainNowRequest(BaseModel):
+    symbol: str = Field(default="BTCUSDT", min_length=3, max_length=20)
+    market_type: str = Field(default=MARKET_TYPE_FUTURES)
+    timeframe: str = Field(default="1h")
 
 
 def _verify_auto_model_approval(db: Session, state: BotState, target_mode: str) -> None:
@@ -139,6 +157,18 @@ def build_dashboard_router(
             ).all()
         )
         heartbeats = list(db.scalars(select(RuntimeHeartbeat)).all())
+        candle_agg = db.execute(
+            select(
+                Candle.symbol,
+                Candle.market_type,
+                Candle.timeframe,
+                func.count().label("candle_count"),
+                func.max(Candle.close_time).label("latest_close_time"),
+            )
+            .group_by(Candle.symbol, Candle.market_type, Candle.timeframe)
+            .order_by(Candle.symbol, Candle.market_type)
+        ).all()
+        hourly_hb = next((h for h in heartbeats if h.worker_name == HOURLY_WORKER_NAME), None)
 
         closed_trades = [t for t in trades if t.status == "closed" and t.pnl is not None]
         realized_pnl = sum(float(t.pnl or 0.0) for t in closed_trades)
@@ -334,6 +364,85 @@ def build_dashboard_router(
                 }
                 for h in heartbeats
             ],
+            "last_hourly_scan_at": (
+                hourly_hb.last_heartbeat_at.isoformat() if hourly_hb else None
+            ),
+            "candle_counts": [
+                {
+                    "symbol": row.symbol,
+                    "market_type": row.market_type,
+                    "timeframe": row.timeframe,
+                    "count": int(row.candle_count),
+                    "latest_close_time": row.latest_close_time.isoformat()
+                    if row.latest_close_time
+                    else None,
+                }
+                for row in candle_agg
+            ],
+        }
+
+    @router.post("/data/backfill")
+    def backfill_historical_data(
+        body: BackfillRequest = BackfillRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Download initial closed 1h BTCUSDT (futures + spot), funding rates, and top-N futures candles,
+        then refresh the Market Safety Filter immediately so stale/missing market data clears."""
+        collection = collect_latest_demo_market_data(
+            session=db,
+            candle_limit=body.limit,
+            funding_limit=min(body.limit, 200),
+            include_top30=body.include_top30,
+            top_n=body.top_n,
+            timeframe=body.timeframe,
+        )
+        decision = DemoTradingSupervisor().run_guarded_scan_cycle(
+            session=db,
+            symbol="BTCUSDT",
+            notify_email=False,
+            execute_running_bots=False,
+        )
+        return {
+            "collection": collection,
+            "safety_decision": decision.to_dict(),
+        }
+
+    @router.post("/models/train-now")
+    def train_and_validate_model_now(
+        body: TrainNowRequest = TrainNowRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Run purged walk-forward LightGBM training & unseen-data evaluation on demand."""
+        try:
+            mv = retrain_and_maybe_promote(
+                session=db,
+                symbol=body.symbol,
+                market_type=body.market_type,
+                timeframe=body.timeframe,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        record_system_log(
+            db,
+            "INFO",
+            "retraining",
+            (
+                f"On-demand training finished for {mv.symbol}/{mv.market_type}: "
+                f"version={mv.version_tag} status={mv.status} approved={mv.approved_for_auto}"
+            ),
+        )
+        return {
+            "id": mv.id,
+            "symbol": mv.symbol,
+            "market_type": mv.market_type,
+            "timeframe": mv.timeframe,
+            "version_tag": mv.version_tag,
+            "status": mv.status,
+            "approved_for_auto": mv.approved_for_auto,
+            "decision_reason": mv.decision_reason,
+            "metrics": mv.metrics_json,
+            "baseline_comparison": mv.baseline_comparison_json,
         }
 
     @router.post("/safety-filter/evaluate")
