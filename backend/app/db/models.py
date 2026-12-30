@@ -142,6 +142,7 @@ class Trade(Base):
     leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
     broker_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     stop_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     qty: Mapped[float] = mapped_column(Float, nullable=False)
@@ -320,3 +321,46 @@ class ScannerSignal(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )
+
+
+class MarketSafetyDecision(Base):
+    __tablename__ = "market_safety_decisions"
+    __table_args__ = (
+        Index("ix_safety_decisions_eval_at", "evaluated_at"),
+        CheckConstraint(
+            "decision IN ('TRADE', 'REDUCE', 'PAUSE')",
+            name="ck_market_safety_decision",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), nullable=False, default="PORTFOLIO")
+    decision: Mapped[str] = mapped_column(String(16), nullable=False)
+    size_multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    reasons_json: Mapped[list] = mapped_column(JSON, nullable=False)
+    active_stop_losses_preserved: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    macro_event: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    severe_headlines_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    volatility_metrics_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    data_freshness_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    evaluated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class RuntimeHeartbeat(Base):
+    __tablename__ = "runtime_heartbeats"
+
+    worker_name: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="running")
+    last_heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    last_reconciled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    cycle_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -135,6 +135,33 @@ export interface OverviewResponse {
     message: string;
     created_at: string | null;
   }>;
+  latest_safety_decision: {
+    id: number;
+    symbol: string;
+    decision: "TRADE" | "REDUCE" | "PAUSE";
+    size_multiplier: number;
+    reasons: string[];
+    active_stop_losses_preserved: boolean;
+    macro_event: string | null;
+    severe_headlines: Array<{
+      source: string;
+      severity: string;
+      title: string;
+      published_utc: string;
+    }>;
+    volatility_metrics: Record<string, number>;
+    data_freshness: Record<string, unknown>;
+    evaluated_at: string;
+  } | null;
+  runtime_heartbeats: Array<{
+    worker_name: string;
+    status: string;
+    last_heartbeat_at: string;
+    last_reconciled_at: string | null;
+    last_decision: string | null;
+    cycle_count: number;
+    last_error: string | null;
+  }>;
 }
 
 const TOKEN_KEY = "demo_trading_jwt";
@@ -194,6 +221,19 @@ export function sendTestAlert(): Promise<{
   recipient: string | null;
 }> {
   return apiRequest("/api/alerts/test", { method: "POST" });
+}
+
+export function runSafetyFilterScan(symbol = "BTCUSDT", marketType = "usdtm_futures"): Promise<{
+  id: number;
+  decision: "TRADE" | "REDUCE" | "PAUSE";
+  size_multiplier: number;
+  reasons: string[];
+  active_stop_losses_preserved: boolean;
+}> {
+  return apiRequest(
+    `/api/safety-filter/evaluate?symbol=${encodeURIComponent(symbol)}&market_type=${encodeURIComponent(marketType)}`,
+    { method: "POST" }
+  );
 }
 
 export function startBot(symbol: string, marketType: string): Promise<unknown> {

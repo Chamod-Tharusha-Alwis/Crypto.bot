@@ -1,0 +1,285 @@
+"""Market Safety Filter returning TRADE, REDUCE, or PAUSE with exact reasons.
+
+Hard invariants:
+- PAUSE blocks NEW entries ONLY; existing exchange/broker stop-losses ALWAYS stay active.
+- Untrusted news can ONLY tighten safety (REDUCE or PAUSE); it can NEVER loosen limits,
+  change settings, or trigger orders.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from app.analysis.macro_calendar import check_macro_release_window
+from app.analysis.news import NewsFeedSnapshot, filter_recent_items
+from app.db.models import MarketSafetyDecision
+from app.observability.alerts import dispatch_alert
+from app.observability.logging import record_system_log
+
+DECISION_TRADE = "TRADE"
+DECISION_REDUCE = "REDUCE"
+DECISION_PAUSE = "PAUSE"
+
+
+@dataclass(frozen=True)
+class SafetyFilterThresholds:
+    max_market_data_age_minutes: float = 90.0
+    max_news_age_minutes: float = 60.0
+    pause_atr_pct: float = 0.04  # 4% hourly ATR -> extreme volatility PAUSE
+    reduce_atr_pct: float = 0.025  # 2.5% hourly ATR -> elevated volatility REDUCE
+    pause_atr_zscore: float = 3.5
+    reduce_atr_zscore: float = 2.2
+    pause_single_bar_move: float = 0.05  # 5% single 1h candle shock -> PAUSE
+    news_lookback_hours: int = 6
+
+
+@dataclass(frozen=True)
+class SafetyFilterDecision:
+    decision: str  # "TRADE", "REDUCE", "PAUSE"
+    size_multiplier: float  # 1.0, 0.5, 0.0
+    reasons: list[str]
+    active_stop_losses_preserved: bool = True  # Always True: PAUSE never cancels/disables stops
+    evaluated_at_utc: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    macro_event: str | None = None
+    severe_headlines: list[dict[str, str]] = field(default_factory=list)
+    volatility_metrics: dict[str, float] = field(default_factory=dict)
+    data_freshness: dict[str, object] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "decision": self.decision,
+            "size_multiplier": self.size_multiplier,
+            "reasons": self.reasons,
+            "active_stop_losses_preserved": self.active_stop_losses_preserved,
+            "evaluated_at_utc": self.evaluated_at_utc.isoformat(),
+            "macro_event": self.macro_event,
+            "severe_headlines": self.severe_headlines,
+            "volatility_metrics": self.volatility_metrics,
+            "data_freshness": self.data_freshness,
+        }
+
+
+def evaluate_market_safety(
+    now_utc: datetime,
+    latest_candle_close_utc: datetime | None,
+    atr_pct_14: float | None = None,
+    atr_zscore_72: float | None = None,
+    last_bar_abs_return: float | None = None,
+    news_snapshot: NewsFeedSnapshot | None = None,
+    mtf_trend_bias: int | None = None,
+    proposed_side: str | None = None,
+    thresholds: SafetyFilterThresholds = SafetyFilterThresholds(),
+) -> SafetyFilterDecision:
+    """Evaluate macro calendar, untrusted RSS news, extreme volatility, and data freshness."""
+    now = now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
+    pause_reasons: list[str] = []
+    reduce_reasons: list[str] = []
+    severe_headlines: list[dict[str, str]] = []
+
+    # 1. Market data staleness check -> PAUSE if stale or missing
+    market_age_min: float | None = None
+    if latest_candle_close_utc is None:
+        pause_reasons.append("Market data missing (no closed candles available).")
+    else:
+        c_close = (
+            latest_candle_close_utc.astimezone(timezone.utc)
+            if latest_candle_close_utc.tzinfo
+            else latest_candle_close_utc.replace(tzinfo=timezone.utc)
+        )
+        market_age_min = (now - c_close).total_seconds() / 60.0
+        if market_age_min > thresholds.max_market_data_age_minutes:
+            pause_reasons.append(
+                f"Stale market data: latest closed candle is {market_age_min:.1f}m old "
+                f"(limit {thresholds.max_market_data_age_minutes:.0f}m)."
+            )
+
+    # 2. Official US Macro calendar check (FOMC, US CPI, US Jobs)
+    macro = check_macro_release_window(now)
+    if macro.action == "PAUSE":
+        pause_reasons.append(macro.reason)
+    elif macro.action == "REDUCE":
+        reduce_reasons.append(macro.reason)
+
+    # 3. Untrusted RSS news freshness & severe hack/regulation check
+    news_age_min: float | None = None
+    feeds_ok = 0
+    feeds_failed = 0
+    if news_snapshot is None:
+        pause_reasons.append("News feed snapshot missing (stale news data).")
+    else:
+        fetched = (
+            news_snapshot.fetched_at_utc.astimezone(timezone.utc)
+            if news_snapshot.fetched_at_utc.tzinfo
+            else news_snapshot.fetched_at_utc.replace(tzinfo=timezone.utc)
+        )
+        news_age_min = (now - fetched).total_seconds() / 60.0
+        feeds_ok = len(news_snapshot.feeds_succeeded)
+        feeds_failed = len(news_snapshot.feeds_failed)
+
+        if feeds_ok == 0:
+            pause_reasons.append(
+                f"All RSS news feeds unreachable ({list(news_snapshot.feeds_failed.keys())})."
+            )
+        elif news_age_min > thresholds.max_news_age_minutes:
+            pause_reasons.append(
+                f"Stale news data: last RSS fetch was {news_age_min:.1f}m ago "
+                f"(limit {thresholds.max_news_age_minutes:.0f}m)."
+            )
+        elif feeds_failed > 0:
+            reduce_reasons.append(
+                f"Partial RSS feed outage ({list(news_snapshot.feeds_failed.keys())}); remaining feeds healthy."
+            )
+
+        recent = filter_recent_items(news_snapshot, now, lookback_hours=thresholds.news_lookback_hours)
+        for item in recent:
+            if item.severity in ("SEVERE_HACK", "SEVERE_REGULATION"):
+                severe_headlines.append(
+                    {
+                        "source": item.source,
+                        "severity": item.severity,
+                        "title": item.title,
+                        "published_utc": item.published_utc.isoformat() if item.published_utc else "",
+                    }
+                )
+        if severe_headlines:
+            top = severe_headlines[0]
+            pause_reasons.append(
+                f"Severe news ({top['severity']} from {top['source']}): {top['title']}"
+            )
+        else:
+            caution_items = [it for it in recent if it.severity == "CAUTION"]
+            if caution_items:
+                reduce_reasons.append(
+                    f"Caution news ({caution_items[0].source}): {caution_items[0].title}"
+                )
+
+    # 4. Extreme volatility check
+    vol_metrics: dict[str, float] = {}
+    if atr_pct_14 is not None:
+        vol_metrics["atr_pct_14"] = round(float(atr_pct_14), 6)
+        if atr_pct_14 >= thresholds.pause_atr_pct:
+            pause_reasons.append(
+                f"Extreme volatility: ATR%={atr_pct_14:.2%} >= {thresholds.pause_atr_pct:.2%}."
+            )
+        elif atr_pct_14 >= thresholds.reduce_atr_pct:
+            reduce_reasons.append(
+                f"Elevated volatility: ATR%={atr_pct_14:.2%} >= {thresholds.reduce_atr_pct:.2%}."
+            )
+    if atr_zscore_72 is not None:
+        vol_metrics["atr_zscore_72"] = round(float(atr_zscore_72), 4)
+        if atr_zscore_72 >= thresholds.pause_atr_zscore:
+            pause_reasons.append(
+                f"Extreme volatility shock: ATR z-score={atr_zscore_72:.2f} >= {thresholds.pause_atr_zscore:.1f}."
+            )
+        elif atr_zscore_72 >= thresholds.reduce_atr_zscore:
+            reduce_reasons.append(
+                f"Elevated volatility z-score={atr_zscore_72:.2f} >= {thresholds.reduce_atr_zscore:.1f}."
+            )
+    if last_bar_abs_return is not None:
+        vol_metrics["last_bar_abs_return"] = round(float(last_bar_abs_return), 6)
+        if abs(last_bar_abs_return) >= thresholds.pause_single_bar_move:
+            pause_reasons.append(
+                f"Extreme 1h price shock: |ret_1|={abs(last_bar_abs_return):.2%} >= {thresholds.pause_single_bar_move:.2%}."
+            )
+
+    # 5. Higher-timeframe (4h/daily) trend conflict -> REDUCE
+    if mtf_trend_bias is not None and proposed_side is not None:
+        side_sign = 1 if proposed_side.lower() == "long" else -1
+        if mtf_trend_bias != 0 and mtf_trend_bias != side_sign:
+            reduce_reasons.append(
+                f"Higher-timeframe (4h/daily) trend conflict: bias={mtf_trend_bias:+d} vs side={proposed_side}."
+            )
+
+    freshness = {
+        "market_age_minutes": round(market_age_min, 2) if market_age_min is not None else None,
+        "news_age_minutes": round(news_age_min, 2) if news_age_min is not None else None,
+        "feeds_succeeded": feeds_ok,
+        "feeds_failed": feeds_failed,
+    }
+
+    if pause_reasons:
+        return SafetyFilterDecision(
+            decision=DECISION_PAUSE,
+            size_multiplier=0.0,
+            reasons=pause_reasons,
+            active_stop_losses_preserved=True,
+            evaluated_at_utc=now,
+            macro_event=macro.event.title if macro.event else None,
+            severe_headlines=severe_headlines[:5],
+            volatility_metrics=vol_metrics,
+            data_freshness=freshness,
+        )
+    if reduce_reasons:
+        return SafetyFilterDecision(
+            decision=DECISION_REDUCE,
+            size_multiplier=0.5,
+            reasons=reduce_reasons,
+            active_stop_losses_preserved=True,
+            evaluated_at_utc=now,
+            macro_event=macro.event.title if macro.event else None,
+            severe_headlines=severe_headlines[:5],
+            volatility_metrics=vol_metrics,
+            data_freshness=freshness,
+        )
+    return SafetyFilterDecision(
+        decision=DECISION_TRADE,
+        size_multiplier=1.0,
+        reasons=["All macro, news, volatility, and data freshness checks passed."],
+        active_stop_losses_preserved=True,
+        evaluated_at_utc=now,
+        macro_event=macro.event.title if macro.event else None,
+        severe_headlines=[],
+        volatility_metrics=vol_metrics,
+        data_freshness=freshness,
+    )
+
+
+def persist_and_notify_safety_decision(
+    session: Session,
+    decision: SafetyFilterDecision,
+    symbol: str = "PORTFOLIO",
+    notify_email: bool = True,
+) -> MarketSafetyDecision:
+    """Persist safety filter decision to PostgreSQL and dispatch email alert on PAUSE/REDUCE."""
+    row = MarketSafetyDecision(
+        symbol=symbol.upper().strip(),
+        decision=decision.decision,
+        size_multiplier=decision.size_multiplier,
+        reasons_json=decision.reasons,
+        active_stop_losses_preserved=True,
+        macro_event=decision.macro_event,
+        severe_headlines_json=decision.severe_headlines,
+        volatility_metrics_json=decision.volatility_metrics,
+        data_freshness_json=decision.data_freshness,
+        evaluated_at=decision.evaluated_at_utc,
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+
+    reasons_txt = "; ".join(decision.reasons)
+    log_level = "WARNING" if decision.decision == DECISION_PAUSE else "INFO"
+    record_system_log(
+        session,
+        log_level,
+        "market_safety_filter",
+        f"[{decision.decision}] {symbol}: {reasons_txt} (stop-losses preserved: True)",
+    )
+
+    if notify_email and decision.decision in (DECISION_PAUSE, DECISION_REDUCE):
+        sev = "WARNING" if decision.decision == DECISION_PAUSE else "INFO"
+        dispatch_alert(
+            session,
+            severity=sev,
+            category=f"safety_filter_{decision.decision.lower()}",
+            message=(
+                f"Market Safety Filter Decision: {decision.decision} (size_multiplier={decision.size_multiplier})\n"
+                f"Target: {symbol}\n"
+                f"Reasons: {reasons_txt}\n"
+                f"Existing Stop-Losses: ACTIVE & PRESERVED (new entries {'PAUSED' if decision.decision == DECISION_PAUSE else 'REDUCED'})."
+            ),
+        )
+    return row

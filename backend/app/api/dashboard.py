@@ -10,13 +10,18 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.analysis.news import fetch_untrusted_news_snapshot
+from app.analysis.safety_filter import evaluate_market_safety, persist_and_notify_safety_decision
 from app.config import get_settings
 from app.db.models import (
     Alert,
     BotState,
+    Candle,
     DataQualityLog,
     EquitySnapshot,
+    MarketSafetyDecision,
     ModelVersion,
+    RuntimeHeartbeat,
     ScannerSignal,
     SystemLog,
     Trade,
@@ -125,6 +130,14 @@ def build_dashboard_router(
         sys_logs = list(
             db.scalars(select(SystemLog).order_by(SystemLog.created_at.desc()).limit(40)).all()
         )
+        safety_decisions = list(
+            db.scalars(
+                select(MarketSafetyDecision)
+                .order_by(MarketSafetyDecision.evaluated_at.desc())
+                .limit(20)
+            ).all()
+        )
+        heartbeats = list(db.scalars(select(RuntimeHeartbeat)).all())
 
         closed_trades = [t for t in trades if t.status == "closed" and t.pnl is not None]
         realized_pnl = sum(float(t.pnl or 0.0) for t in closed_trades)
@@ -289,6 +302,64 @@ def build_dashboard_router(
                 }
                 for l in sys_logs
             ],
+            "latest_safety_decision": (
+                {
+                    "id": safety_decisions[0].id,
+                    "symbol": safety_decisions[0].symbol,
+                    "decision": safety_decisions[0].decision,
+                    "size_multiplier": safety_decisions[0].size_multiplier,
+                    "reasons": safety_decisions[0].reasons_json,
+                    "active_stop_losses_preserved": safety_decisions[0].active_stop_losses_preserved,
+                    "macro_event": safety_decisions[0].macro_event,
+                    "severe_headlines": safety_decisions[0].severe_headlines_json or [],
+                    "volatility_metrics": safety_decisions[0].volatility_metrics_json or {},
+                    "data_freshness": safety_decisions[0].data_freshness_json or {},
+                    "evaluated_at": safety_decisions[0].evaluated_at.isoformat(),
+                }
+                if safety_decisions
+                else None
+            ),
+            "runtime_heartbeats": [
+                {
+                    "worker_name": h.worker_name,
+                    "status": h.status,
+                    "last_heartbeat_at": h.last_heartbeat_at.isoformat(),
+                    "last_reconciled_at": h.last_reconciled_at.isoformat()
+                    if h.last_reconciled_at
+                    else None,
+                    "last_decision": h.last_decision,
+                    "cycle_count": h.cycle_count,
+                    "last_error": h.last_error,
+                }
+                for h in heartbeats
+            ],
+        }
+
+    @router.post("/safety-filter/evaluate")
+    def run_safety_filter_scan(
+        symbol: str = Query(default="BTCUSDT"),
+        market_type: str = Query(default=MARKET_TYPE_FUTURES),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Run Market Safety Filter (RSS news + US macro calendar + volatility + freshness)."""
+        now = datetime.now(timezone.utc)
+        latest_candle = db.scalar(
+            select(Candle)
+            .where(Candle.symbol == symbol.upper(), Candle.market_type == market_type)
+            .order_by(Candle.close_time.desc())
+        )
+        news_snap = fetch_untrusted_news_snapshot(now_utc=now)
+        decision = evaluate_market_safety(
+            now_utc=now,
+            latest_candle_close_utc=latest_candle.close_time if latest_candle else None,
+            news_snapshot=news_snap,
+        )
+        row = persist_and_notify_safety_decision(
+            db, decision, symbol=symbol.upper(), notify_email=True
+        )
+        return {
+            "id": row.id,
+            **decision.to_dict(),
         }
 
     @router.post("/alerts/test")

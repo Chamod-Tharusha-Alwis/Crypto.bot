@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import ccxt
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -35,6 +36,20 @@ from app.safety import (
 
 class StopLossPlacementFailedError(RuntimeError):
     """Raised when exchange stop-loss placement fails and fail-close position exit was triggered."""
+
+
+def make_deterministic_client_order_id(
+    symbol: str,
+    market_type: str,
+    bar_close_utc: datetime,
+    side: str,
+) -> str:
+    """Create a deterministic, Binance-compatible (<=36 char) client_order_id preventing duplicate orders."""
+    sym = symbol.upper().strip()[:12]
+    m_code = "fut" if market_type == MARKET_TYPE_FUTURES else "spt"
+    ts_str = bar_close_utc.astimezone(timezone.utc).strftime("%Y%m%d%H%M")
+    s_code = "L" if side.lower().strip() == "long" else "S"
+    return f"dm_{sym}_{m_code}_{ts_str}_{s_code}"[:36]
 
 
 def build_binance_demo_client(
@@ -135,10 +150,23 @@ class BinanceDemoExecutor:
 
         self.exchange.set_leverage(leverage, ccxt_sym)
 
-    def execute(self, session: Session, decision: RiskDecision) -> Trade:
-        """Submit RiskDecision entry + mandatory exchange stop-loss; fail-close on SL failure."""
+    def execute(
+        self,
+        session: Session,
+        decision: RiskDecision,
+        client_order_id: str | None = None,
+    ) -> Trade:
+        """Submit RiskDecision entry + mandatory exchange stop-loss; idempotent & fail-close."""
         assert_paper_demo_mode(get_settings().trading_mode)
         verify_exchange_demo_urls(self.exchange)
+
+        # Idempotency guard: never submit duplicate orders across restarts/retries.
+        if client_order_id:
+            existing = session.scalar(
+                select(Trade).where(Trade.client_order_id == client_order_id)
+            )
+            if existing is not None:
+                return existing
 
         if not decision.approved:
             raise SafetyViolationError(f"Refusing to execute unapproved RiskDecision: {decision.reason}")
@@ -164,12 +192,14 @@ class BinanceDemoExecutor:
         entry_order_side = "buy" if decision.side == "long" else "sell"
         close_order_side = "sell" if decision.side == "long" else "buy"
 
-        # 1. Place market entry order on Binance Demo.
+        # 1. Place market entry order on Binance Demo (with deterministic newClientOrderId if given).
+        entry_params = {"newClientOrderId": client_order_id} if client_order_id else {}
         entry_order = self.exchange.create_order(
             symbol=ccxt_sym,
             type="market",
             side=entry_order_side,
             amount=decision.qty,
+            params=entry_params,
         )
         filled_price = float(
             entry_order.get("average") or entry_order.get("price") or decision.entry_price
@@ -239,6 +269,7 @@ class BinanceDemoExecutor:
                 leverage=decision.leverage,
                 margin_mode=decision.margin_mode,
                 broker_order_id=entry_order_id,
+                client_order_id=client_order_id,
                 stop_order_id=None,
                 side=decision.side,
                 qty=filled_qty,
@@ -265,6 +296,7 @@ class BinanceDemoExecutor:
             leverage=decision.leverage,
             margin_mode=decision.margin_mode,
             broker_order_id=entry_order_id,
+            client_order_id=client_order_id,
             stop_order_id=stop_order_id,
             side=decision.side,
             qty=filled_qty,

@@ -4,6 +4,7 @@ import {
   login,
   resetKillSwitch,
   rollbackModel,
+  runSafetyFilterScan,
   sendTestAlert,
   setAuthToken,
   setBotExecutionMode,
@@ -152,6 +153,18 @@ export default function App() {
           <button className="secondary" onClick={() => void handleTestAlert()} disabled={busy}>
             Send Test Alert
           </button>
+          <button
+            className="secondary"
+            onClick={() =>
+              void runAction(
+                () => runSafetyFilterScan("BTCUSDT", "usdtm_futures"),
+                "Market safety scan completed."
+              )
+            }
+            disabled={busy}
+          >
+            Run Safety Scan
+          </button>
           <button onClick={() => void load()} disabled={busy}>
             Refresh
           </button>
@@ -174,6 +187,52 @@ export default function App() {
         <div className="card">Loading demo platform state...</div>
       ) : (
         <>
+          <section className="card">
+            <div className="bot-header">
+              <div>
+                <h2>Market Safety Filter (News · Macro Calendar · Volatility · Freshness)</h2>
+                <p className="muted">
+                  RSS news (CoinDesk, Decrypt, Federal Reserve) is read-only untrusted data; it cannot change settings or place orders.
+                </p>
+              </div>
+              {data.latest_safety_decision ? (
+                <span
+                  className={`status-pill ${
+                    data.latest_safety_decision.decision === "TRADE"
+                      ? "ok"
+                      : data.latest_safety_decision.decision === "PAUSE"
+                      ? "danger"
+                      : "idle"
+                  }`}
+                >
+                  {data.latest_safety_decision.decision} (size {(data.latest_safety_decision.size_multiplier * 100).toFixed(0)}%)
+                </span>
+              ) : (
+                <span className="status-pill idle">NOT SCANNED</span>
+              )}
+            </div>
+            {data.latest_safety_decision ? (
+              <div className="bot-meta">
+                <div>
+                  <strong>Stop-Losses:</strong>{" "}
+                  {data.latest_safety_decision.active_stop_losses_preserved
+                    ? "ACTIVE & PRESERVED (even during PAUSE)"
+                    : "CHECK REQUIRED"}
+                  {data.latest_safety_decision.macro_event && (
+                    <> · <strong>Macro Window:</strong> {data.latest_safety_decision.macro_event}</>
+                  )}
+                </div>
+                <ul className="log-list" style={{ marginTop: 8 }}>
+                  {data.latest_safety_decision.reasons.map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="muted">Click &ldquo;Run Safety Scan&rdquo; to evaluate live RSS feeds, US FOMC/CPI/Jobs calendar, and data freshness.</p>
+            )}
+          </section>
+
           <section className="kpi-grid">
             <div className="card kpi">
               <span className="muted">Realized PnL</span>
