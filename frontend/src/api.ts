@@ -385,7 +385,8 @@ export function fetchLiveCandles(
   symbol: string,
   marketType = "usdtm_futures",
   timeframe: "15m" | "1h" | "4h" = "1h",
-  limit = 200
+  limit = 200,
+  signal?: AbortSignal
 ): Promise<LiveCandlesResponse> {
   const params = new URLSearchParams({
     symbol,
@@ -393,7 +394,9 @@ export function fetchLiveCandles(
     timeframe,
     limit: String(limit),
   });
-  return apiRequest<LiveCandlesResponse>(`/api/market/candles/live?${params.toString()}`);
+  return apiRequest<LiveCandlesResponse>(`/api/market/candles/live?${params.toString()}`, {
+    signal,
+  });
 }
 
 export function fetchMarketSymbols(refresh = false): Promise<{

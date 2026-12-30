@@ -17,6 +17,7 @@ import {
   type MarketSymbolItem,
   fetchLiveCandles,
 } from "../api";
+import { normalizeCandles, selectIncrementalCandles } from "./chartUtils";
 
 interface LiveChartProps {
   symbol: string;
@@ -83,6 +84,10 @@ export function LiveChart({
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const barsRef = useRef<LiveCandleBar[]>([]);
   const loadedKeyRef = useRef<string>("");
+  const lastBarTimeRef = useRef<number | null>(null);
+  const ema20LastTimeRef = useRef<number | null>(null);
+  const ema50LastTimeRef = useRef<number | null>(null);
+  const requestSeqRef = useRef<number>(0);
 
   const activePosForSymbol = useMemo(
     () =>
@@ -336,67 +341,121 @@ export function LiveChart({
   useEffect(() => {
     let cancelled = false;
     const key = `${symbol}:${marketType}:${timeframe}`;
+    let activeAbort: AbortController | null = null;
+
+    // Reset loaded key & last timestamps immediately when symbol/marketType/timeframe changes
+    // so the next response ALWAYS reloads cleanly with setData (never incremental update across series).
+    loadedKeyRef.current = "";
+    lastBarTimeRef.current = null;
+    ema20LastTimeRef.current = null;
+    ema50LastTimeRef.current = null;
+    barsRef.current = [];
 
     const syncCandles = async (isInitial: boolean) => {
       if (!isInitial && document.hidden) return;
+      if (activeAbort) {
+        activeAbort.abort();
+      }
+      const controller = new AbortController();
+      activeAbort = controller;
+      const reqId = ++requestSeqRef.current;
+
       try {
-        const res = await fetchLiveCandles(symbol, marketType, timeframe, 200);
-        if (cancelled) return;
+        const res = await fetchLiveCandles(symbol, marketType, timeframe, 200, controller.signal);
+        // Ignore stale or superseded responses cleanly
+        if (cancelled || reqId !== requestSeqRef.current) return;
+
         setChartError(null);
         setSecondsToClose(res.seconds_to_close);
-        const bars = res.candles;
-        if (!bars.length) {
-          barsRef.current = [];
-          candleSeriesRef.current?.setData([]);
-          volumeSeriesRef.current?.setData([]);
-          ema20SeriesRef.current?.setData([]);
-          ema50SeriesRef.current?.setData([]);
-          setLastPrice(0);
-          return;
-        }
 
-        const latest = bars[bars.length - 1];
-        const prev = bars.length > 1 ? bars[bars.length - 2] : latest;
-        setLastPrice(latest.close);
-        setPriceChangePct(prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0);
-
+        // Normalize strictly to numeric UTC seconds, sorted ascending & deduplicated
+        const bars = normalizeCandles(res.candles);
         const cSeries = candleSeriesRef.current;
         const vSeries = volumeSeriesRef.current;
         const e20 = ema20SeriesRef.current;
         const e50 = ema50SeriesRef.current;
         if (!cSeries || !vSeries || !e20 || !e50) return;
 
-        // Full setData on symbol/timeframe switch; flicker-free series.update(bar) on live ticks!
-        const prevBars = barsRef.current;
-        const canIncrementalUpdate =
-          !isInitial &&
-          loadedKeyRef.current === key &&
-          prevBars.length > 0 &&
-          latest.time >= prevBars[prevBars.length - 1].time;
+        if (!bars.length) {
+          barsRef.current = [];
+          lastBarTimeRef.current = null;
+          ema20LastTimeRef.current = null;
+          ema50LastTimeRef.current = null;
+          loadedKeyRef.current = key;
+          cSeries.setData([]);
+          vSeries.setData([]);
+          e20.setData([]);
+          e50.setData([]);
+          setLastPrice(0);
+          return;
+        }
 
-        if (canIncrementalUpdate) {
-          // Update last 2 bars smoothly (in case a bar just closed and a new forming bar started)
-          const recent = bars.slice(-2);
-          for (const b of recent) {
+        const latest = bars[bars.length - 1];
+        const prev = bars.length > 1 ? bars[bars.length - 2] : latest;
+        const prevLastTime = lastBarTimeRef.current;
+
+        // Same symbol/timeframe already loaded: apply flicker-free incremental update ONLY for bars >= lastTime
+        if (!isInitial && loadedKeyRef.current === key && prevLastTime !== null) {
+          // Strictly ignore older/stale payloads
+          if (latest.time < prevLastTime) return;
+
+          const updates = selectIncrementalCandles(bars, prevLastTime);
+          if (!updates.length) return;
+
+          for (const b of updates) {
+            const ts = b.time as UTCTimestamp;
             cSeries.update({
-              time: b.time as UTCTimestamp,
+              time: ts,
               open: b.open,
               high: b.high,
               low: b.low,
               close: b.close,
             });
             vSeries.update({
-              time: b.time as UTCTimestamp,
+              time: ts,
               value: b.volume,
               color: b.close >= b.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
             });
+            lastBarTimeRef.current = b.time;
           }
+
           barsRef.current = bars;
+          setLastPrice(latest.close);
+          setPriceChangePct(prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0);
+
           const ema20Vals = computeEma(bars, 20);
+          if (ema20Vals.length) {
+            if (ema20LastTimeRef.current === null) {
+              e20.setData(ema20Vals);
+              ema20LastTimeRef.current = Number(ema20Vals[ema20Vals.length - 1].time);
+            } else {
+              for (const pt of ema20Vals) {
+                const ptTime = Number(pt.time);
+                if (ptTime >= ema20LastTimeRef.current) {
+                  e20.update(pt);
+                  ema20LastTimeRef.current = ptTime;
+                }
+              }
+            }
+          }
+
           const ema50Vals = computeEma(bars, 50);
-          if (ema20Vals.length) e20.update(ema20Vals[ema20Vals.length - 1]);
-          if (ema50Vals.length) e50.update(ema50Vals[ema50Vals.length - 1]);
+          if (ema50Vals.length) {
+            if (ema50LastTimeRef.current === null) {
+              e50.setData(ema50Vals);
+              ema50LastTimeRef.current = Number(ema50Vals[ema50Vals.length - 1].time);
+            } else {
+              for (const pt of ema50Vals) {
+                const ptTime = Number(pt.time);
+                if (ptTime >= ema50LastTimeRef.current) {
+                  e50.update(pt);
+                  ema50LastTimeRef.current = ptTime;
+                }
+              }
+            }
+          }
         } else {
+          // Full reload with setData on initial mount or symbol/timeframe switch
           cSeries.setData(
             bars.map((b) => ({
               time: b.time as UTCTimestamp,
@@ -413,16 +472,24 @@ export function LiveChart({
               color: b.close >= b.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
             }))
           );
-          e20.setData(computeEma(bars, 20));
-          e50.setData(computeEma(bars, 50));
+          const ema20Vals = computeEma(bars, 20);
+          const ema50Vals = computeEma(bars, 50);
+          e20.setData(ema20Vals);
+          e50.setData(ema50Vals);
+
           barsRef.current = bars;
+          lastBarTimeRef.current = latest.time;
+          ema20LastTimeRef.current = ema20Vals.length ? Number(ema20Vals[ema20Vals.length - 1].time) : null;
+          ema50LastTimeRef.current = ema50Vals.length ? Number(ema50Vals[ema50Vals.length - 1].time) : null;
           loadedKeyRef.current = key;
+          setLastPrice(latest.close);
+          setPriceChangePct(prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0);
           chartRef.current?.timeScale().fitContent();
         }
       } catch (e) {
-        if (!cancelled) {
-          setChartError(e instanceof Error ? e.message : "Failed to load live candles");
-        }
+        if (cancelled || reqId !== requestSeqRef.current) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+        setChartError(e instanceof Error ? e.message : "Failed to load live candles");
       }
     };
 
@@ -436,6 +503,7 @@ export function LiveChart({
 
     return () => {
       cancelled = true;
+      activeAbort?.abort();
       window.clearInterval(pollTimer);
       window.clearInterval(tickTimer);
     };
