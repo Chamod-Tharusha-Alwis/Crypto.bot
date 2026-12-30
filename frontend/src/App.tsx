@@ -449,15 +449,6 @@ export function App() {
           </button>
 
           <button
-            className="btn-emerald"
-            disabled={busy}
-            onClick={() => void handleTestDemoTrade()}
-            title="Open smallest allowed BTCUSDT 1x isolated demo order with SL & TP"
-          >
-            Test Demo Trade
-          </button>
-
-          <button
             className="btn-ghost"
             disabled={busy}
             onClick={async () => {

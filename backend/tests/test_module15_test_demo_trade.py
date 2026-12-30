@@ -182,5 +182,94 @@ def test_test_demo_trade_endpoint_auth_kill_switch_active_trades_and_close(
                 cats = {a.category for a in s.scalars(select(Alert)).all()}
                 assert "test_demo_trade" in cats
                 assert "manual_position_close" in cats
+
+            # 6. Exchange errors return a clean 502 JSON error message (NEVER raw 500)
+            import app.api.dashboard as dash_mod
+
+            def _raise_exchange_err(_db):
+                raise StopLossPlacementFailedError("Exchange stop-loss rejected; position immediately closed.")
+
+            monkeypatch.setattr(dash_mod, "open_test_demo_trade", _raise_exchange_err)
+            r_err = client.post("/api/positions/test-demo-trade", headers=headers)
+            assert r_err.status_code == 502
+            assert "fail-closed" in r_err.json()["detail"].lower()
     finally:
         get_settings.cache_clear()
+
+
+def test_executor_loads_markets_before_configure_and_fail_closes_on_post_fill_sl_violation(
+    migrated_db,
+) -> None:
+    """Reproduces the exact live-server 'binanceusdm markets not loaded' error and verifies:
+    1) load_markets() is called BEFORE set_position_mode/set_margin_mode/set_leverage.
+    2) If actual fill price violates post-fill SL-before-liquidation check, position is
+       immediately fail-closed (reduceOnly market sell) so NO position is left without SL."""
+    import ccxt
+
+    class _StrictMarketsExchange:
+        def __init__(self, bad_fill_price: float | None = None) -> None:
+            self.id = "binanceusdm"
+            self.urls = {"api": {"fapiPrivate": "https://demo-fapi.binance.com/fapi/v1"}}
+            self.markets = None
+            self.bad_fill_price = bad_fill_price
+            self.load_calls = 0
+            self.orders: list[dict] = []
+
+        def load_markets(self):
+            self.load_calls += 1
+            self.markets = {"BTC/USDT:USDT": {"symbol": "BTC/USDT:USDT"}}
+            return self.markets
+
+        def _require_markets(self):
+            if not self.markets:
+                raise ccxt.ExchangeError("binanceusdm markets not loaded")
+
+        def set_position_mode(self, _h, _s):
+            self._require_markets()
+
+        def set_margin_mode(self, _m, _s):
+            self._require_markets()
+
+        def set_leverage(self, _l, _s):
+            self._require_markets()
+
+        def create_order(self, symbol, type, side, amount, price=None, params=None):
+            self._require_markets()
+            self.orders.append({"type": type, "side": side, "amount": amount, "params": params})
+            if type == "STOP_MARKET":
+                return {"id": "sl-ok"}
+            if type == "TAKE_PROFIT_MARKET":
+                return {"id": "tp-ok"}
+            fill = self.bad_fill_price if (self.bad_fill_price and side == "buy") else 70_000.0
+            return {"id": f"mkt-{len(self.orders)}", "filled": amount, "average": fill}
+
+    with Session(migrated_db) as session:
+        # 1. Strict exchange requiring load_markets() succeeds cleanly!
+        ex_ok = _StrictMarketsExchange()
+        res = open_test_demo_trade(
+            session,
+            executor=BinanceDemoExecutor(MARKET_TYPE_FUTURES, exchange=ex_ok),
+            mark_price_override=70_000.0,
+            account_equity_override=10_000.0,
+        )
+        assert ex_ok.load_calls == 1
+        assert res["status"] == "open"
+
+        # Close that trade cleanly (also calls _ensure_markets_loaded)
+        for t in session.scalars(select(Trade).where(Trade.status == "open")).all():
+            t.status = "closed"
+        session.commit()
+
+        # 2. Extreme entry fill slippage below SL (65,000 < SL 68,600) MUST trigger fail-close!
+        ex_slip = _StrictMarketsExchange(bad_fill_price=65_000.0)
+        with pytest.raises(StopLossPlacementFailedError):
+            open_test_demo_trade(
+                session,
+                executor=BinanceDemoExecutor(MARKET_TYPE_FUTURES, exchange=ex_slip),
+                mark_price_override=70_000.0,
+                account_equity_override=10_000.0,
+            )
+        assert [o["type"] for o in ex_slip.orders] == ["market", "market"]
+        assert ex_slip.orders[1]["side"] == "sell"
+        assert ex_slip.orders[1]["params"].get("reduceOnly") is True
+        assert len(session.scalars(select(Trade).where(Trade.status == "open")).all()) == 0

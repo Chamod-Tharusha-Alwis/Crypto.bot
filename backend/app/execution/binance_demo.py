@@ -129,16 +129,22 @@ class BinanceDemoExecutor:
         self.exchange = exchange if exchange is not None else build_binance_demo_client(market_type)
         verify_exchange_demo_urls(self.exchange)
 
+    def _ensure_markets_loaded(self) -> None:
+        """Load CCXT markets before any account or order call (prevents 'markets not loaded')."""
+        if hasattr(self.exchange, "load_markets") and not getattr(self.exchange, "markets", None):
+            self.exchange.load_markets()
+
     def configure_futures_account(
         self, symbol: str, leverage: int, has_open_position: bool = False
     ) -> None:
-        """Enforce one-way mode, isolated margin, and leverage <= 5x on Binance USDT-M Demo.
+        """Enforce one-way mode, isolated margin, and leverage <= 20x on Binance USDT-M Demo.
 
         Skips margin-mode/leverage calls when an open position already exists on `symbol`
         to avoid Binance error -4161 (leverage/margin change forbidden with open position).
         """
         assert_market_config(MARKET_TYPE_FUTURES, leverage, "isolated", "one_way")
         verify_exchange_demo_urls(self.exchange)
+        self._ensure_markets_loaded()
         ccxt_sym = _ccxt_symbol(symbol, MARKET_TYPE_FUTURES)
 
         if has_open_position:
@@ -167,9 +173,7 @@ class BinanceDemoExecutor:
         r_sl = stop_loss
         r_tp = take_profit
         try:
-            if hasattr(self.exchange, "markets") and not getattr(self.exchange, "markets", None):
-                if hasattr(self.exchange, "load_markets"):
-                    self.exchange.load_markets()
+            self._ensure_markets_loaded()
             if hasattr(self.exchange, "amount_to_precision"):
                 r_qty = float(self.exchange.amount_to_precision(ccxt_sym, qty))
             if hasattr(self.exchange, "price_to_precision"):
@@ -213,6 +217,7 @@ class BinanceDemoExecutor:
 
         if decision.stop_loss <= 0:
             raise SafetyViolationError("Refusing to submit order without a valid stop-loss.")
+        self._ensure_markets_loaded()
         if decision.market_type == MARKET_TYPE_FUTURES:
             assert_stop_before_liquidation(
                 decision.side, decision.entry_price, decision.stop_loss, decision.leverage
@@ -250,16 +255,15 @@ class BinanceDemoExecutor:
         filled_qty = float(entry_order.get("filled") or entry_order.get("amount") or order_qty)
         entry_order_id = str(entry_order.get("id") or "")
 
-        # Re-check SL vs actual fill price on futures.
+        # 2. Immediately validate post-fill SL vs liquidation AND place exchange-side stop-loss.
+        #    ANY failure after the entry fill MUST fail-close the position immediately so no
+        #    position is ever left open without an exchange stop-loss!
         liq_price = decision.liquidation_price
-        if decision.market_type == MARKET_TYPE_FUTURES:
-            liq_price = assert_stop_before_liquidation(
-                decision.side, filled_price, stop_price, decision.leverage
-            )
-
-        # 2. Immediately place exchange-side stop-loss order.
         try:
             if decision.market_type == MARKET_TYPE_FUTURES:
+                liq_price = assert_stop_before_liquidation(
+                    decision.side, filled_price, stop_price, decision.leverage
+                )
                 stop_order = self.exchange.create_order(
                     symbol=ccxt_sym,
                     type="STOP_MARKET",
@@ -288,15 +292,26 @@ class BinanceDemoExecutor:
             if not stop_order_id:
                 raise RuntimeError("Exchange returned empty stop_order_id.")
         except Exception as stop_exc:
-            # 3. FAIL-CLOSE: Stop-loss placement failed -> immediately close the position!
+            # 3. FAIL-CLOSE: Stop-loss validation/placement failed -> immediately close the position!
             close_params = {"reduceOnly": True} if decision.market_type == MARKET_TYPE_FUTURES else {}
-            close_order = self.exchange.create_order(
-                symbol=ccxt_sym,
-                type="market",
-                side=close_order_side,
-                amount=filled_qty,
-                params=close_params,
-            )
+            close_order = None
+            last_close_err: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    close_order = self.exchange.create_order(
+                        symbol=ccxt_sym,
+                        type="market",
+                        side=close_order_side,
+                        amount=filled_qty,
+                        params=close_params,
+                    )
+                    break
+                except Exception as close_exc:
+                    last_close_err = close_exc
+            if close_order is None:
+                raise StopLossPlacementFailedError(
+                    f"CRITICAL: Stop-loss failed ({stop_exc}) AND fail-close failed ({last_close_err})."
+                ) from stop_exc
             exit_price = float(
                 close_order.get("average") or close_order.get("price") or filled_price
             )
@@ -389,6 +404,7 @@ class BinanceDemoExecutor:
         """Close an open demo position via reduceOnly market order and mark DB trade closed."""
         assert_paper_demo_mode(get_settings().trading_mode)
         verify_exchange_demo_urls(self.exchange)
+        self._ensure_markets_loaded()
         ccxt_sym = _ccxt_symbol(trade.symbol, trade.market_type)
         close_side = "sell" if trade.side == "long" else "buy"
         close_params = {"reduceOnly": True} if trade.market_type == MARKET_TYPE_FUTURES else {}

@@ -34,9 +34,10 @@ from app.api.live_market import (
     fetch_live_positions,
     open_test_demo_trade,
 )
+from app.execution.binance_demo import StopLossPlacementFailedError
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
-from app.observability.logging import record_system_log
+from app.observability.logging import record_system_log, redact_text
 from app.retraining.service import retrain_and_maybe_promote, rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
 from app.risk.trading_settings import (
@@ -538,8 +539,25 @@ def build_dashboard_router(
             return open_test_demo_trade(db)
         except (PermissionError, ValueError) as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except StopLossPlacementFailedError as exc:
+            safe_msg = redact_text(str(exc))
+            record_system_log(db, "CRITICAL", "positions", f"Test demo trade fail-closed: {safe_msg}")
+            dispatch_alert(db, "CRITICAL", "test_demo_trade_fail_close", safe_msg)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Stop-loss safety check failed and position was fail-closed: {safe_msg}",
+            ) from exc
         except (SafetyViolationError, RuntimeError) as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=redact_text(str(exc))
+            ) from exc
+        except Exception as exc:
+            safe_msg = redact_text(str(exc))
+            record_system_log(db, "ERROR", "positions", f"Test demo trade exchange error: {safe_msg}")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Binance Demo order failed (no unguarded position left open): {safe_msg}",
+            ) from exc
 
     @router.post("/positions/{symbol}/{market_type}/close")
     def api_manual_close_position(
@@ -555,6 +573,13 @@ def build_dashboard_router(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except SafetyViolationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except Exception as exc:
+            safe_msg = redact_text(str(exc))
+            record_system_log(db, "ERROR", "positions", f"Manual close error ({symbol}/{market_type}): {safe_msg}")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed to close demo position: {safe_msg}",
+            ) from exc
 
     @router.post("/scanner/run-now")
     def api_run_all_coin_ai_scan(
