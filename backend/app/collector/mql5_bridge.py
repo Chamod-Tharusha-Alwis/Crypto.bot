@@ -1,11 +1,11 @@
-"""FastAPI endpoint receiving closed UTC XAUUSD candles from the local MQL5 EA demo bridge."""
+"""FastAPI endpoints for the local MQL5 EA demo bridge (XAUUSD closed UTC candles + demo orders)."""
 
 from __future__ import annotations
 
 import hmac
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -13,6 +13,10 @@ from app.collector.schemas import CandleRecord, ensure_utc, timeframe_to_timedel
 from app.collector.service import ingest_candles
 from app.config import get_settings
 from app.db.session import get_db
+from app.execution.mt5_ea_executor import (
+    fetch_pending_mt5_commands,
+    record_mt5_command_result,
+)
 from app.safety import MARKET_TYPE_MT5_DEMO, SafetyViolationError, assert_mt5_demo_account
 
 router = APIRouter(prefix="/api/mt5-ea", tags=["mt5-ea-bridge"])
@@ -33,6 +37,15 @@ class EACandleBatchPayload(BaseModel):
     symbol: str = "XAUUSD"
     timeframe: str = "1h"
     candles: list[EACandleItem]
+
+
+class EACommandResultPayload(BaseModel):
+    account_trade_mode: int
+    status: str = Field(pattern="^(filled|failed|closed_fail_safe)$")
+    broker_ticket: str | None = None
+    filled_price: float | None = None
+    stop_order_confirmed: bool = False
+    error_message: str | None = None
 
 
 def verify_ea_bridge_token(x_mt5_bridge_token: str | None = Header(default=None)) -> None:
@@ -99,4 +112,66 @@ def ingest_mt5_ea_candles(
         "rows_inserted": report.rows_inserted,
         "duplicates_found": report.duplicates_found,
         "gaps_found": report.gaps_found,
+    }
+
+
+@router.get("/commands/pending")
+def get_pending_ea_commands(
+    account_trade_mode: int = Query(...),
+    symbol: str | None = Query(default=None),
+    _auth: None = Depends(verify_ea_bridge_token),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Poll queued demo trade commands for the local MQL5 EA (DEMO accounts ONLY)."""
+    try:
+        cmds = fetch_pending_mt5_commands(
+            session=db, account_trade_mode=account_trade_mode, symbol=symbol
+        )
+    except SafetyViolationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    return {
+        "commands": [
+            {
+                "id": c.id,
+                "symbol": c.symbol,
+                "action": c.action,
+                "qty": c.qty,
+                "stop_loss": c.stop_loss,
+                "leverage": c.leverage,
+            }
+            for c in cmds
+        ]
+    }
+
+
+@router.post("/commands/{cmd_id}/result")
+def post_ea_command_result(
+    cmd_id: int,
+    payload: EACommandResultPayload,
+    _auth: None = Depends(verify_ea_bridge_token),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Report execution/stop-loss/fail-close status from the local MQL5 DemoBridgeEA."""
+    try:
+        cmd = record_mt5_command_result(
+            session=db,
+            cmd_id=cmd_id,
+            account_trade_mode=payload.account_trade_mode,
+            status=payload.status,
+            broker_ticket=payload.broker_ticket,
+            filled_price=payload.filled_price,
+            stop_order_confirmed=payload.stop_order_confirmed,
+            error_message=payload.error_message,
+        )
+    except SafetyViolationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    return {
+        "id": cmd.id,
+        "status": cmd.status,
+        "broker_ticket": cmd.broker_ticket,
+        "stop_order_confirmed": cmd.stop_order_confirmed,
     }

@@ -1,0 +1,344 @@
+"""Non-overridable risk engine enforcing 1% trade risk, pre-liquidation stop-loss,
+3% UTC daily loss limit, leverage isolation, and DB-backed kill switch.
+
+The ML model can ONLY submit an `OrderIntent(symbol, market_type, side, confidence)`.
+It has zero authority over position size, leverage, stop-loss, or broker execution.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import math
+
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.db.models import BotState
+from app.safety import (
+    MARKET_TYPE_SPOT,
+    MAX_DAILY_LOSS_PCT,
+    MAX_RISK_PER_TRADE_PCT,
+    SafetyViolationError,
+    assert_entry_side_allowed,
+    assert_market_config,
+    assert_paper_demo_mode,
+    assert_stop_before_liquidation,
+    estimate_isolated_liquidation_price,
+)
+
+
+@dataclass(frozen=True)
+class OrderIntent:
+    """Strictly minimal signal object emitted by an ML model — no sizing or broker access."""
+
+    symbol: str
+    market_type: str
+    side: str  # "long" or "short"
+    confidence: float
+    model_version_id: int | None = None
+
+
+@dataclass(frozen=True)
+class AccountState:
+    equity: float
+    balance: float
+    unrealized_pnl: float = 0.0
+    day_start_equity: float | None = None
+    has_open_position: bool = False
+    open_position_side: str | None = None
+
+
+@dataclass(frozen=True)
+class MarketSnapshot:
+    price: float
+    atr_14: float | None = None
+    min_qty: float = 0.0001
+    qty_step: float = 0.0001
+    min_notional: float = 5.0
+    maintenance_margin_rate: float = 0.004
+
+
+@dataclass(frozen=True)
+class RiskDecision:
+    approved: bool
+    reason: str
+    symbol: str
+    market_type: str
+    side: str
+    qty: float = 0.0
+    entry_price: float = 0.0
+    stop_loss: float = 0.0
+    liquidation_price: float | None = None
+    leverage: int = 1
+    margin_mode: str = "cash"
+    risk_amount: float = 0.0
+    kill_switch_tripped: bool = False
+    model_version_id: int | None = None
+
+
+def _floor_to_step(value: float, step: float) -> float:
+    if step <= 0:
+        return value
+    return math.floor((value + 1e-12) / step) * step
+
+
+def get_or_create_bot_state(
+    session: Session,
+    symbol: str,
+    market_type: str,
+    leverage: int | None = None,
+) -> BotState:
+    sym = symbol.upper().strip()
+    state = session.get(BotState, (sym, market_type))
+    if state is not None:
+        return state
+
+    if market_type == MARKET_TYPE_SPOT:
+        eff_lev = 1
+        eff_margin = "cash"
+    else:
+        eff_lev = leverage if leverage is not None else 2
+        eff_margin = "isolated"
+
+    assert_market_config(market_type, eff_lev, eff_margin, "one_way")
+    state = BotState(
+        symbol=sym,
+        market_type=market_type,
+        leverage=eff_lev,
+        margin_mode=eff_margin,
+        position_mode="one_way",
+        running=False,
+        kill_switch_triggered=False,
+    )
+    session.add(state)
+    session.commit()
+    session.refresh(state)
+    return state
+
+
+def trigger_kill_switch(session: Session, symbol: str, market_type: str, reason: str) -> BotState:
+    state = get_or_create_bot_state(session, symbol, market_type)
+    state.kill_switch_triggered = True
+    state.kill_switch_reason = reason
+    state.running = False
+    state.updated_at = datetime.now(timezone.utc)
+    session.commit()
+    session.refresh(state)
+    return state
+
+
+def reset_kill_switch(session: Session, symbol: str, market_type: str) -> BotState:
+    state = get_or_create_bot_state(session, symbol, market_type)
+    state.kill_switch_triggered = False
+    state.kill_switch_reason = None
+    state.updated_at = datetime.now(timezone.utc)
+    session.commit()
+    session.refresh(state)
+    return state
+
+
+class RiskEngine:
+    """Hard risk boundary that the ML model cannot bypass or override."""
+
+    def __init__(
+        self,
+        sl_atr_mult: float = 2.0,
+        fallback_sl_pct: float = 0.02,
+    ) -> None:
+        # Hardcoded immutable limits — cannot be raised via constructor or model input.
+        self._max_risk_per_trade_pct: float = MAX_RISK_PER_TRADE_PCT
+        self._max_daily_loss_pct: float = MAX_DAILY_LOSS_PCT
+        self._sl_atr_mult: float = sl_atr_mult
+        self._fallback_sl_pct: float = fallback_sl_pct
+
+    def evaluate(
+        self,
+        session: Session,
+        intent: OrderIntent,
+        account: AccountState,
+        market: MarketSnapshot,
+        now_utc: datetime | None = None,
+    ) -> RiskDecision:
+        assert_paper_demo_mode(get_settings().trading_mode)
+
+        sym = intent.symbol.upper().strip()
+        side = intent.side.lower().strip()
+        now = now_utc or datetime.now(timezone.utc)
+        today_str = now.strftime("%Y-%m-%d")
+
+        state = get_or_create_bot_state(session, sym, intent.market_type)
+
+        # 1. Enforce market/leverage/margin/position-mode/side locks.
+        try:
+            assert_market_config(
+                state.market_type, state.leverage, state.margin_mode, state.position_mode
+            )
+            assert_entry_side_allowed(state.market_type, side)
+        except SafetyViolationError as exc:
+            return RiskDecision(
+                approved=False,
+                reason=f"safety_violation: {exc}",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+
+        # 2. Persistent kill switch check.
+        if state.kill_switch_triggered:
+            return RiskDecision(
+                approved=False,
+                reason=f"kill_switch_active: {state.kill_switch_reason or 'triggered'}",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                kill_switch_tripped=True,
+                model_version_id=intent.model_version_id,
+            )
+
+        if account.equity <= 0 or market.price <= 0:
+            return RiskDecision(
+                approved=False,
+                reason="invalid_equity_or_price",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+
+        # 3. Track UTC day-start equity & enforce 3% daily loss limit (trips persistent kill switch).
+        if state.day_start_date != today_str or state.day_start_equity is None:
+            state.day_start_date = today_str
+            state.day_start_equity = (
+                account.day_start_equity
+                if account.day_start_equity is not None
+                else account.equity
+            )
+            session.commit()
+
+        day_ref = (
+            account.day_start_equity
+            if account.day_start_equity is not None
+            else state.day_start_equity
+        )
+        assert day_ref is not None and day_ref > 0
+        daily_return = (account.equity - day_ref) / day_ref
+        if daily_return <= -self._max_daily_loss_pct:
+            reason = (
+                f"daily_loss_limit_breached: daily_return={daily_return:.4%} "
+                f"<= -{self._max_daily_loss_pct:.2%}"
+            )
+            trigger_kill_switch(session, sym, state.market_type, reason)
+            return RiskDecision(
+                approved=False,
+                reason=reason,
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                kill_switch_tripped=True,
+                model_version_id=intent.model_version_id,
+            )
+
+        # 4. One-way mode: prevent duplicate pyramiding in same direction.
+        if account.has_open_position and account.open_position_side == side:
+            return RiskDecision(
+                approved=False,
+                reason="position_already_open_same_side",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+
+        # 5. Mandatory stop-loss placed strictly well before isolated liquidation price.
+        if market.atr_14 is not None and math.isfinite(market.atr_14) and market.atr_14 > 0:
+            sl_dist = market.atr_14 * self._sl_atr_mult
+        else:
+            sl_dist = market.price * self._fallback_sl_pct
+
+        liq_price: float | None = None
+        if state.market_type != MARKET_TYPE_SPOT:
+            liq_price = estimate_isolated_liquidation_price(
+                side=side,
+                entry_price=market.price,
+                leverage=state.leverage,
+                maintenance_margin_rate=market.maintenance_margin_rate,
+            )
+            # Clamp stop distance to at most 45% of distance to liquidation (well before liq).
+            max_safe_sl_dist = abs(market.price - liq_price) * 0.45
+            sl_dist = min(sl_dist, max_safe_sl_dist)
+
+        stop_loss = (market.price - sl_dist) if side == "long" else (market.price + sl_dist)
+        if state.market_type != MARKET_TYPE_SPOT:
+            assert_stop_before_liquidation(
+                side=side,
+                entry_price=market.price,
+                stop_loss=stop_loss,
+                leverage=state.leverage,
+                maintenance_margin_rate=market.maintenance_margin_rate,
+            )
+        elif stop_loss <= 0 or stop_loss >= market.price:
+            return RiskDecision(
+                approved=False,
+                reason="invalid_spot_stop_loss",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+
+        # 6. Strict 1% risk sizing — leverage NEVER increases dollar risk!
+        max_risk_dollars = account.equity * self._max_risk_per_trade_pct
+        raw_qty_by_risk = max_risk_dollars / abs(market.price - stop_loss)
+
+        # Buying power cap: never exceed equity * leverage * 0.98.
+        max_notional = account.equity * state.leverage * 0.98
+        qty = _floor_to_step(min(raw_qty_by_risk, max_notional / market.price), market.qty_step)
+
+        if qty < market.min_qty or (qty * market.price) < market.min_notional:
+            return RiskDecision(
+                approved=False,
+                reason="order_below_exchange_minimums",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=state.leverage,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+
+        actual_risk = qty * abs(market.price - stop_loss)
+        if actual_risk > max_risk_dollars + 1e-9:
+            raise SafetyViolationError(
+                f"Calculated trade risk {actual_risk:.4f} exceeded 1% cap {max_risk_dollars:.4f}."
+            )
+
+        return RiskDecision(
+            approved=True,
+            reason="approved",
+            symbol=sym,
+            market_type=state.market_type,
+            side=side,
+            qty=qty,
+            entry_price=market.price,
+            stop_loss=stop_loss,
+            liquidation_price=liq_price,
+            leverage=state.leverage,
+            margin_mode=state.margin_mode,
+            risk_amount=actual_risk,
+            kill_switch_tripped=False,
+            model_version_id=intent.model_version_id,
+        )

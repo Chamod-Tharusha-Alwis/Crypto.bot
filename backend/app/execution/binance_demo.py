@@ -1,0 +1,281 @@
+"""CCXT Binance Demo-only execution adapter (USDT-M futures default + optional spot).
+
+Hard safety guarantees:
+1. Calls `exchange.enable_demo_trading(True)` (never `set_sandbox_mode`).
+2. Removes unused COIN-M (`dapi*`) endpoints and asserts EVERY remaining URL targets
+   ONLY `demo-fapi.binance.com` or `demo-api.binance.com`.
+3. Enforces isolated margin, one-way mode, leverage <= 3x on futures; 1x long-only on spot.
+4. Places an exchange-side stop-loss strictly well before liquidation after every entry.
+5. FAIL-CLOSE: If exchange stop-loss placement fails or lacks an order ID, immediately
+   market-closes the open position and raises `StopLossPlacementFailedError`.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+import ccxt
+from sqlalchemy.orm import Session
+
+from app.config import get_settings
+from app.db.models import Trade
+from app.risk.engine import RiskDecision
+from app.safety import (
+    MARKET_TYPE_FUTURES,
+    MARKET_TYPE_SPOT,
+    SafetyViolationError,
+    assert_binance_demo_url,
+    assert_entry_side_allowed,
+    assert_market_config,
+    assert_paper_demo_mode,
+    assert_stop_before_liquidation,
+)
+
+
+class StopLossPlacementFailedError(RuntimeError):
+    """Raised when exchange stop-loss placement fails and fail-close position exit was triggered."""
+
+
+def build_binance_demo_client(
+    market_type: str = MARKET_TYPE_FUTURES,
+    api_key: str | None = None,
+    api_secret: str | None = None,
+) -> ccxt.Exchange:
+    """Create a CCXT Binance client locked exclusively to Binance Demo Trading."""
+    settings = get_settings()
+    assert_paper_demo_mode(settings.trading_mode)
+
+    key = api_key if api_key is not None else settings.binance_demo_api_key
+    secret = api_secret if api_secret is not None else settings.binance_demo_api_secret
+
+    cfg: dict[str, Any] = {
+        "apiKey": key,
+        "secret": secret,
+        "enableRateLimit": True,
+    }
+    if market_type == MARKET_TYPE_FUTURES:
+        exchange: ccxt.Exchange = ccxt.binanceusdm(cfg)
+    elif market_type == MARKET_TYPE_SPOT:
+        exchange = ccxt.binance(cfg)
+    else:
+        raise SafetyViolationError(
+            f"BinanceDemoExecutor only supports usdtm_futures or spot; got {market_type!r}"
+        )
+
+    # Required: CCXT enable_demo_trading(True), NOT set_sandbox_mode(True).
+    exchange.enable_demo_trading(True)
+
+    # Strip unused COIN-M delivery URLs so ONLY demo-fapi.binance.com & demo-api.binance.com exist.
+    api_urls = exchange.urls.get("api")
+    if not isinstance(api_urls, dict) or not api_urls:
+        raise SafetyViolationError("CCXT demo API URLs map missing after enable_demo_trading(True).")
+
+    cleaned_urls: dict[str, str] = {}
+    for k, v in api_urls.items():
+        if str(k).lower().startswith("dapi"):
+            continue
+        if not isinstance(v, str):
+            raise SafetyViolationError(f"Unexpected non-string CCXT URL entry {k!r}: {v!r}")
+        assert_binance_demo_url(v)
+        cleaned_urls[k] = v
+
+    if not cleaned_urls:
+        raise SafetyViolationError("No allowlisted Binance Demo URLs remain after validation.")
+    exchange.urls["api"] = cleaned_urls
+    return exchange
+
+
+def verify_exchange_demo_urls(exchange: Any) -> None:
+    """Re-verify every configured API URL on an exchange client before sending any order."""
+    api_urls = getattr(exchange, "urls", {}).get("api")
+    if not isinstance(api_urls, dict) or not api_urls:
+        raise SafetyViolationError("Exchange client missing verified demo urls['api'] map.")
+    for url in api_urls.values():
+        assert_binance_demo_url(str(url))
+
+
+def _ccxt_symbol(symbol: str, market_type: str) -> str:
+    sym = symbol.upper().strip()
+    if "/" in sym:
+        return sym
+    if sym.endswith("USDT"):
+        base = sym[:-4]
+        return f"{base}/USDT:USDT" if market_type == MARKET_TYPE_FUTURES else f"{base}/USDT"
+    return sym
+
+
+class BinanceDemoExecutor:
+    """Executes RiskEngine-approved orders on Binance Demo with fail-close exchange stop-loss."""
+
+    def __init__(self, market_type: str = MARKET_TYPE_FUTURES, exchange: Any | None = None) -> None:
+        assert_paper_demo_mode(get_settings().trading_mode)
+        self.market_type = market_type
+        self.exchange = exchange if exchange is not None else build_binance_demo_client(market_type)
+        verify_exchange_demo_urls(self.exchange)
+
+    def configure_futures_account(self, symbol: str, leverage: int) -> None:
+        """Enforce one-way mode, isolated margin, and leverage <= 3x on Binance USDT-M Demo."""
+        assert_market_config(MARKET_TYPE_FUTURES, leverage, "isolated", "one_way")
+        verify_exchange_demo_urls(self.exchange)
+        ccxt_sym = _ccxt_symbol(symbol, MARKET_TYPE_FUTURES)
+
+        # One-way position mode (hedged=False); Binance raises harmless error if already one-way.
+        try:
+            self.exchange.set_position_mode(False, ccxt_sym)
+        except Exception as exc:
+            if "No need to change position side" not in str(exc):
+                raise
+
+        try:
+            self.exchange.set_margin_mode("isolated", ccxt_sym)
+        except Exception as exc:
+            if "No need to change margin type" not in str(exc):
+                raise
+
+        self.exchange.set_leverage(leverage, ccxt_sym)
+
+    def execute(self, session: Session, decision: RiskDecision) -> Trade:
+        """Submit RiskDecision entry + mandatory exchange stop-loss; fail-close on SL failure."""
+        assert_paper_demo_mode(get_settings().trading_mode)
+        verify_exchange_demo_urls(self.exchange)
+
+        if not decision.approved:
+            raise SafetyViolationError(f"Refusing to execute unapproved RiskDecision: {decision.reason}")
+        if decision.market_type != self.market_type:
+            raise SafetyViolationError(
+                f"Executor market_type ({self.market_type}) != decision ({decision.market_type})."
+            )
+
+        assert_market_config(
+            decision.market_type, decision.leverage, decision.margin_mode, "one_way"
+        )
+        assert_entry_side_allowed(decision.market_type, decision.side)
+
+        if decision.stop_loss <= 0:
+            raise SafetyViolationError("Refusing to submit order without a valid stop-loss.")
+        if decision.market_type == MARKET_TYPE_FUTURES:
+            assert_stop_before_liquidation(
+                decision.side, decision.entry_price, decision.stop_loss, decision.leverage
+            )
+            self.configure_futures_account(decision.symbol, decision.leverage)
+
+        ccxt_sym = _ccxt_symbol(decision.symbol, decision.market_type)
+        entry_order_side = "buy" if decision.side == "long" else "sell"
+        close_order_side = "sell" if decision.side == "long" else "buy"
+
+        # 1. Place market entry order on Binance Demo.
+        entry_order = self.exchange.create_order(
+            symbol=ccxt_sym,
+            type="market",
+            side=entry_order_side,
+            amount=decision.qty,
+        )
+        filled_price = float(
+            entry_order.get("average") or entry_order.get("price") or decision.entry_price
+        )
+        filled_qty = float(entry_order.get("filled") or entry_order.get("amount") or decision.qty)
+        entry_order_id = str(entry_order.get("id") or "")
+
+        # Re-check SL vs actual fill price on futures.
+        liq_price = decision.liquidation_price
+        if decision.market_type == MARKET_TYPE_FUTURES:
+            liq_price = assert_stop_before_liquidation(
+                decision.side, filled_price, decision.stop_loss, decision.leverage
+            )
+
+        # 2. Immediately place exchange-side stop-loss order.
+        try:
+            if decision.market_type == MARKET_TYPE_FUTURES:
+                stop_order = self.exchange.create_order(
+                    symbol=ccxt_sym,
+                    type="STOP_MARKET",
+                    side=close_order_side,
+                    amount=filled_qty,
+                    price=None,
+                    params={
+                        "stopPrice": decision.stop_loss,
+                        "reduceOnly": True,
+                        "workingType": "MARK_PRICE",
+                    },
+                )
+            else:
+                # Spot: STOP_LOSS_LIMIT slightly below stopPrice for guaranteed fill.
+                limit_px = round(decision.stop_loss * 0.995, 2)
+                stop_order = self.exchange.create_order(
+                    symbol=ccxt_sym,
+                    type="STOP_LOSS_LIMIT",
+                    side="sell",
+                    amount=filled_qty,
+                    price=limit_px,
+                    params={"stopPrice": decision.stop_loss, "timeInForce": "GTC"},
+                )
+
+            stop_order_id = str(stop_order.get("id") or "")
+            if not stop_order_id:
+                raise RuntimeError("Exchange returned empty stop_order_id.")
+        except Exception as stop_exc:
+            # 3. FAIL-CLOSE: Stop-loss placement failed -> immediately close the position!
+            close_params = {"reduceOnly": True} if decision.market_type == MARKET_TYPE_FUTURES else {}
+            close_order = self.exchange.create_order(
+                symbol=ccxt_sym,
+                type="market",
+                side=close_order_side,
+                amount=filled_qty,
+                params=close_params,
+            )
+            exit_price = float(
+                close_order.get("average") or close_order.get("price") or filled_price
+            )
+            gross_pnl = (
+                (exit_price - filled_price) * filled_qty
+                if decision.side == "long"
+                else (filled_price - exit_price) * filled_qty
+            )
+            trade = Trade(
+                symbol=decision.symbol,
+                broker=f"binance_demo_{decision.market_type}",
+                market_type=decision.market_type,
+                leverage=decision.leverage,
+                margin_mode=decision.margin_mode,
+                broker_order_id=entry_order_id,
+                stop_order_id=None,
+                side=decision.side,
+                qty=filled_qty,
+                entry_price=filled_price,
+                exit_price=exit_price,
+                stop_loss=decision.stop_loss,
+                liquidation_price=liq_price,
+                pnl=gross_pnl,
+                status="closed",
+                reason="fail_close_stop_order_failed",
+                model_version_id=decision.model_version_id,
+                closed_at=datetime.now(timezone.utc),
+            )
+            session.add(trade)
+            session.commit()
+            raise StopLossPlacementFailedError(
+                f"Exchange stop-loss placement failed ({stop_exc}); position immediately closed."
+            ) from stop_exc
+
+        trade = Trade(
+            symbol=decision.symbol,
+            broker=f"binance_demo_{decision.market_type}",
+            market_type=decision.market_type,
+            leverage=decision.leverage,
+            margin_mode=decision.margin_mode,
+            broker_order_id=entry_order_id,
+            stop_order_id=stop_order_id,
+            side=decision.side,
+            qty=filled_qty,
+            entry_price=filled_price,
+            stop_loss=decision.stop_loss,
+            liquidation_price=liq_price,
+            status="open",
+            reason="risk_approved_demo_entry",
+            model_version_id=decision.model_version_id,
+        )
+        session.add(trade)
+        session.commit()
+        session.refresh(trade)
+        return trade

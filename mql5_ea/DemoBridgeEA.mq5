@@ -4,18 +4,18 @@
 //|  NEVER ALLOWS REAL-MONEY ACCOUNTS (ACCOUNT_TRADE_MODE_DEMO ONLY) |
 //+------------------------------------------------------------------+
 #property copyright "Algo Trading Platform (DEMO ONLY)"
-#property version   "1.00"
+#property version   "1.10"
 #property strict
 
 #include <Trade\Trade.mqh>
 
-input string InpBackendBaseUrl   = "http://127.0.0.1:8000"; // Must be whitelisted in MT5 Tools->Options->Expert Advisors
+input string InpBackendBaseUrl   = "http://127.0.0.1:8000"; // Whitelist in MT5 Tools->Options->Expert Advisors
 input string InpBridgeToken      = "";                      // Match MT5_EA_BRIDGE_TOKEN in .env (never commit)
-input string InpSymbol           = "XAUUSD";                // Gold symbol on broker
+input string InpSymbol           = "XAUUSD";                // Gold symbol on demo broker
 input ENUM_TIMEFRAMES InpTF      = PERIOD_H1;               // Primary timeframe
 input int    InpHistoryBars      = 500;                     // Closed bars to sync on startup
 input int    InpPollIntervalSec  = 5;                       // Timer poll interval (seconds)
-input int    InpBrokerUtcOffsetH = 0;                       // Optional manual override; 0 = auto via TimeCurrent()-TimeGMT()
+input int    InpBrokerUtcOffsetH = 0;                       // Optional override; 0 = auto via TimeCurrent()-TimeGMT()
 
 CTrade   g_trade;
 datetime g_lastUploadedBarTime = 0;
@@ -34,21 +34,14 @@ bool AssertDemoAccountOnly()
    return true;
 }
 
-//+------------------------------------------------------------------+
-//| Compute broker server offset relative to UTC (seconds)           |
-//+------------------------------------------------------------------+
 long BrokerOffsetSeconds()
 {
    if(InpBrokerUtcOffsetH != 0)
       return (long)InpBrokerUtcOffsetH * 3600;
    long diff = (long)(TimeCurrent() - TimeGMT());
-   // Round to nearest 15 minutes to avoid clock jitter.
    return (long)MathRound((double)diff / 900.0) * 900;
 }
 
-//+------------------------------------------------------------------+
-//| Format UTC timestamp as ISO-8601 string                          |
-//+------------------------------------------------------------------+
 string FormatIsoUtc(datetime utcTime)
 {
    MqlDateTime dt;
@@ -75,7 +68,7 @@ string TimeframeToApiString(ENUM_TIMEFRAMES tf)
 }
 
 //+------------------------------------------------------------------+
-//| HTTP helper using built-in MQL5 WebRequest (no DLLs needed)      |
+//| HTTP helper using built-in MQL5 WebRequest (zero DLLs)           |
 //+------------------------------------------------------------------+
 int SendBridgeRequest(string method, string path, string jsonBody, string &responseOut)
 {
@@ -100,12 +93,166 @@ int SendBridgeRequest(string method, string path, string jsonBody, string &respo
    if(statusCode == -1)
    {
       int err = GetLastError();
-      Print("DemoBridgeEA WebRequest failed err=", err, " path=", path,
-            " (Ensure ", InpBackendBaseUrl, " is allowed in MT5 Options -> Expert Advisors)");
+      Print("DemoBridgeEA WebRequest failed err=", err, " path=", path);
       return -1;
    }
    responseOut = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
    return statusCode;
+}
+
+//+------------------------------------------------------------------+
+//| Minimal JSON field extractors for single pending command object  |
+//+------------------------------------------------------------------+
+string ExtractJsonRaw(string json, string key)
+{
+   string needle = "\"" + key + "\":";
+   int pos = StringFind(json, needle);
+   if(pos < 0)
+      return "";
+   int start = pos + StringLen(needle);
+   while(start < StringLen(json) && StringGetCharacter(json, start) == ' ')
+      start++;
+   if(start >= StringLen(json))
+      return "";
+   if(StringGetCharacter(json, start) == '"')
+   {
+      int endQ = StringFind(json, "\"", start + 1);
+      if(endQ < 0) return "";
+      return StringSubstr(json, start + 1, endQ - start - 1);
+   }
+   int endPos = start;
+   while(endPos < StringLen(json))
+   {
+      ushort ch = StringGetCharacter(json, endPos);
+      if(ch == ',' || ch == '}' || ch == ']')
+         break;
+      endPos++;
+   }
+   return StringSubstr(json, start, endPos - start);
+}
+
+//+------------------------------------------------------------------+
+//| Report command execution result back to FastAPI                  |
+//+------------------------------------------------------------------+
+void ReportCommandResult(
+   long cmdId,
+   string statusStr,
+   string ticketStr,
+   double filledPrice,
+   bool stopConfirmed,
+   string errMsg
+)
+{
+   long tradeMode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   string payload = StringFormat(
+      "{\"account_trade_mode\":%I64d,\"status\":\"%s\",\"broker_ticket\":\"%s\","
+      "\"filled_price\":%.5f,\"stop_order_confirmed\":%s,\"error_message\":\"%s\"}",
+      tradeMode,
+      statusStr,
+      ticketStr,
+      filledPrice,
+      stopConfirmed ? "true" : "false",
+      errMsg
+   );
+   string resp = "";
+   SendBridgeRequest("POST", "/api/mt5-ea/commands/" + IntegerToString(cmdId) + "/result", payload, resp);
+}
+
+//+------------------------------------------------------------------+
+//| Poll & execute demo order with mandatory broker SL + fail-close  |
+//+------------------------------------------------------------------+
+void PollAndExecutePendingCommand()
+{
+   if(!AssertDemoAccountOnly())
+      return;
+
+   long tradeMode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   string path = StringFormat(
+      "/api/mt5-ea/commands/pending?account_trade_mode=%I64d&symbol=%s",
+      tradeMode, InpSymbol
+   );
+   string resp = "";
+   int code = SendBridgeRequest("GET", path, "", resp);
+   if(code != 200 || StringFind(resp, "\"id\":") < 0)
+      return;
+
+   // Extract first command object inside "commands":[{...}]
+   int objStart = StringFind(resp, "{", StringFind(resp, "\"commands\""));
+   int objEnd = StringFind(resp, "}", objStart);
+   if(objStart < 0 || objEnd < 0)
+      return;
+   string cmdObj = StringSubstr(resp, objStart, objEnd - objStart + 1);
+
+   long cmdId = StringToInteger(ExtractJsonRaw(cmdObj, "id"));
+   string action = ExtractJsonRaw(cmdObj, "action");
+   double qty = StringToDouble(ExtractJsonRaw(cmdObj, "qty"));
+   double sl = StringToDouble(ExtractJsonRaw(cmdObj, "stop_loss"));
+
+   if(cmdId <= 0 || qty <= 0.0 || sl <= 0.0)
+   {
+      if(cmdId > 0)
+         ReportCommandResult(cmdId, "failed", "", 0.0, false, "invalid_qty_or_missing_stop_loss");
+      return;
+   }
+
+   // Normalize volume to broker lot step.
+   double volStep = SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_STEP);
+   double volMin  = SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_MIN);
+   double volMax  = SymbolInfoDouble(InpSymbol, SYMBOL_VOLUME_MAX);
+   double lots = MathFloor(qty / volStep) * volStep;
+   lots = MathMax(volMin, MathMin(volMax, lots));
+
+   int digits = (int)SymbolInfoInteger(InpSymbol, SYMBOL_DIGITS);
+   double normSl = NormalizeDouble(sl, digits);
+
+   bool ok = false;
+   if(action == "open_long")
+      ok = g_trade.Buy(lots, InpSymbol, 0.0, normSl, 0.0, "demo_ea_long");
+   else if(action == "open_short")
+      ok = g_trade.Sell(lots, InpSymbol, 0.0, normSl, 0.0, "demo_ea_short");
+   else
+   {
+      ReportCommandResult(cmdId, "failed", "", 0.0, false, "unsupported_action");
+      return;
+   }
+
+   if(!ok)
+   {
+      ReportCommandResult(cmdId, "failed", "", 0.0, false, "order_send_failed_" + IntegerToString(g_trade.ResultRetcode()));
+      return;
+   }
+
+   string ticket = IntegerToString(g_trade.ResultOrder());
+   double fillPx = g_trade.ResultPrice();
+
+   // VERIFY broker-side stop-loss is attached on the open position; FAIL-CLOSE if missing!
+   bool slVerified = false;
+   if(PositionSelect(InpSymbol))
+   {
+      double activeSl = PositionGetDouble(POSITION_SL);
+      if(activeSl > 0.0)
+      {
+         slVerified = true;
+      }
+      else
+      {
+         // Attempt immediate PositionModify to attach SL; if that fails, FAIL-CLOSE immediately.
+         if(g_trade.PositionModify(InpSymbol, normSl, 0.0) && PositionSelect(InpSymbol))
+         {
+            slVerified = (PositionGetDouble(POSITION_SL) > 0.0);
+         }
+      }
+   }
+
+   if(!slVerified)
+   {
+      Print("SAFETY FAIL-CLOSE: Stop-loss not confirmed on ", InpSymbol, "; closing position immediately.");
+      g_trade.PositionClose(InpSymbol);
+      ReportCommandResult(cmdId, "closed_fail_safe", ticket, fillPx, false, "stop_loss_not_confirmed_fail_closed");
+      return;
+   }
+
+   ReportCommandResult(cmdId, "filled", ticket, fillPx, true, "");
 }
 
 //+------------------------------------------------------------------+
@@ -118,13 +265,9 @@ bool UploadClosedCandles(int barCount)
 
    MqlRates rates[];
    ArraySetAsSeries(rates, true);
-   // Start at shift=1 so the currently forming bar (shift=0) is NEVER uploaded.
    int copied = CopyRates(InpSymbol, InpTF, 1, barCount, rates);
    if(copied <= 0)
-   {
-      Print("DemoBridgeEA CopyRates returned ", copied, " err=", GetLastError());
       return false;
-   }
 
    long offsetSec = BrokerOffsetSeconds();
    long tradeMode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
@@ -132,7 +275,6 @@ bool UploadClosedCandles(int barCount)
    string tfStr = TimeframeToApiString(InpTF);
 
    string items = "";
-   // Iterate oldest -> newest (copied-1 down to 0)
    for(int i = copied - 1; i >= 0; i--)
    {
       datetime utcOpen = (datetime)((long)rates[i].time - offsetSec);
@@ -160,16 +302,11 @@ bool UploadClosedCandles(int barCount)
    if(code == 200)
    {
       g_lastUploadedBarTime = rates[0].time;
-      Print("DemoBridgeEA uploaded ", copied, " closed bars for ", InpSymbol, " ", tfStr);
       return true;
    }
-   Print("DemoBridgeEA upload failed HTTP=", code, " body=", resp);
    return false;
 }
 
-//+------------------------------------------------------------------+
-//| Expert initialization function                                   |
-//+------------------------------------------------------------------+
 int OnInit()
 {
    if(!AssertDemoAccountOnly())
@@ -202,11 +339,11 @@ void OnTimer()
       return;
    }
 
-   // Sync newly closed bar whenever a new bar forms.
    datetime latestClosedBar = iTime(InpSymbol, InpTF, 1);
    if(latestClosedBar > 0 && latestClosedBar != g_lastUploadedBarTime)
    {
       UploadClosedCandles(5);
    }
+   PollAndExecutePendingCommand();
 }
 //+------------------------------------------------------------------+
