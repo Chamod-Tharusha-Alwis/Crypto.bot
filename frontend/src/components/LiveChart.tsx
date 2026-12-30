@@ -8,6 +8,7 @@ import {
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
+  type LogicalRange,
   type UTCTimestamp,
   createChart,
 } from "lightweight-charts";
@@ -18,7 +19,7 @@ import {
   fetchLiveCandles,
   fetchLiveTicker,
 } from "../api";
-import { normalizeCandles, selectIncrementalCandles } from "./chartUtils";
+import { mergeCandles, normalizeCandles, selectIncrementalCandles } from "./chartUtils";
 
 interface LiveChartProps {
   symbol: string;
@@ -31,6 +32,10 @@ interface LiveChartProps {
 
 type FeedStatus = "LIVE WS" | "POLL 2s" | "STALE";
 
+const INITIAL_CANDLE_LIMIT = 1000;
+const PAGINATION_CHUNK_LIMIT = 1000;
+const INCREMENTAL_POLL_LIMIT = 20;
+const LEFT_SCROLL_TRIGGER_BARS = 25;
 const STALE_THRESHOLD_MS = 15_000;
 const TICKER_POLL_MS = 1800;
 const CANDLE_RESYNC_MS = 8000;
@@ -82,6 +87,9 @@ export function LiveChart({
   const [secondsToClose, setSecondsToClose] = useState<number | null>(null);
   const [feedStatus, setFeedStatus] = useState<FeedStatus>("POLL 2s");
   const [dataSource, setDataSource] = useState<string>("");
+  const [loadedCount, setLoadedCount] = useState<number>(0);
+  const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [hasMoreHistory, setHasMoreHistory] = useState<boolean>(true);
   const [chartError, setChartError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -95,11 +103,16 @@ export function LiveChart({
 
   const barsRef = useRef<LiveCandleBar[]>([]);
   const loadedKeyRef = useRef<string>("");
+  const didFitForKeyRef = useRef<string>("");
   const lastBarTimeRef = useRef<number | null>(null);
   const ema20LastTimeRef = useRef<number | null>(null);
   const ema50LastTimeRef = useRef<number | null>(null);
   const candleReqSeqRef = useRef<number>(0);
   const tickerReqSeqRef = useRef<number>(0);
+  const olderReqSeqRef = useRef<number>(0);
+  const loadingOlderRef = useRef<boolean>(false);
+  const hasMoreHistoryRef = useRef<boolean>(true);
+  const loadOlderCallbackRef = useRef<() => void>(() => {});
   const lastTickAtRef = useRef<number | null>(null);
   const lastWsTickAtRef = useRef<number>(0);
   const wsConnectedRef = useRef<boolean>(false);
@@ -194,6 +207,42 @@ export function LiveChart({
     }
     return list;
   }, [activePositions, topPickSymbols]);
+
+  // Helper: push complete sorted candle + volume + EMA 20/50 dataset to series
+  const renderFullSeries = (bars: LiveCandleBar[]) => {
+    const cSeries = candleSeriesRef.current;
+    const vSeries = volumeSeriesRef.current;
+    const e20 = ema20SeriesRef.current;
+    const e50 = ema50SeriesRef.current;
+    if (!cSeries || !vSeries || !e20 || !e50) return;
+
+    cSeries.setData(
+      bars.map((b) => ({
+        time: b.time as UTCTimestamp,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+      }))
+    );
+    vSeries.setData(
+      bars.map((b) => ({
+        time: b.time as UTCTimestamp,
+        value: b.volume,
+        color: b.close >= b.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
+      }))
+    );
+    const ema20Vals = computeEma(bars, 20);
+    const ema50Vals = computeEma(bars, 50);
+    e20.setData(ema20Vals);
+    e50.setData(ema50Vals);
+
+    barsRef.current = bars;
+    lastBarTimeRef.current = bars.length ? bars[bars.length - 1].time : null;
+    ema20LastTimeRef.current = ema20Vals.length ? Number(ema20Vals[ema20Vals.length - 1].time) : null;
+    ema50LastTimeRef.current = ema50Vals.length ? Number(ema50Vals[ema50Vals.length - 1].time) : null;
+    setLoadedCount(bars.length);
+  };
 
   // Helper: create or update the dedicated dynamic MARKET PRICE horizontal price line
   const upsertMarketPriceLine = (price: number) => {
@@ -340,6 +389,20 @@ export function LiveChart({
     ema20SeriesRef.current = ema20;
     ema50SeriesRef.current = ema50;
 
+    // Trigger backward historical pagination when user scrolls or zooms near left edge
+    const onLogicalRangeChange = (range: LogicalRange | null) => {
+      if (
+        range !== null &&
+        range.from < LEFT_SCROLL_TRIGGER_BARS &&
+        !loadingOlderRef.current &&
+        hasMoreHistoryRef.current &&
+        barsRef.current.length > 0
+      ) {
+        loadOlderCallbackRef.current();
+      }
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onLogicalRangeChange);
+
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       if (rect && rect.width > 0) {
@@ -349,6 +412,7 @@ export function LiveChart({
     ro.observe(el);
 
     return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onLogicalRangeChange);
       ro.disconnect();
       positionPriceLinesRef.current = [];
       marketPriceLineRef.current = null;
@@ -431,24 +495,31 @@ export function LiveChart({
     positionPriceLinesRef.current = lines;
   }, [activePosForSymbol]);
 
-  // 4. Candles sync + Real-Time Demo WebSocket & 1.8s Ticker Fallback + Staleness Watchdog
+  // 4. Candles sync (1000-bar initial + left-scroll endTime pagination) + Real-Time Demo WS & 1.8s Ticker Fallback
   useEffect(() => {
     let cancelled = false;
     const key = `${symbol}:${marketType}:${timeframe}`;
     let candleAbort: AbortController | null = null;
+    let olderAbort: AbortController | null = null;
     let tickerAbort: AbortController | null = null;
     let ws: WebSocket | null = null;
 
     // Reset state cleanly on symbol/marketType/timeframe change
     loadedKeyRef.current = "";
+    didFitForKeyRef.current = "";
     lastBarTimeRef.current = null;
     ema20LastTimeRef.current = null;
     ema50LastTimeRef.current = null;
     barsRef.current = [];
+    loadingOlderRef.current = false;
+    hasMoreHistoryRef.current = true;
     lastTickAtRef.current = null;
     lastWsTickAtRef.current = 0;
     wsConnectedRef.current = false;
     candleCloseMsRef.current = null;
+    setLoadedCount(0);
+    setLoadingOlder(false);
+    setHasMoreHistory(true);
     setFeedStatus("POLL 2s");
 
     if (marketPriceLineRef.current && candleSeriesRef.current) {
@@ -460,6 +531,82 @@ export function LiveChart({
       marketPriceLineRef.current = null;
     }
 
+    // Left-scroll historical pagination (endTime = oldestBarSec * 1000 - 1)
+    const loadOlderCandles = async () => {
+      if (cancelled || loadingOlderRef.current || !hasMoreHistoryRef.current) return;
+      if (loadedKeyRef.current !== key || barsRef.current.length === 0) return;
+
+      const oldestSec = barsRef.current[0].time;
+      const endTimeMs = oldestSec * 1000 - 1;
+      if (!Number.isFinite(endTimeMs) || endTimeMs <= 0) {
+        hasMoreHistoryRef.current = false;
+        setHasMoreHistory(false);
+        return;
+      }
+
+      loadingOlderRef.current = true;
+      setLoadingOlder(true);
+      olderAbort?.abort();
+      const controller = new AbortController();
+      olderAbort = controller;
+      const reqId = ++olderReqSeqRef.current;
+
+      try {
+        const res = await fetchLiveCandles(
+          symbol,
+          marketType,
+          timeframe,
+          PAGINATION_CHUNK_LIMIT,
+          controller.signal,
+          endTimeMs
+        );
+        if (cancelled || reqId !== olderReqSeqRef.current || loadedKeyRef.current !== key) return;
+
+        const olderRaw = normalizeCandles(res.candles).filter((b) => b.time < oldestSec);
+        if (olderRaw.length === 0) {
+          hasMoreHistoryRef.current = false;
+          setHasMoreHistory(false);
+          return;
+        }
+
+        const prevLen = barsRef.current.length;
+        const prevRange = chartRef.current?.timeScale().getVisibleLogicalRange() ?? null;
+        // Merge older bars underneath current bars so live forming ticks always win on overlap
+        const merged = mergeCandles(olderRaw, barsRef.current);
+        const addedCount = merged.length - prevLen;
+
+        if (addedCount <= 0) {
+          hasMoreHistoryRef.current = false;
+          setHasMoreHistory(false);
+          return;
+        }
+
+        // Re-render candles, volume, and EMA 20/50 across ALL loaded candles without resetting zoom!
+        renderFullSeries(merged);
+        if (prevRange !== null) {
+          chartRef.current?.timeScale().setVisibleLogicalRange({
+            from: prevRange.from + addedCount,
+            to: prevRange.to + addedCount,
+          });
+        }
+
+        const more = res.has_more !== false && olderRaw.length >= 20;
+        hasMoreHistoryRef.current = more;
+        setHasMoreHistory(more);
+      } catch (e) {
+        if (cancelled || reqId !== olderReqSeqRef.current) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+      } finally {
+        if (!cancelled && reqId === olderReqSeqRef.current) {
+          loadingOlderRef.current = false;
+          setLoadingOlder(false);
+        }
+      }
+    };
+    loadOlderCallbackRef.current = () => {
+      void loadOlderCandles();
+    };
+
     const syncCandles = async (isInitial: boolean) => {
       if (!isInitial && document.hidden) return;
       if (candleAbort) candleAbort.abort();
@@ -467,8 +614,10 @@ export function LiveChart({
       candleAbort = controller;
       const reqId = ++candleReqSeqRef.current;
 
+      const reqLimit = isInitial || loadedKeyRef.current !== key ? INITIAL_CANDLE_LIMIT : INCREMENTAL_POLL_LIMIT;
+
       try {
-        const res = await fetchLiveCandles(symbol, marketType, timeframe, 200, controller.signal);
+        const res = await fetchLiveCandles(symbol, marketType, timeframe, reqLimit, controller.signal);
         if (cancelled || reqId !== candleReqSeqRef.current) return;
 
         setChartError(null);
@@ -479,37 +628,33 @@ export function LiveChart({
         }
         setSecondsToClose(res.seconds_to_close);
 
-        const bars = normalizeCandles(res.candles);
+        const incoming = normalizeCandles(res.candles);
         const cSeries = candleSeriesRef.current;
         const vSeries = volumeSeriesRef.current;
         const e20 = ema20SeriesRef.current;
         const e50 = ema50SeriesRef.current;
         if (!cSeries || !vSeries || !e20 || !e50) return;
 
-        if (!bars.length) {
-          barsRef.current = [];
-          lastBarTimeRef.current = null;
-          ema20LastTimeRef.current = null;
-          ema50LastTimeRef.current = null;
-          loadedKeyRef.current = key;
-          cSeries.setData([]);
-          vSeries.setData([]);
-          e20.setData([]);
-          e50.setData([]);
-          setLastPrice(0);
-          setFeedStatus("STALE");
+        if (!incoming.length) {
+          if (isInitial || loadedKeyRef.current !== key) {
+            renderFullSeries([]);
+            loadedKeyRef.current = key;
+            hasMoreHistoryRef.current = false;
+            setHasMoreHistory(false);
+            setLastPrice(0);
+            setFeedStatus("STALE");
+          }
           return;
         }
 
-        const latest = bars[bars.length - 1];
-        const prev = bars.length > 1 ? bars[bars.length - 2] : latest;
         const prevLastTime = lastBarTimeRef.current;
 
+        // Incremental live update (preserves ALL older paginated history & NEVER calls fitContent!)
         if (!isInitial && loadedKeyRef.current === key && prevLastTime !== null) {
-          if (latest.time < prevLastTime) return;
-          const updates = selectIncrementalCandles(bars, prevLastTime);
+          const updates = selectIncrementalCandles(incoming, prevLastTime);
           if (!updates.length) return;
 
+          const merged = mergeCandles(barsRef.current, updates);
           for (const b of updates) {
             const ts = b.time as UTCTimestamp;
             cSeries.update({
@@ -526,7 +671,11 @@ export function LiveChart({
             });
             lastBarTimeRef.current = b.time;
           }
-          barsRef.current = bars;
+          barsRef.current = merged;
+          setLoadedCount(merged.length);
+
+          const latest = merged[merged.length - 1];
+          const prev = merged.length > 1 ? merged[merged.length - 2] : latest;
 
           // Only push candle close to price line if no fresher WS tick arrived in the last 2s
           if (Date.now() - lastWsTickAtRef.current > 2000) {
@@ -540,7 +689,8 @@ export function LiveChart({
             );
           }
 
-          const ema20Vals = computeEma(bars, 20);
+          // Recompute EMA 20/50 across ALL loaded candles and push only monotonic trailing updates
+          const ema20Vals = computeEma(merged, 20);
           if (ema20Vals.length) {
             if (ema20LastTimeRef.current === null) {
               e20.setData(ema20Vals);
@@ -556,7 +706,7 @@ export function LiveChart({
             }
           }
 
-          const ema50Vals = computeEma(bars, 50);
+          const ema50Vals = computeEma(merged, 50);
           if (ema50Vals.length) {
             if (ema50LastTimeRef.current === null) {
               e50.setData(ema50Vals);
@@ -572,34 +722,15 @@ export function LiveChart({
             }
           }
         } else {
-          // Full setData reload on initial mount or symbol/timeframe switch
-          cSeries.setData(
-            bars.map((b) => ({
-              time: b.time as UTCTimestamp,
-              open: b.open,
-              high: b.high,
-              low: b.low,
-              close: b.close,
-            }))
-          );
-          vSeries.setData(
-            bars.map((b) => ({
-              time: b.time as UTCTimestamp,
-              value: b.volume,
-              color: b.close >= b.open ? "rgba(16, 185, 129, 0.35)" : "rgba(244, 63, 94, 0.35)",
-            }))
-          );
-          const ema20Vals = computeEma(bars, 20);
-          const ema50Vals = computeEma(bars, 50);
-          e20.setData(ema20Vals);
-          e50.setData(ema50Vals);
-
-          barsRef.current = bars;
-          lastBarTimeRef.current = latest.time;
-          ema20LastTimeRef.current = ema20Vals.length ? Number(ema20Vals[ema20Vals.length - 1].time) : null;
-          ema50LastTimeRef.current = ema50Vals.length ? Number(ema50Vals[ema50Vals.length - 1].time) : null;
+          // Initial 1000-candle full load on mount or symbol/timeframe switch
+          renderFullSeries(incoming);
           loadedKeyRef.current = key;
+          const more = res.has_more !== false;
+          hasMoreHistoryRef.current = more;
+          setHasMoreHistory(more);
 
+          const latest = incoming[incoming.length - 1];
+          const prev = incoming.length > 1 ? incoming[incoming.length - 2] : latest;
           const fallbackChg = prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0;
           applyLiveTick(
             latest.close,
@@ -608,7 +739,12 @@ export function LiveChart({
             Boolean(res.stale),
             res.source
           );
-          chartRef.current?.timeScale().fitContent();
+
+          // Call fitContent() ONLY ONCE per symbol/timeframe change so live updates never reset zoom
+          if (didFitForKeyRef.current !== key) {
+            didFitForKeyRef.current = key;
+            chartRef.current?.timeScale().fitContent();
+          }
         }
       } catch (e) {
         if (cancelled || reqId !== candleReqSeqRef.current) return;
@@ -619,7 +755,6 @@ export function LiveChart({
 
     const pollTicker = async (force = false) => {
       if (!force && document.hidden) return;
-      // Skip REST polling when Demo WS is actively streaming fresh ticks
       if (!force && wsConnectedRef.current && Date.now() - lastWsTickAtRef.current < 5000) return;
 
       if (tickerAbort) tickerAbort.abort();
@@ -691,7 +826,7 @@ export function LiveChart({
       }
     }
 
-    // Initial load: fetch candles + immediate ticker sync
+    // Initial 1000-bar load + immediate ticker sync
     void syncCandles(true).then(() => {
       if (!cancelled) void pollTicker(true);
     });
@@ -723,7 +858,9 @@ export function LiveChart({
     return () => {
       cancelled = true;
       candleAbort?.abort();
+      olderAbort?.abort();
       tickerAbort?.abort();
+      loadOlderCallbackRef.current = () => {};
       if (ws) {
         try {
           ws.onopen = null;
@@ -854,8 +991,13 @@ export function LiveChart({
             </button>
           );
         })}
-        <span className="position-overlay-badge">
-          Line: <strong style={{ color: "#c084fc" }}>MARKET</strong>
+        <span className="position-overlay-badge tabular">
+          {loadingOlder
+            ? `Loading older… (${loadedCount.toLocaleString()} bars)`
+            : hasMoreHistory
+            ? `${loadedCount.toLocaleString()} bars (scroll left for more)`
+            : `Full history (${loadedCount.toLocaleString()} bars)`}{" "}
+          · <strong style={{ color: "#c084fc" }}>MARKET</strong>
           {activePosForSymbol
             ? ` · Entry / SL / ${activePosForSymbol.take_profit ? "TP / " : ""}Liq`
             : ""}

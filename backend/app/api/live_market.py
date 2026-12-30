@@ -473,15 +473,43 @@ def fetch_live_ticker(
     }
 
 
+def _parse_binance_kline_rows(
+    rows: list[Any], now_ms: int
+) -> tuple[dict[int, dict[str, Any]], datetime | None, int | None]:
+    parsed: dict[int, dict[str, Any]] = {}
+    candle_close_utc: datetime | None = None
+    seconds_to_close: int | None = None
+    for k in rows or []:
+        open_ms = int(k[0])
+        close_ms = int(k[6])
+        ot = open_ms // 1000
+        is_closed = close_ms <= now_ms
+        parsed[ot] = {
+            "time": ot,
+            "open": float(k[1]),
+            "high": float(k[2]),
+            "low": float(k[3]),
+            "close": float(k[4]),
+            "volume": float(k[5]),
+            "is_closed": is_closed,
+        }
+        if not is_closed:
+            candle_close_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
+            seconds_to_close = max(0, int((close_ms - now_ms) / 1000))
+    return parsed, candle_close_utc, seconds_to_close
+
+
 def fetch_live_candles_with_forming(
     session: Session,
     symbol: str,
     market_type: str = MARKET_TYPE_FUTURES,
     timeframe: str = "1h",
-    limit: int = 200,
+    limit: int = 1000,
+    end_time_ms: int | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Return recent closed candles PLUS the live in-progress forming candle from Binance Demo.
+    """Return recent closed candles PLUS the live in-progress forming candle from Binance Demo,
+    supporting >=1000-bar initial loads and backward pagination via `end_time_ms` (`endTime`).
 
     Aligned to the exact same demo price source as /api/market/ticker/live; flags source & staleness
     and never silently mixes stale or differently-scaled DB bars with live demo klines.
@@ -492,16 +520,30 @@ def fetch_live_candles_with_forming(
     tf = timeframe.lower().strip()
     if tf not in ALLOWED_CHART_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe={tf!r}. Allowed: {sorted(ALLOWED_CHART_TIMEFRAMES)}")
-    lim = max(20, min(int(limit), 500))
+    lim = max(20, min(int(limit), 1500))
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
     step_sec = TIMEFRAME_SECONDS[tf]
 
+    # Normalize end_time_ms if caller supplied UTC seconds (< 1e12)
+    eff_end_ms: int | None = None
+    if end_time_ms is not None:
+        eff_end_ms = int(end_time_ms) * 1000 if int(end_time_ms) < 1_000_000_000_000 else int(end_time_ms)
+
+    # Read DB candles (used for MT5 Demo or fallback when Binance Demo REST is unreachable)
     db_by_ts: dict[int, dict[str, Any]] = {}
+    db_has_older = False
     db_df = load_candles_df(session, sym, market_type, tf)
     if not db_df.empty:
-        tail = db_df.tail(lim)
-        for row in tail.itertuples(index=False):
+        if eff_end_ms is not None:
+            end_dt = datetime.fromtimestamp(eff_end_ms / 1000.0, tz=timezone.utc)
+            filtered_db = db_df[db_df["open_time"] <= end_dt]
+            db_has_older = len(filtered_db) > lim
+            slice_df = filtered_db.tail(lim)
+        else:
+            db_has_older = len(db_df) > lim
+            slice_df = db_df.tail(lim)
+        for row in slice_df.itertuples(index=False):
             ot = int(row.open_time.timestamp())
             db_by_ts[ot] = {
                 "time": ot,
@@ -519,6 +561,7 @@ def fetch_live_candles_with_forming(
     source = "db_fallback"
     stale = True
     price_scale_mismatch = False
+    has_more = db_has_older
 
     if market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT):
         url = (
@@ -528,78 +571,62 @@ def fetch_live_candles_with_forming(
         )
         expected_source = "demo_fapi" if market_type == MARKET_TYPE_FUTURES else "demo_spot"
         assert_binance_demo_url(url)
-
-        # Decide whether DB history is sparse or stale (> 2 bars behind now)
-        latest_db_ts = max(db_by_ts.keys()) if db_by_ts else 0
-        db_is_stale_or_sparse = (
-            len(db_by_ts) < min(lim, 60)
-            or (int(now.timestamp()) - latest_db_ts) > (step_sec * 3)
-        )
-        fetch_limit = lim if db_is_stale_or_sparse else 5
+        exchange_max_per_req = 1500 if market_type == MARKET_TYPE_FUTURES else 1000
 
         owns = client is None
-        http = client or httpx.Client(timeout=10.0)
+        http = client or httpx.Client(timeout=12.0)
         try:
-            resp = http.get(url, params={"symbol": sym, "interval": tf, "limit": fetch_limit})
-            resp.raise_for_status()
-            rows = resp.json()
+            # Paginate backward across Binance Demo chunks if lim exceeds single-request cap (e.g. Spot >1000)
             live_by_ts: dict[int, dict[str, Any]] = {}
-            for k in rows:
-                open_ms = int(k[0])
-                close_ms = int(k[6])
-                ot = open_ms // 1000
-                is_closed = close_ms <= now_ms
-                live_by_ts[ot] = {
-                    "time": ot,
-                    "open": float(k[1]),
-                    "high": float(k[2]),
-                    "low": float(k[3]),
-                    "close": float(k[4]),
-                    "volume": float(k[5]),
-                    "is_closed": is_closed,
-                }
-                if not is_closed:
-                    candle_close_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
-                    seconds_to_close = max(0, int((close_ms - now_ms) / 1000))
+            cursor_end_ms = eff_end_ms
+            remaining = lim
+            last_batch_len = 0
+            last_batch_req = 0
+
+            for _page in range(3):
+                if remaining <= 0:
+                    break
+                req_lim = min(remaining, exchange_max_per_req)
+                params: dict[str, Any] = {"symbol": sym, "interval": tf, "limit": req_lim}
+                if cursor_end_ms is not None:
+                    params["endTime"] = cursor_end_ms
+                resp = http.get(url, params=params)
+                resp.raise_for_status()
+                rows = resp.json()
+                last_batch_req = req_lim
+                last_batch_len = len(rows) if isinstance(rows, list) else 0
+                if not rows:
+                    break
+                page_map, c_close, s_close = _parse_binance_kline_rows(rows, now_ms)
+                if c_close is not None and candle_close_utc is None:
+                    candle_close_utc = c_close
+                    seconds_to_close = s_close
+                live_by_ts.update(page_map)
+                remaining = lim - len(live_by_ts)
+                if last_batch_len < req_lim:
+                    break
+                oldest_open_ms = int(rows[0][0])
+                cursor_end_ms = oldest_open_ms - 1
 
             if live_by_ts:
                 source = expected_source
                 stale = False
-                # Detect price-scale mismatch between stored DB candles and live demo klines
-                if db_by_ts and fetch_limit < lim:
+                # Detect if DB had a mismatched price scale vs live Binance Demo
+                if db_by_ts:
+                    latest_db_ts = max(db_by_ts.keys())
                     db_ref = db_by_ts[latest_db_ts]["close"]
-                    live_oldest = live_by_ts[min(live_by_ts.keys())]["close"]
-                    if live_oldest > 0 and abs(db_ref - live_oldest) / live_oldest > 0.15:
+                    live_ref = live_by_ts[max(live_by_ts.keys())]["close"]
+                    if live_ref > 0 and abs(db_ref - live_ref) / live_ref > 0.15:
                         price_scale_mismatch = True
-                        # Re-fetch full clean series from live demo source so scales are never mixed!
-                        r_full = http.get(url, params={"symbol": sym, "interval": tf, "limit": lim})
-                        r_full.raise_for_status()
-                        live_by_ts = {}
-                        for k in r_full.json():
-                            open_ms = int(k[0])
-                            close_ms = int(k[6])
-                            ot = open_ms // 1000
-                            is_closed = close_ms <= now_ms
-                            live_by_ts[ot] = {
-                                "time": ot,
-                                "open": float(k[1]),
-                                "high": float(k[2]),
-                                "low": float(k[3]),
-                                "close": float(k[4]),
-                                "volume": float(k[5]),
-                                "is_closed": is_closed,
-                            }
-                            if not is_closed:
-                                candle_close_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
-                                seconds_to_close = max(0, int((close_ms - now_ms) / 1000))
-                        candles_by_ts = dict(live_by_ts)
-                    else:
-                        candles_by_ts.update(live_by_ts)
-                elif db_is_stale_or_sparse:
-                    # Prefer pure live demo series when DB was stale/sparse to guarantee single scale
-                    candles_by_ts = dict(live_by_ts)
-                else:
-                    candles_by_ts.update(live_by_ts)
+                # Always use the pure live demo series when fetched so scales & pagination stay 100% consistent
+                candles_by_ts = dict(live_by_ts)
+                has_more = last_batch_len >= last_batch_req and last_batch_req > 0
+            elif eff_end_ms is not None:
+                # Exchange explicitly returned 0 older candles before endTime -> reached start of history!
+                source = expected_source
+                stale = False
+                candles_by_ts = {}
+                has_more = False
         except Exception:
             pass
         finally:
@@ -611,7 +638,7 @@ def fetch_live_candles_with_forming(
     if source == "db_fallback" and ordered:
         last_close_ts = ordered[-1]["time"] + step_sec
         stale = (int(now.timestamp()) - last_close_ts) > _TICKER_STALE_SECONDS
-    if seconds_to_close is None and ordered:
+    if seconds_to_close is None and ordered and eff_end_ms is None:
         next_close = ((int(now.timestamp()) // step_sec) + 1) * step_sec
         candle_close_utc = datetime.fromtimestamp(next_close, tz=timezone.utc)
         seconds_to_close = max(0, next_close - int(now.timestamp()))
@@ -621,6 +648,10 @@ def fetch_live_candles_with_forming(
         "market_type": market_type,
         "timeframe": tf,
         "candles": ordered,
+        "count": len(ordered),
+        "has_more": has_more,
+        "oldest_time": ordered[0]["time"] if ordered else None,
+        "newest_time": ordered[-1]["time"] if ordered else None,
         "last_price": last_price,
         "source": source,
         "stale": stale,

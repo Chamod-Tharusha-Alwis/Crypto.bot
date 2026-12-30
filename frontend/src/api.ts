@@ -325,6 +325,10 @@ export interface LiveCandlesResponse {
   market_type: string;
   timeframe: string;
   candles: LiveCandleBar[];
+  count?: number;
+  has_more?: boolean;
+  oldest_time?: number | null;
+  newest_time?: number | null;
   last_price: number;
   source: "demo_fapi" | "demo_spot" | "db_fallback";
   stale: boolean;
@@ -624,8 +628,9 @@ export function fetchLiveCandles(
   symbol: string,
   marketType = "usdtm_futures",
   timeframe: "15m" | "30m" | "1h" | "4h" = "30m",
-  limit = 200,
-  signal?: AbortSignal
+  limit = 1000,
+  signal?: AbortSignal,
+  endTimeMs?: number
 ): Promise<LiveCandlesResponse> {
   const params = new URLSearchParams({
     symbol,
@@ -633,6 +638,9 @@ export function fetchLiveCandles(
     timeframe,
     limit: String(limit),
   });
+  if (endTimeMs !== undefined && Number.isFinite(endTimeMs) && endTimeMs > 0) {
+    params.set("endTime", String(Math.floor(endTimeMs)));
+  }
   return apiRequest<LiveCandlesResponse>(`/api/market/candles/live?${params.toString()}`, {
     signal,
   });

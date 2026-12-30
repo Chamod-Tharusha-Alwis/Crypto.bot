@@ -724,13 +724,19 @@ def build_dashboard_router(
         symbol: str = Query(default="BTCUSDT", min_length=3, max_length=24),
         market_type: str = Query(default=MARKET_TYPE_FUTURES),
         timeframe: str = Query(default="1h"),
-        limit: int = Query(default=200, ge=20, le=500),
+        limit: int = Query(default=1000, ge=20, le=1500),
+        end_time: int | None = Query(default=None, alias="endTime", ge=1),
         db: Session = Depends(db_dep),
     ) -> dict[str, object]:
-        """Closed PostgreSQL candles + live forming candle from Binance Demo (never written to DB)."""
+        """Closed candles + live forming candle from Binance Demo, with endTime pagination (never written to DB)."""
         try:
             return fetch_live_candles_with_forming(
-                db, symbol=symbol, market_type=market_type, timeframe=timeframe, limit=limit
+                db,
+                symbol=symbol,
+                market_type=market_type,
+                timeframe=timeframe,
+                limit=limit,
+                end_time_ms=end_time,
             )
         except (ValueError, SafetyViolationError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

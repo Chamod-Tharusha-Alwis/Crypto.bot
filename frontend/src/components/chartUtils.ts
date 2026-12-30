@@ -64,3 +64,18 @@ export function selectIncrementalCandles(
   if (latest.time < lastTime) return [];
   return sortedBars.filter((b) => b.time >= lastTime);
 }
+
+/** Merge two candle arrays, deduplicating by UTC second (second array wins on collision) and sorting ascending. */
+export function mergeCandles(
+  baseBars: LiveCandleBar[],
+  overrideBars: LiveCandleBar[]
+): LiveCandleBar[] {
+  const byTime = new Map<number, LiveCandleBar>();
+  for (const b of normalizeCandles(baseBars)) {
+    byTime.set(b.time, b);
+  }
+  for (const b of normalizeCandles(overrideBars)) {
+    byTime.set(b.time, b);
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
