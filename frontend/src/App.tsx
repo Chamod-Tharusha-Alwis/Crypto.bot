@@ -27,9 +27,10 @@ import {
   triggerKillSwitch,
 } from "./api";
 import { LiveChart } from "./components/LiveChart";
+import { PerformanceTab } from "./components/PerformanceTab";
 import { TradingSettingsPage } from "./components/TradingSettingsPage";
 
-type WorkspaceTab = "bots" | "scanner" | "models" | "history" | "system";
+type WorkspaceTab = "bots" | "scanner" | "models" | "performance" | "history" | "system";
 type PageView = "terminal" | "settings";
 
 function fmtUsd(val: number, signed = false): string {
@@ -847,16 +848,22 @@ export function App() {
               3. Models &amp; Walk-Forward OOS ({data?.models.length ?? 0})
             </button>
             <button
+              className={`tab-btn ${activeTab === "performance" ? "active" : ""}`}
+              onClick={() => setActiveTab("performance")}
+            >
+              4. AI Model &amp; Bot Performance
+            </button>
+            <button
               className={`tab-btn ${activeTab === "history" ? "active" : ""}`}
               onClick={() => setActiveTab("history")}
             >
-              4. Closed Trade History ({closedTrades.length})
+              5. Closed Trade History ({closedTrades.length})
             </button>
             <button
               className={`tab-btn ${activeTab === "system" ? "active" : ""}`}
               onClick={() => setActiveTab("system")}
             >
-              5. Stored Candles &amp; 24/7 Worker ({data?.candle_counts.length ?? 0})
+              6. Stored Candles &amp; 24/7 Worker ({data?.candle_counts.length ?? 0})
             </button>
           </div>
 
@@ -1350,7 +1357,10 @@ export function App() {
             </div>
           )}
 
-          {/* TAB 5: STORED CANDLES & 24/7 WORKER STATUS */}
+          {/* TAB 4: AI MODEL & BOT PERFORMANCE ANALYTICS */}
+          {activeTab === "performance" && <PerformanceTab bots={sortedBots} />}
+
+          {/* TAB 6: STORED CANDLES & 24/7 WORKER STATUS */}
           {activeTab === "system" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div className="info-grid">

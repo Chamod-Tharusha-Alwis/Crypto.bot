@@ -256,9 +256,164 @@ export interface LiveCandlesResponse {
   timeframe: string;
   candles: LiveCandleBar[];
   last_price: number;
+  source: "demo_fapi" | "demo_spot" | "db_fallback";
+  stale: boolean;
+  price_scale_mismatch?: boolean;
+  server_time_ms?: number;
   server_time_utc: string;
   candle_close_time_utc: string | null;
   seconds_to_close: number | null;
+}
+
+export interface LiveTickerResponse {
+  symbol: string;
+  market_type: string;
+  mark_price: number;
+  last_price: number;
+  index_price: number | null;
+  bid: number;
+  ask: number;
+  price_change_pct_24h: number;
+  server_time_ms: number;
+  source: "demo_fapi" | "demo_spot" | "db_fallback";
+  stale: boolean;
+}
+
+export type PerformanceRangePreset = "1d" | "3d" | "7d" | "14d" | "30d" | "45d" | "60d" | "90d" | "custom";
+
+export interface ModelPerfVersionRow {
+  id: number;
+  symbol: string;
+  market_type: string;
+  timeframe: string;
+  version_tag: string;
+  status: string;
+  approved_for_auto: boolean;
+  decision_reason: string | null;
+  created_at: string | null;
+  promoted_at: string | null;
+  oos_return_pct: number;
+  oos_sharpe: number;
+  oos_profit_factor: number;
+  oos_max_drawdown_pct: number;
+  oos_trades: number;
+  buy_and_hold_return_pct: number | null;
+  ma_crossover_return_pct: number | null;
+  alpha_vs_bh_pct: number | null;
+  alpha_vs_ma_pct: number | null;
+  live_trade_count: number;
+  live_closed_count: number;
+  live_win_rate: number;
+  live_net_pnl_usdt: number;
+}
+
+export interface ModelPerformanceResponse {
+  account_env: "demo" | "real";
+  range: string;
+  from_utc: string;
+  to_utc: string;
+  no_data: boolean;
+  summary: {
+    total_models: number;
+    active_models: number;
+    approved_models: number;
+    promoted_count: number;
+    rejected_count: number;
+    rolled_back_count: number;
+    avg_oos_return_pct: number;
+    avg_oos_sharpe: number;
+    best_model_tag: string | null;
+    best_oos_return_pct: number;
+    live_trades_linked: number;
+    live_net_pnl_usdt: number;
+    live_win_rate: number;
+  };
+  models: ModelPerfVersionRow[];
+  oos_vs_baseline: Array<{
+    version_tag: string;
+    symbol: string;
+    status: string;
+    approved_for_auto: boolean;
+    created_at: string | null;
+    model_return_pct: number;
+    buy_and_hold_pct: number;
+    ma_crossover_pct: number;
+    sharpe: number;
+  }>;
+  timeline: Array<{
+    timestamp: string;
+    event: string;
+    version_tag: string | null;
+    symbol: string | null;
+    approved_for_auto: boolean | null;
+    detail: string;
+  }>;
+}
+
+export interface BotPerformanceResponse {
+  account_env: "demo" | "real";
+  range: string;
+  from_utc: string;
+  to_utc: string;
+  bot_id: string | null;
+  mode: "all" | "approved" | "experimental";
+  no_data: boolean;
+  summary: {
+    realized_pnl_net_usdt: number;
+    gross_pnl_usdt: number;
+    unrealized_pnl_usdt: number;
+    total_pnl_usdt: number;
+    total_fees_usdt: number;
+    total_slippage_usdt: number;
+    total_funding_usdt: number;
+    trade_count: number;
+    closed_trade_count: number;
+    open_trade_count: number;
+    wins: number;
+    losses: number;
+    win_rate: number;
+    profit_factor: number;
+    avg_win_usdt: number;
+    avg_loss_usdt: number;
+    max_drawdown_pct: number;
+  };
+  leverage_stats: {
+    avg_leverage: number;
+    min_leverage: number;
+    max_leverage: number;
+    distribution: Record<string, number>;
+  };
+  equity_series: Array<{
+    timestamp: string;
+    equity: number;
+    drawdown_pct: number;
+    cumulative_pnl_usdt: number;
+  }>;
+  per_bot: Array<{
+    bot_id: string;
+    symbol: string;
+    market_type: string;
+    execution_mode: string;
+    running: boolean;
+    kill_switch_triggered: boolean;
+    trade_count: number;
+    closed_trades: number;
+    open_trades: number;
+    win_rate: number;
+    realized_pnl_net_usdt: number;
+    unrealized_pnl_usdt: number;
+    total_fees_usdt: number;
+    total_funding_usdt: number;
+    avg_leverage: number;
+    max_leverage: number;
+    max_drawdown_pct: number;
+  }>;
+  markers: Array<{
+    timestamp: string;
+    type: "PAUSE" | "KILL_SWITCH";
+    label: string;
+    detail: string;
+  }>;
 }
 
 export interface MarketSymbolItem {
@@ -674,4 +829,59 @@ export function rollbackModel(symbol: string, marketType: string): Promise<unkno
     method: "POST",
     body: JSON.stringify({}),
   });
+}
+
+export function fetchLiveTicker(
+  symbol: string,
+  marketType: string,
+  signal?: AbortSignal
+): Promise<LiveTickerResponse> {
+  const qs = new URLSearchParams({ symbol, market_type: marketType });
+  return apiRequest(`/api/market/ticker/live?${qs.toString()}`, { signal });
+}
+
+export function fetchModelPerformance(
+  params: {
+    range: PerformanceRangePreset;
+    from?: string;
+    to?: string;
+    account_env?: "demo" | "real";
+  },
+  signal?: AbortSignal
+): Promise<ModelPerformanceResponse> {
+  const qs = new URLSearchParams({
+    range: params.range,
+    account_env: params.account_env ?? "demo",
+  });
+  if (params.range === "custom" && params.from && params.to) {
+    qs.set("from", params.from);
+    qs.set("to", params.to);
+  }
+  return apiRequest(`/api/performance/models?${qs.toString()}`, { signal });
+}
+
+export function fetchBotPerformance(
+  params: {
+    range: PerformanceRangePreset;
+    from?: string;
+    to?: string;
+    account_env?: "demo" | "real";
+    bot_id?: string;
+    mode?: "all" | "approved" | "experimental";
+  },
+  signal?: AbortSignal
+): Promise<BotPerformanceResponse> {
+  const qs = new URLSearchParams({
+    range: params.range,
+    account_env: params.account_env ?? "demo",
+    mode: params.mode ?? "all",
+  });
+  if (params.range === "custom" && params.from && params.to) {
+    qs.set("from", params.from);
+    qs.set("to", params.to);
+  }
+  if (params.bot_id) {
+    qs.set("bot_id", params.bot_id);
+  }
+  return apiRequest(`/api/performance/bots?${qs.toString()}`, { signal });
 }

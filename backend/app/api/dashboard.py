@@ -32,8 +32,10 @@ from app.api.live_market import (
     fetch_live_account_summary,
     fetch_live_candles_with_forming,
     fetch_live_positions,
+    fetch_live_ticker,
     open_test_demo_trade,
 )
+from app.api.performance import get_bot_performance, get_model_performance
 from app.execution.binance_demo import StopLossPlacementFailedError
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
@@ -517,6 +519,18 @@ def build_dashboard_router(
             "symbols": coins,
         }
 
+    @router.get("/market/ticker/live")
+    def get_live_ticker(
+        symbol: str = Query(default="BTCUSDT", min_length=3, max_length=24),
+        market_type: str = Query(default=MARKET_TYPE_FUTURES),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Live Binance Demo ticker (mark/last/index/bid/ask/24h%) or db_fallback with stale flag."""
+        try:
+            return fetch_live_ticker(db, symbol=symbol, market_type=market_type)
+        except (ValueError, SafetyViolationError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     @router.get("/market/candles/live")
     def get_live_candles(
         symbol: str = Query(default="BTCUSDT", min_length=3, max_length=24),
@@ -531,6 +545,50 @@ def build_dashboard_router(
                 db, symbol=symbol, market_type=market_type, timeframe=timeframe, limit=limit
             )
         except (ValueError, SafetyViolationError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.get("/performance/models")
+    def api_performance_models(
+        range_key: str = Query(default="30d", alias="range"),
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        account_env: str = Query(default="demo"),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """AI Model Performance analytics over preset or custom date window (demo vs real isolated)."""
+        try:
+            return get_model_performance(
+                db,
+                range_key=range_key,
+                from_str=from_date,
+                to_str=to_date,
+                account_env=account_env,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.get("/performance/bots")
+    def api_performance_bots(
+        range_key: str = Query(default="30d", alias="range"),
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        account_env: str = Query(default="demo"),
+        bot_id: str | None = Query(default=None),
+        mode: str = Query(default="all"),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """AI Bot Performance analytics (equity/drawdown, PnL net of costs, leverage, per-bot breakdown)."""
+        try:
+            return get_bot_performance(
+                db,
+                range_key=range_key,
+                from_str=from_date,
+                to_str=to_date,
+                account_env=account_env,
+                bot_id=bot_id,
+                mode=mode,
+            )
+        except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     @router.get("/positions/live")

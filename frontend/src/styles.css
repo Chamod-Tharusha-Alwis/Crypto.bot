@@ -1064,3 +1064,269 @@ tr.clickable-row {
 .preview-metric strong.warn {
   color: var(--amber);
 }
+
+/* DateRangeBar & AI Performance Analytics */
+.perf-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.perf-top-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.perf-env-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.date-range-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  background: #0b111c;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.date-range-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  background: #0d1421;
+  padding: 3px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+}
+
+.date-range-custom {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.date-input-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.perf-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.perf-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 10px;
+}
+
+.perf-kpi-card {
+  background: #0d1421;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.perf-kpi-val {
+  font-size: 19px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.perf-chart-canvas {
+  width: 100%;
+  height: 280px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.empty-chart-box {
+  height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  background: #0b111c;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.perf-markers-box {
+  background: #0d1421;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 13px;
+}
+
+.marker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.marker-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(30, 41, 59, 0.5);
+}
+
+.marker-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.marker-detail {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.baseline-chart-box {
+  background: #0d1421;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.baseline-chart-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.baseline-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.leg-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 4px;
+}
+
+.leg-dot.model {
+  background: #38bdf8;
+}
+
+.leg-dot.bh {
+  background: #a855f7;
+}
+
+.leg-dot.ma {
+  background: #f59e0b;
+}
+
+.baseline-bars-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.baseline-row {
+  display: grid;
+  grid-template-columns: 190px 1fr;
+  gap: 10px;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .baseline-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.baseline-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.baseline-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bar-line {
+  display: grid;
+  grid-template-columns: 44px 1fr 72px;
+  gap: 8px;
+  align-items: center;
+  font-size: 11px;
+}
+
+.bar-tag {
+  color: var(--muted);
+}
+
+.bar-track {
+  height: 8px;
+  background: #0b111c;
+  border-radius: 4px;
+  overflow: hidden;
+  border: 1px solid rgba(30, 41, 59, 0.7);
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 4px;
+}
+
+.bar-fill.model {
+  background: #38bdf8;
+}
+
+.bar-fill.bh {
+  background: #a855f7;
+}
+
+.bar-fill.ma {
+  background: #f59e0b;
+}
+
+.bar-fill.neg-bar {
+  background: #f43f5e;
+}
+
+.bar-val {
+  text-align: right;
+  font-weight: 600;
+}

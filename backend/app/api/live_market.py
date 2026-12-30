@@ -45,6 +45,10 @@ from app.scanner.all_coin import ScreenedCoin, fetch_and_screen_all_usdtm_perpet
 from app.scanner.universe import DEMO_FAPI_PREMIUM_INDEX
 
 DEMO_SPOT_PRICE_URL = "https://demo-api.binance.com/api/v3/ticker/price"
+DEMO_SPOT_TICKER_24HR_URL = "https://demo-api.binance.com/api/v3/ticker/24hr"
+DEMO_SPOT_BOOK_TICKER_URL = "https://demo-api.binance.com/api/v3/ticker/bookTicker"
+DEMO_FAPI_TICKER_24HR_URL = "https://demo-fapi.binance.com/fapi/v1/ticker/24hr"
+DEMO_FAPI_BOOK_TICKER_URL = "https://demo-fapi.binance.com/fapi/v1/ticker/bookTicker"
 
 ALLOWED_CHART_TIMEFRAMES: frozenset[str] = frozenset({"15m", "30m", "1h", "4h"})
 TIMEFRAME_SECONDS: dict[str, int] = {"15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}
@@ -52,6 +56,7 @@ TIMEFRAME_SECONDS: dict[str, int] = {"15m": 900, "30m": 1800, "1h": 3600, "4h": 
 # Lightweight in-memory TTL cache for full-market screener & mark prices (avoids rate limits)
 _SYMBOLS_CACHE: dict[str, Any] = {"ts": 0.0, "all": [], "shortlist": []}
 _MARK_PRICE_CACHE: dict[str, Any] = {"ts": 0.0, "prices": {}}
+_TICKER_STALE_SECONDS = 15.0
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -269,6 +274,171 @@ def fetch_demo_mark_prices(
     return {s: parsed[s] for s in symbols if s in parsed} if symbols else parsed
 
 
+def fetch_live_ticker(
+    session: Session,
+    symbol: str,
+    market_type: str = MARKET_TYPE_FUTURES,
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Fetch live demo ticker (mark, last, index, bid, ask, 24h change, server_time_ms, source).
+
+    Strictly demo-fapi.binance.com / demo-api.binance.com ONLY; falls back to PostgreSQL with
+    source='db_fallback' and stale flag if unreachable or for mt5_demo.
+    """
+    assert_paper_demo_mode(get_settings().trading_mode)
+    sym = symbol.upper().strip()
+    if not sym:
+        raise ValueError("symbol is required.")
+    if market_type not in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT, MARKET_TYPE_MT5_DEMO):
+        raise SafetyViolationError(f"Unsupported market_type={market_type!r}.")
+
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+
+    if market_type == MARKET_TYPE_FUTURES:
+        assert_binance_demo_url(DEMO_FAPI_PREMIUM_INDEX)
+        assert_binance_demo_url(DEMO_FAPI_TICKER_24HR_URL)
+        assert_binance_demo_url(DEMO_FAPI_BOOK_TICKER_URL)
+        owns = client is None
+        http = client or httpx.Client(timeout=6.0)
+        try:
+            r_prem = http.get(DEMO_FAPI_PREMIUM_INDEX, params={"symbol": sym})
+            r_prem.raise_for_status()
+            prem = r_prem.json() if isinstance(r_prem.json(), dict) else {}
+
+            mark_price = _safe_float(prem.get("markPrice"))
+            index_price = _safe_float(prem.get("indexPrice"))
+            server_time_ms = int(_safe_float(prem.get("time"), float(now_ms)))
+
+            last_price = mark_price
+            price_change_pct_24h = 0.0
+            try:
+                r_24 = http.get(DEMO_FAPI_TICKER_24HR_URL, params={"symbol": sym})
+                if r_24.status_code == 200 and isinstance(r_24.json(), dict):
+                    t24 = r_24.json()
+                    lp = _safe_float(t24.get("lastPrice"))
+                    if lp > 0:
+                        last_price = lp
+                    price_change_pct_24h = _safe_float(t24.get("priceChangePercent"))
+            except Exception:
+                pass
+
+            bid = last_price
+            ask = last_price
+            try:
+                r_bk = http.get(DEMO_FAPI_BOOK_TICKER_URL, params={"symbol": sym})
+                if r_bk.status_code == 200 and isinstance(r_bk.json(), dict):
+                    bk = r_bk.json()
+                    bp = _safe_float(bk.get("bidPrice"))
+                    ap = _safe_float(bk.get("askPrice"))
+                    if bp > 0:
+                        bid = bp
+                    if ap > 0:
+                        ask = ap
+            except Exception:
+                pass
+
+            if mark_price > 0 or last_price > 0:
+                eff_mark = mark_price if mark_price > 0 else last_price
+                eff_last = last_price if last_price > 0 else eff_mark
+                _MARK_PRICE_CACHE["prices"][sym] = eff_mark
+                _MARK_PRICE_CACHE["ts"] = time.monotonic()
+                return {
+                    "symbol": sym,
+                    "market_type": market_type,
+                    "mark_price": eff_mark,
+                    "last_price": eff_last,
+                    "index_price": index_price if index_price > 0 else None,
+                    "bid": bid if bid > 0 else eff_last,
+                    "ask": ask if ask > 0 else eff_last,
+                    "price_change_pct_24h": round(price_change_pct_24h, 4),
+                    "server_time_ms": server_time_ms,
+                    "source": "demo_fapi",
+                    "stale": False,
+                }
+        except Exception:
+            pass
+        finally:
+            if owns:
+                http.close()
+
+    elif market_type == MARKET_TYPE_SPOT:
+        assert_binance_demo_url(DEMO_SPOT_TICKER_24HR_URL)
+        assert_binance_demo_url(DEMO_SPOT_BOOK_TICKER_URL)
+        owns = client is None
+        http = client or httpx.Client(timeout=6.0)
+        try:
+            r_24 = http.get(DEMO_SPOT_TICKER_24HR_URL, params={"symbol": sym})
+            r_24.raise_for_status()
+            t24 = r_24.json() if isinstance(r_24.json(), dict) else {}
+            last_price = _safe_float(t24.get("lastPrice"))
+            price_change_pct_24h = _safe_float(t24.get("priceChangePercent"))
+            server_time_ms = int(_safe_float(t24.get("closeTime"), float(now_ms)))
+            bid = _safe_float(t24.get("bidPrice"), last_price)
+            ask = _safe_float(t24.get("askPrice"), last_price)
+            if bid <= 0 or ask <= 0:
+                try:
+                    r_bk = http.get(DEMO_SPOT_BOOK_TICKER_URL, params={"symbol": sym})
+                    if r_bk.status_code == 200 and isinstance(r_bk.json(), dict):
+                        bk = r_bk.json()
+                        bid = _safe_float(bk.get("bidPrice"), last_price)
+                        ask = _safe_float(bk.get("askPrice"), last_price)
+                except Exception:
+                    pass
+            if last_price > 0:
+                return {
+                    "symbol": sym,
+                    "market_type": market_type,
+                    "mark_price": last_price,
+                    "last_price": last_price,
+                    "index_price": last_price,
+                    "bid": bid if bid > 0 else last_price,
+                    "ask": ask if ask > 0 else last_price,
+                    "price_change_pct_24h": round(price_change_pct_24h, 4),
+                    "server_time_ms": server_time_ms,
+                    "source": "demo_spot",
+                    "stale": False,
+                }
+        except Exception:
+            pass
+        finally:
+            if owns:
+                http.close()
+
+    # DB fallback (used for mt5_demo or when Binance Demo REST is temporarily unreachable)
+    latest_close = 0.0
+    latest_ts_ms = now_ms
+    stale = True
+    for tf in ("30m", "1h", "15m", "4h"):
+        db_df = load_candles_df(session, sym, market_type, tf)
+        if not db_df.empty:
+            last_row = db_df.iloc[-1]
+            latest_close = float(last_row["close"])
+            close_dt = last_row["close_time"]
+            if hasattr(close_dt, "to_pydatetime"):
+                close_dt = close_dt.to_pydatetime()
+            if isinstance(close_dt, datetime):
+                if close_dt.tzinfo is None:
+                    close_dt = close_dt.replace(tzinfo=timezone.utc)
+                latest_ts_ms = int(close_dt.timestamp() * 1000)
+                stale = (now - close_dt).total_seconds() > _TICKER_STALE_SECONDS
+            break
+
+    return {
+        "symbol": sym,
+        "market_type": market_type,
+        "mark_price": latest_close,
+        "last_price": latest_close,
+        "index_price": None,
+        "bid": latest_close,
+        "ask": latest_close,
+        "price_change_pct_24h": 0.0,
+        "server_time_ms": latest_ts_ms,
+        "source": "db_fallback",
+        "stale": stale,
+    }
+
+
 def fetch_live_candles_with_forming(
     session: Session,
     symbol: str,
@@ -279,6 +449,8 @@ def fetch_live_candles_with_forming(
 ) -> dict[str, Any]:
     """Return recent closed candles PLUS the live in-progress forming candle from Binance Demo.
 
+    Aligned to the exact same demo price source as /api/market/ticker/live; flags source & staleness
+    and never silently mixes stale or differently-scaled DB bars with live demo klines.
     NEVER writes unclosed candles to PostgreSQL!
     """
     assert_paper_demo_mode(get_settings().trading_mode)
@@ -288,16 +460,16 @@ def fetch_live_candles_with_forming(
         raise ValueError(f"Unsupported timeframe={tf!r}. Allowed: {sorted(ALLOWED_CHART_TIMEFRAMES)}")
     lim = max(20, min(int(limit), 500))
     now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    step_sec = TIMEFRAME_SECONDS[tf]
 
-    candles_by_ts: dict[int, dict[str, Any]] = {}
-
-    # 1. Read closed candles from PostgreSQL first (always closed UTC candles)
+    db_by_ts: dict[int, dict[str, Any]] = {}
     db_df = load_candles_df(session, sym, market_type, tf)
     if not db_df.empty:
         tail = db_df.tail(lim)
         for row in tail.itertuples(index=False):
             ot = int(row.open_time.timestamp())
-            candles_by_ts[ot] = {
+            db_by_ts[ot] = {
                 "time": ot,
                 "open": float(row.open),
                 "high": float(row.high),
@@ -307,9 +479,12 @@ def fetch_live_candles_with_forming(
                 "is_closed": True,
             }
 
-    # 2. Fetch live Binance Demo public klines (on-demand history if DB lacks bars + live forming bar)
+    candles_by_ts: dict[int, dict[str, Any]] = dict(db_by_ts)
     candle_close_utc: datetime | None = None
     seconds_to_close: int | None = None
+    source = "db_fallback"
+    stale = True
+    price_scale_mismatch = False
 
     if market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT):
         url = (
@@ -317,21 +492,30 @@ def fetch_live_candles_with_forming(
             if market_type == MARKET_TYPE_FUTURES
             else BINANCE_DEMO_SPOT_KLINES_URL
         )
+        expected_source = "demo_fapi" if market_type == MARKET_TYPE_FUTURES else "demo_spot"
         assert_binance_demo_url(url)
-        fetch_limit = lim if len(candles_by_ts) < min(lim, 60) else 3
+
+        # Decide whether DB history is sparse or stale (> 2 bars behind now)
+        latest_db_ts = max(db_by_ts.keys()) if db_by_ts else 0
+        db_is_stale_or_sparse = (
+            len(db_by_ts) < min(lim, 60)
+            or (int(now.timestamp()) - latest_db_ts) > (step_sec * 3)
+        )
+        fetch_limit = lim if db_is_stale_or_sparse else 5
+
         owns = client is None
         http = client or httpx.Client(timeout=10.0)
         try:
             resp = http.get(url, params={"symbol": sym, "interval": tf, "limit": fetch_limit})
             resp.raise_for_status()
             rows = resp.json()
-            now_ms = int(now.timestamp() * 1000)
+            live_by_ts: dict[int, dict[str, Any]] = {}
             for k in rows:
                 open_ms = int(k[0])
                 close_ms = int(k[6])
                 ot = open_ms // 1000
                 is_closed = close_ms <= now_ms
-                candles_by_ts[ot] = {
+                live_by_ts[ot] = {
                     "time": ot,
                     "open": float(k[1]),
                     "high": float(k[2]),
@@ -343,6 +527,45 @@ def fetch_live_candles_with_forming(
                 if not is_closed:
                     candle_close_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
                     seconds_to_close = max(0, int((close_ms - now_ms) / 1000))
+
+            if live_by_ts:
+                source = expected_source
+                stale = False
+                # Detect price-scale mismatch between stored DB candles and live demo klines
+                if db_by_ts and fetch_limit < lim:
+                    db_ref = db_by_ts[latest_db_ts]["close"]
+                    live_oldest = live_by_ts[min(live_by_ts.keys())]["close"]
+                    if live_oldest > 0 and abs(db_ref - live_oldest) / live_oldest > 0.15:
+                        price_scale_mismatch = True
+                        # Re-fetch full clean series from live demo source so scales are never mixed!
+                        r_full = http.get(url, params={"symbol": sym, "interval": tf, "limit": lim})
+                        r_full.raise_for_status()
+                        live_by_ts = {}
+                        for k in r_full.json():
+                            open_ms = int(k[0])
+                            close_ms = int(k[6])
+                            ot = open_ms // 1000
+                            is_closed = close_ms <= now_ms
+                            live_by_ts[ot] = {
+                                "time": ot,
+                                "open": float(k[1]),
+                                "high": float(k[2]),
+                                "low": float(k[3]),
+                                "close": float(k[4]),
+                                "volume": float(k[5]),
+                                "is_closed": is_closed,
+                            }
+                            if not is_closed:
+                                candle_close_utc = datetime.fromtimestamp(close_ms / 1000.0, tz=timezone.utc)
+                                seconds_to_close = max(0, int((close_ms - now_ms) / 1000))
+                        candles_by_ts = dict(live_by_ts)
+                    else:
+                        candles_by_ts.update(live_by_ts)
+                elif db_is_stale_or_sparse:
+                    # Prefer pure live demo series when DB was stale/sparse to guarantee single scale
+                    candles_by_ts = dict(live_by_ts)
+                else:
+                    candles_by_ts.update(live_by_ts)
         except Exception:
             pass
         finally:
@@ -351,9 +574,11 @@ def fetch_live_candles_with_forming(
 
     ordered = [candles_by_ts[t] for t in sorted(candles_by_ts.keys())][-lim:]
     last_price = ordered[-1]["close"] if ordered else 0.0
+    if source == "db_fallback" and ordered:
+        last_close_ts = ordered[-1]["time"] + step_sec
+        stale = (int(now.timestamp()) - last_close_ts) > _TICKER_STALE_SECONDS
     if seconds_to_close is None and ordered:
-        step = TIMEFRAME_SECONDS[tf]
-        next_close = ((int(now.timestamp()) // step) + 1) * step
+        next_close = ((int(now.timestamp()) // step_sec) + 1) * step_sec
         candle_close_utc = datetime.fromtimestamp(next_close, tz=timezone.utc)
         seconds_to_close = max(0, next_close - int(now.timestamp()))
 
@@ -363,6 +588,10 @@ def fetch_live_candles_with_forming(
         "timeframe": tf,
         "candles": ordered,
         "last_price": last_price,
+        "source": source,
+        "stale": stale,
+        "price_scale_mismatch": price_scale_mismatch,
+        "server_time_ms": now_ms,
         "server_time_utc": now.isoformat(),
         "candle_close_time_utc": candle_close_utc.isoformat() if candle_close_utc else None,
         "seconds_to_close": seconds_to_close,

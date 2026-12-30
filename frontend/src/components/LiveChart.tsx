@@ -16,6 +16,7 @@ import {
   type LivePosition,
   type MarketSymbolItem,
   fetchLiveCandles,
+  fetchLiveTicker,
 } from "../api";
 import { normalizeCandles, selectIncrementalCandles } from "./chartUtils";
 
@@ -27,6 +28,12 @@ interface LiveChartProps {
   marketSymbols: MarketSymbolItem[];
   topPickSymbols: string[];
 }
+
+type FeedStatus = "LIVE WS" | "POLL 2s" | "STALE";
+
+const STALE_THRESHOLD_MS = 15_000;
+const TICKER_POLL_MS = 1800;
+const CANDLE_RESYNC_MS = 8000;
 
 function computeEma(bars: LiveCandleBar[], period: number): Array<{ time: UTCTimestamp; value: number }> {
   if (bars.length < period) return [];
@@ -73,6 +80,8 @@ export function LiveChart({
   const [lastPrice, setLastPrice] = useState<number>(0);
   const [priceChangePct, setPriceChangePct] = useState<number>(0);
   const [secondsToClose, setSecondsToClose] = useState<number | null>(null);
+  const [feedStatus, setFeedStatus] = useState<FeedStatus>("POLL 2s");
+  const [dataSource, setDataSource] = useState<string>("");
   const [chartError, setChartError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -81,13 +90,20 @@ export function LiveChart({
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const ema20SeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ema50SeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
-  const priceLinesRef = useRef<IPriceLine[]>([]);
+  const positionPriceLinesRef = useRef<IPriceLine[]>([]);
+  const marketPriceLineRef = useRef<IPriceLine | null>(null);
+
   const barsRef = useRef<LiveCandleBar[]>([]);
   const loadedKeyRef = useRef<string>("");
   const lastBarTimeRef = useRef<number | null>(null);
   const ema20LastTimeRef = useRef<number | null>(null);
   const ema50LastTimeRef = useRef<number | null>(null);
-  const requestSeqRef = useRef<number>(0);
+  const candleReqSeqRef = useRef<number>(0);
+  const tickerReqSeqRef = useRef<number>(0);
+  const lastTickAtRef = useRef<number | null>(null);
+  const lastWsTickAtRef = useRef<number>(0);
+  const wsConnectedRef = useRef<boolean>(false);
+  const candleCloseMsRef = useRef<number | null>(null);
 
   const activePosForSymbol = useMemo(
     () =>
@@ -179,6 +195,78 @@ export function LiveChart({
     return list;
   }, [activePositions, topPickSymbols]);
 
+  // Helper: create or update the dedicated dynamic MARKET PRICE horizontal price line
+  const upsertMarketPriceLine = (price: number) => {
+    const series = candleSeriesRef.current;
+    if (!series || !Number.isFinite(price) || price <= 0) return;
+    if (!marketPriceLineRef.current) {
+      marketPriceLineRef.current = series.createPriceLine({
+        price,
+        color: "#a855f7",
+        lineWidth: 2,
+        lineStyle: LineStyle.LargeDashed,
+        axisLabelVisible: true,
+        lineVisible: true,
+        title: "MARKET",
+      });
+    } else {
+      marketPriceLineRef.current.applyOptions({ price });
+    }
+  };
+
+  // Helper: synchronize header price, dynamic MARKET price line, and forming candle to the exact same tick
+  const applyLiveTick = (
+    price: number,
+    change24hPct: number | null,
+    mode: FeedStatus,
+    isStale: boolean,
+    sourceLabel?: string
+  ) => {
+    if (!Number.isFinite(price) || price <= 0) return;
+    const nowMs = Date.now();
+    setLastPrice(price);
+    if (change24hPct !== null && Number.isFinite(change24hPct)) {
+      setPriceChangePct(change24hPct);
+    }
+    if (sourceLabel) {
+      setDataSource(sourceLabel);
+    }
+    if (isStale) {
+      setFeedStatus("STALE");
+    } else {
+      lastTickAtRef.current = nowMs;
+      setFeedStatus(mode);
+    }
+
+    // 1. Update dedicated MARKET PRICE horizontal line & right-axis badge
+    upsertMarketPriceLine(price);
+
+    // 2. Update the live forming candle's close/high/low strictly preserving monotonic UTC seconds
+    const cSeries = candleSeriesRef.current;
+    const bars = barsRef.current;
+    const lastTime = lastBarTimeRef.current;
+    if (cSeries && bars.length > 0 && lastTime !== null) {
+      const latest = bars[bars.length - 1];
+      if (latest.time >= lastTime) {
+        const updatedBar: LiveCandleBar = {
+          ...latest,
+          high: Math.max(latest.high, price),
+          low: Math.min(latest.low, price),
+          close: price,
+        };
+        bars[bars.length - 1] = updatedBar;
+        cSeries.update({
+          time: updatedBar.time as UTCTimestamp,
+          open: updatedBar.open,
+          high: updatedBar.high,
+          low: updatedBar.low,
+          close: updatedBar.close,
+        });
+        lastBarTimeRef.current = updatedBar.time;
+      }
+    }
+  };
+
   // 1. Mount TradingView lightweight-charts v5 once and clean up strictly on unmount
   useEffect(() => {
     const el = containerRef.current;
@@ -211,6 +299,7 @@ export function LiveChart({
       height: 410,
     });
 
+    // Disable built-in series priceLine/lastValue so our dynamic MARKET priceLine is the sole synced axis badge
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: "#10b981",
       downColor: "#f43f5e",
@@ -218,11 +307,15 @@ export function LiveChart({
       borderDownColor: "#f43f5e",
       wickUpColor: "#10b981",
       wickDownColor: "#f43f5e",
+      priceLineVisible: false,
+      lastValueVisible: false,
     });
 
     const volSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
       priceScaleId: "volume",
+      priceLineVisible: false,
+      lastValueVisible: false,
     });
     chart.priceScale("volume").applyOptions({
       scaleMargins: { top: 0.8, bottom: 0 },
@@ -257,7 +350,8 @@ export function LiveChart({
 
     return () => {
       ro.disconnect();
-      priceLinesRef.current = [];
+      positionPriceLinesRef.current = [];
+      marketPriceLineRef.current = null;
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -277,14 +371,14 @@ export function LiveChart({
   useEffect(() => {
     const series = candleSeriesRef.current;
     if (!series) return;
-    for (const pl of priceLinesRef.current) {
+    for (const pl of positionPriceLinesRef.current) {
       try {
         series.removePriceLine(pl);
       } catch {
         // ignore already-removed lines
       }
     }
-    priceLinesRef.current = [];
+    positionPriceLinesRef.current = [];
     if (!activePosForSymbol) return;
 
     const lines: IPriceLine[] = [];
@@ -334,41 +428,57 @@ export function LiveChart({
         })
       );
     }
-    priceLinesRef.current = lines;
+    positionPriceLinesRef.current = lines;
   }, [activePosForSymbol]);
 
-  // 4. Fetch initial bars & poll live forming candle every 4s (paused when tab is hidden)
+  // 4. Candles sync + Real-Time Demo WebSocket & 1.8s Ticker Fallback + Staleness Watchdog
   useEffect(() => {
     let cancelled = false;
     const key = `${symbol}:${marketType}:${timeframe}`;
-    let activeAbort: AbortController | null = null;
+    let candleAbort: AbortController | null = null;
+    let tickerAbort: AbortController | null = null;
+    let ws: WebSocket | null = null;
 
-    // Reset loaded key & last timestamps immediately when symbol/marketType/timeframe changes
-    // so the next response ALWAYS reloads cleanly with setData (never incremental update across series).
+    // Reset state cleanly on symbol/marketType/timeframe change
     loadedKeyRef.current = "";
     lastBarTimeRef.current = null;
     ema20LastTimeRef.current = null;
     ema50LastTimeRef.current = null;
     barsRef.current = [];
+    lastTickAtRef.current = null;
+    lastWsTickAtRef.current = 0;
+    wsConnectedRef.current = false;
+    candleCloseMsRef.current = null;
+    setFeedStatus("POLL 2s");
+
+    if (marketPriceLineRef.current && candleSeriesRef.current) {
+      try {
+        candleSeriesRef.current.removePriceLine(marketPriceLineRef.current);
+      } catch {
+        // ignore
+      }
+      marketPriceLineRef.current = null;
+    }
 
     const syncCandles = async (isInitial: boolean) => {
       if (!isInitial && document.hidden) return;
-      if (activeAbort) {
-        activeAbort.abort();
-      }
+      if (candleAbort) candleAbort.abort();
       const controller = new AbortController();
-      activeAbort = controller;
-      const reqId = ++requestSeqRef.current;
+      candleAbort = controller;
+      const reqId = ++candleReqSeqRef.current;
 
       try {
         const res = await fetchLiveCandles(symbol, marketType, timeframe, 200, controller.signal);
-        // Ignore stale or superseded responses cleanly
-        if (cancelled || reqId !== requestSeqRef.current) return;
+        if (cancelled || reqId !== candleReqSeqRef.current) return;
 
         setChartError(null);
+        setDataSource(res.source || "");
+        if (res.candle_close_time_utc) {
+          const parsedClose = Date.parse(res.candle_close_time_utc);
+          candleCloseMsRef.current = Number.isFinite(parsedClose) ? parsedClose : null;
+        }
         setSecondsToClose(res.seconds_to_close);
 
-        // Normalize strictly to numeric UTC seconds, sorted ascending & deduplicated
         const bars = normalizeCandles(res.candles);
         const cSeries = candleSeriesRef.current;
         const vSeries = volumeSeriesRef.current;
@@ -387,6 +497,7 @@ export function LiveChart({
           e20.setData([]);
           e50.setData([]);
           setLastPrice(0);
+          setFeedStatus("STALE");
           return;
         }
 
@@ -394,11 +505,8 @@ export function LiveChart({
         const prev = bars.length > 1 ? bars[bars.length - 2] : latest;
         const prevLastTime = lastBarTimeRef.current;
 
-        // Same symbol/timeframe already loaded: apply flicker-free incremental update ONLY for bars >= lastTime
         if (!isInitial && loadedKeyRef.current === key && prevLastTime !== null) {
-          // Strictly ignore older/stale payloads
           if (latest.time < prevLastTime) return;
-
           const updates = selectIncrementalCandles(bars, prevLastTime);
           if (!updates.length) return;
 
@@ -418,10 +526,19 @@ export function LiveChart({
             });
             lastBarTimeRef.current = b.time;
           }
-
           barsRef.current = bars;
-          setLastPrice(latest.close);
-          setPriceChangePct(prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0);
+
+          // Only push candle close to price line if no fresher WS tick arrived in the last 2s
+          if (Date.now() - lastWsTickAtRef.current > 2000) {
+            const fallbackChg = prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : null;
+            applyLiveTick(
+              latest.close,
+              fallbackChg,
+              wsConnectedRef.current ? "LIVE WS" : "POLL 2s",
+              Boolean(res.stale),
+              res.source
+            );
+          }
 
           const ema20Vals = computeEma(bars, 20);
           if (ema20Vals.length) {
@@ -455,7 +572,7 @@ export function LiveChart({
             }
           }
         } else {
-          // Full reload with setData on initial mount or symbol/timeframe switch
+          // Full setData reload on initial mount or symbol/timeframe switch
           cSeries.setData(
             bars.map((b) => ({
               time: b.time as UTCTimestamp,
@@ -482,32 +599,151 @@ export function LiveChart({
           ema20LastTimeRef.current = ema20Vals.length ? Number(ema20Vals[ema20Vals.length - 1].time) : null;
           ema50LastTimeRef.current = ema50Vals.length ? Number(ema50Vals[ema50Vals.length - 1].time) : null;
           loadedKeyRef.current = key;
-          setLastPrice(latest.close);
-          setPriceChangePct(prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0);
+
+          const fallbackChg = prev.close > 0 ? ((latest.close - prev.close) / prev.close) * 100 : 0;
+          applyLiveTick(
+            latest.close,
+            fallbackChg,
+            wsConnectedRef.current ? "LIVE WS" : "POLL 2s",
+            Boolean(res.stale),
+            res.source
+          );
           chartRef.current?.timeScale().fitContent();
         }
       } catch (e) {
-        if (cancelled || reqId !== requestSeqRef.current) return;
+        if (cancelled || reqId !== candleReqSeqRef.current) return;
         if (e instanceof DOMException && e.name === "AbortError") return;
         setChartError(e instanceof Error ? e.message : "Failed to load live candles");
       }
     };
 
-    void syncCandles(true);
-    const pollTimer = window.setInterval(() => void syncCandles(false), 4000);
-    const tickTimer = window.setInterval(() => {
-      if (!document.hidden) {
+    const pollTicker = async (force = false) => {
+      if (!force && document.hidden) return;
+      // Skip REST polling when Demo WS is actively streaming fresh ticks
+      if (!force && wsConnectedRef.current && Date.now() - lastWsTickAtRef.current < 5000) return;
+
+      if (tickerAbort) tickerAbort.abort();
+      const controller = new AbortController();
+      tickerAbort = controller;
+      const reqId = ++tickerReqSeqRef.current;
+
+      try {
+        const t = await fetchLiveTicker(symbol, marketType, controller.signal);
+        if (cancelled || reqId !== tickerReqSeqRef.current) return;
+        const px = t.mark_price > 0 ? t.mark_price : t.last_price;
+        if (px > 0) {
+          applyLiveTick(px, t.price_change_pct_24h, "POLL 2s", Boolean(t.stale), t.source);
+        } else if (t.stale) {
+          setFeedStatus("STALE");
+        }
+      } catch (e) {
+        if (cancelled || reqId !== tickerReqSeqRef.current) return;
+        if (e instanceof DOMException && e.name === "AbortError") return;
+      }
+    };
+
+    // Connect Binance Demo Futures WebSocket (strictly demo/testnet host — never mainnet)
+    if (marketType === "usdtm_futures" && typeof WebSocket !== "undefined") {
+      try {
+        const sLow = symbol.toLowerCase();
+        const wsUrl = `wss://fstream.binancefuture.com/stream?streams=${sLow}@markPrice@1s/${sLow}@ticker`;
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          if (!cancelled) wsConnectedRef.current = true;
+        };
+        ws.onmessage = (evt) => {
+          if (cancelled || document.hidden) return;
+          try {
+            const msg = JSON.parse(String(evt.data)) as { stream?: string; data?: Record<string, unknown> };
+            const payload = msg.data ?? (msg as unknown as Record<string, unknown>);
+            const stream = msg.stream ?? "";
+            if (stream.includes("markPrice") || payload.e === "markPriceUpdate") {
+              const mark = Number(payload.p);
+              if (Number.isFinite(mark) && mark > 0) {
+                lastWsTickAtRef.current = Date.now();
+                wsConnectedRef.current = true;
+                applyLiveTick(mark, null, "LIVE WS", false, "demo_fapi");
+              }
+            } else if (stream.includes("ticker") || payload.e === "24hrTicker") {
+              const last = Number(payload.c);
+              const chg = Number(payload.P);
+              if (Number.isFinite(chg)) {
+                setPriceChangePct(chg);
+              }
+              if (Number.isFinite(last) && last > 0 && Date.now() - lastWsTickAtRef.current > 1500) {
+                lastWsTickAtRef.current = Date.now();
+                wsConnectedRef.current = true;
+                applyLiveTick(last, Number.isFinite(chg) ? chg : null, "LIVE WS", false, "demo_fapi");
+              }
+            }
+          } catch {
+            // ignore malformed WS frames
+          }
+        };
+        ws.onerror = () => {
+          wsConnectedRef.current = false;
+        };
+        ws.onclose = () => {
+          wsConnectedRef.current = false;
+        };
+      } catch {
+        wsConnectedRef.current = false;
+      }
+    }
+
+    // Initial load: fetch candles + immediate ticker sync
+    void syncCandles(true).then(() => {
+      if (!cancelled) void pollTicker(true);
+    });
+
+    const candleTimer = window.setInterval(() => void syncCandles(false), CANDLE_RESYNC_MS);
+    const tickerTimer = window.setInterval(() => void pollTicker(false), TICKER_POLL_MS);
+    const watchdogTimer = window.setInterval(() => {
+      if (document.hidden) return;
+      if (candleCloseMsRef.current !== null) {
+        const rem = Math.max(0, Math.floor((candleCloseMsRef.current - Date.now()) / 1000));
+        setSecondsToClose(rem);
+      } else {
         setSecondsToClose((prev) => (prev !== null && prev > 0 ? prev - 1 : prev));
+      }
+      const lastTick = lastTickAtRef.current;
+      if (lastTick === null || Date.now() - lastTick > STALE_THRESHOLD_MS) {
+        setFeedStatus("STALE");
       }
     }, 1000);
 
+    const onVisibilityChange = () => {
+      if (!document.hidden && !cancelled) {
+        void syncCandles(false);
+        void pollTicker(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     return () => {
       cancelled = true;
-      activeAbort?.abort();
-      window.clearInterval(pollTimer);
-      window.clearInterval(tickTimer);
+      candleAbort?.abort();
+      tickerAbort?.abort();
+      if (ws) {
+        try {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      window.clearInterval(candleTimer);
+      window.clearInterval(tickerTimer);
+      window.clearInterval(watchdogTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [symbol, marketType, timeframe]);
+
+  const feedBadgeClass =
+    feedStatus === "LIVE WS" ? "ok" : feedStatus === "POLL 2s" ? "info" : "danger";
 
   return (
     <section className="panel chart-panel">
@@ -561,10 +797,18 @@ export function LiveChart({
           </div>
 
           <div className="live-price-readout tabular">
-            <span className="live-price-val">${formatPrice(lastPrice)}</span>
+            <span className="live-price-val" style={{ color: "#e9d5ff" }}>
+              ${formatPrice(lastPrice)}
+            </span>
             <span className={`live-price-chg ${priceChangePct >= 0 ? "pos" : "neg"}`}>
               {priceChangePct >= 0 ? "+" : ""}
               {priceChangePct.toFixed(2)}%
+            </span>
+            <span
+              className={`pill ${feedBadgeClass}`}
+              title={`Market feed status (${dataSource || "demo"})${feedStatus === "STALE" ? " — last tick > 15s old" : ""}`}
+            >
+              {feedStatus}
             </span>
             <span className="countdown-pill" title="Time until current forming candle closes">
               Close {formatCountdown(secondsToClose)}
@@ -610,11 +854,12 @@ export function LiveChart({
             </button>
           );
         })}
-        {activePosForSymbol && (
-          <span className="position-overlay-badge">
-            Overlay: Entry / SL / {activePosForSymbol.take_profit ? "TP / " : ""}Liq active
-          </span>
-        )}
+        <span className="position-overlay-badge">
+          Line: <strong style={{ color: "#c084fc" }}>MARKET</strong>
+          {activePosForSymbol
+            ? ` · Entry / SL / ${activePosForSymbol.take_profit ? "TP / " : ""}Liq`
+            : ""}
+        </span>
       </div>
 
       {chartError && <div className="inline-warn">{chartError}</div>}
