@@ -1,0 +1,234 @@
+"""SQLAlchemy ORM models for the trading platform."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Candle(Base):
+    __tablename__ = "candles"
+
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    timeframe: Mapped[str] = mapped_column(String(10), primary_key=True)
+    open_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    close_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    open: Mapped[float] = mapped_column(Float, nullable=False)
+    high: Mapped[float] = mapped_column(Float, nullable=False)
+    low: Mapped[float] = mapped_column(Float, nullable=False)
+    close: Mapped[float] = mapped_column(Float, nullable=False)
+    volume: Mapped[float] = mapped_column(Float, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class FundingRate(Base):
+    __tablename__ = "funding_rates"
+
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    funding_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    funding_rate: Mapped[float] = mapped_column(Float, nullable=False)
+    mark_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class DataQualityLog(Base):
+    __tablename__ = "data_quality_logs"
+    __table_args__ = (Index("ix_dq_symbol_checked_at", "symbol", "checked_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(10), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    rows_fetched: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rows_inserted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    duplicates_found: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    gaps_found: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    gap_details_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class ModelVersion(Base):
+    __tablename__ = "model_versions"
+    __table_args__ = (Index("ix_model_symbol_status", "symbol", "status"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(10), nullable=False)
+    version_tag: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    artifact_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    train_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    train_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    val_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    val_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    metrics_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    baseline_comparison_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="candidate")
+    decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class Trade(Base):
+    __tablename__ = "trades"
+    __table_args__ = (
+        Index("ix_trades_symbol_opened_at", "symbol", "opened_at"),
+        CheckConstraint("market_type IN ('usdtm_futures', 'spot')", name="ck_trades_market_type"),
+        CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_trades_leverage_bounds"),
+        CheckConstraint(
+            "market_type != 'spot' OR (side = 'long' AND leverage = 1 AND margin_mode = 'cash')",
+            name="ck_trades_spot_rules",
+        ),
+        CheckConstraint(
+            "market_type != 'usdtm_futures' OR "
+            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3)",
+            name="ck_trades_futures_rules",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    broker: Mapped[str] = mapped_column(String(32), nullable=False)
+    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
+    leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
+    broker_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    stop_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    qty: Mapped[float] = mapped_column(Float, nullable=False)
+    entry_price: Mapped[float] = mapped_column(Float, nullable=False)
+    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_loss: Mapped[float] = mapped_column(Float, nullable=False)
+    liquidation_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fee: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    slippage: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    funding_paid: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    liquidated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="open")
+    reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_version_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("model_versions.id"), nullable=True
+    )
+    opened_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class EquitySnapshot(Base):
+    __tablename__ = "equity_snapshots"
+    __table_args__ = (Index("ix_equity_symbol_ts", "symbol", "timestamp"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    equity: Mapped[float] = mapped_column(Float, nullable=False)
+    balance: Mapped[float] = mapped_column(Float, nullable=False)
+    unrealized_pnl: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    daily_pnl: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    peak_equity: Mapped[float] = mapped_column(Float, nullable=False)
+    drawdown_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+
+
+class BotState(Base):
+    __tablename__ = "bot_state"
+    __table_args__ = (
+        CheckConstraint("market_type IN ('usdtm_futures', 'spot')", name="ck_bot_state_market_type"),
+        CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
+        CheckConstraint("leverage >= 1 AND leverage <= 3", name="ck_bot_state_leverage_bounds"),
+        CheckConstraint(
+            "(market_type = 'usdtm_futures' AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 3) "
+            "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
+            name="ck_bot_state_market_rules",
+        ),
+    )
+
+    symbol: Mapped[str] = mapped_column(String(20), primary_key=True)
+    market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
+    leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    margin_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="isolated")
+    position_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="one_way")
+    running: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    kill_switch_triggered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    kill_switch_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    active_model_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("model_versions.id"), nullable=True
+    )
+    day_start_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    day_start_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False, default="admin")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class SystemLog(Base):
+    __tablename__ = "system_logs"
+    __table_args__ = (Index("ix_syslogs_level_created", "level", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    level: Mapped[str] = mapped_column(String(16), nullable=False)
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    context_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alerts_created_at", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    delivered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    delivery_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
