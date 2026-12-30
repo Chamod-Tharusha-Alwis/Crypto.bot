@@ -32,6 +32,7 @@ from app.api.live_market import (
     fetch_live_account_summary,
     fetch_live_candles_with_forming,
     fetch_live_positions,
+    open_test_demo_trade,
 )
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
@@ -529,6 +530,16 @@ def build_dashboard_router(
             "total_margin_used_usdt": round(total_margin, 4),
             "positions": positions,
         }
+
+    @router.post("/positions/test-demo-trade")
+    def api_open_test_demo_trade(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Open smallest allowed BTCUSDT USDT-M Futures LONG order at 1x isolated with SL & TP (DEMO ONLY)."""
+        try:
+            return open_test_demo_trade(db)
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except (SafetyViolationError, RuntimeError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     @router.post("/positions/{symbol}/{market_type}/close")
     def api_manual_close_position(

@@ -351,6 +351,25 @@ export function fetchLivePositions(): Promise<{
   return apiRequest("/api/positions/live");
 }
 
+export function openTestDemoTrade(): Promise<{
+  trade_id: number;
+  symbol: string;
+  market_type: string;
+  side: string;
+  leverage: number;
+  qty: number;
+  entry_price: number;
+  stop_loss: number;
+  take_profit: number | null;
+  liquidation_price: number | null;
+  stop_order_id: string | null;
+  risk_dollars: number;
+  exchange_order_submitted: boolean;
+  status: string;
+}> {
+  return apiRequest("/api/positions/test-demo-trade", { method: "POST" });
+}
+
 export function closeLivePosition(
   symbol: string,
   marketType: string,

@@ -5,8 +5,10 @@ Manual Close, and Full-Market Screener Helpers (demo-fapi.binance.com & demo-api
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import math
 import time
 from typing import Any
+import uuid
 
 import httpx
 from sqlalchemy import select
@@ -18,20 +20,25 @@ from app.collector.binance_public import (
 )
 from app.collector.service import load_candles_df
 from app.config import get_settings
-from app.db.models import EquitySnapshot, ScannerSignal, Trade
+from app.db.models import BotState, EquitySnapshot, ScannerSignal, Trade
 from app.execution.binance_demo import BinanceDemoExecutor, build_binance_demo_client
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
 from app.risk.dynamic_leverage import get_leverage_bracket_cache
+from app.risk.engine import RiskDecision
 from app.safety import (
     MARKET_TYPE_FUTURES,
     MARKET_TYPE_MT5_DEMO,
     MARKET_TYPE_SPOT,
     MAX_DAILY_LOSS_PCT,
     MAX_OPEN_TRADES,
+    MAX_RISK_PER_TRADE_PCT,
     MAX_TOTAL_OPEN_RISK_PCT,
+    SafetyViolationError,
     assert_binance_demo_url,
+    assert_market_config,
     assert_paper_demo_mode,
+    assert_stop_before_liquidation,
     estimate_isolated_liquidation_price,
 )
 from app.scanner.all_coin import ScreenedCoin, fetch_and_screen_all_usdtm_perpetuals
@@ -549,6 +556,163 @@ def close_open_demo_position(
         "pnl": round(float(trade.pnl or 0.0), 4),
         "exchange_order_submitted": used_exchange,
         "closed_at": trade.closed_at.isoformat() if trade.closed_at else None,
+    }
+
+
+def open_test_demo_trade(
+    session: Session,
+    executor: BinanceDemoExecutor | None = None,
+    mark_price_override: float | None = None,
+    account_equity_override: float | None = None,
+) -> dict[str, Any]:
+    """Open the smallest allowed BTCUSDT USDT-M Futures LONG order at 1x isolated with SL & TP.
+
+    Enforces ALL safety locks: paper_demo only, demo-fapi.binance.com only, persistent kill switch,
+    no duplicate BTCUSDT open trade, max 5 open trades, <=1% dollar risk, and fail-close SL.
+    """
+    assert_paper_demo_mode(get_settings().trading_mode)
+    assert_market_config(MARKET_TYPE_FUTURES, 1, "isolated", "one_way")
+
+    sym = "BTCUSDT"
+
+    # 1. Enforce persistent kill switch on BTCUSDT futures and ALL_MARKET_AI
+    for bot_sym in (sym, "ALL_MARKET_AI"):
+        b = session.get(BotState, (bot_sym, MARKET_TYPE_FUTURES))
+        if b is not None and b.kill_switch_triggered:
+            raise PermissionError(
+                f"Kill switch is active on {bot_sym}/{MARKET_TYPE_FUTURES}: "
+                f"{b.kill_switch_reason or 'triggered'}. Reset kill switch before placing a test trade."
+            )
+
+    # 2. Enforce max open trades & 1 open position per coin (one-way mode)
+    open_trades = list(
+        session.scalars(
+            select(Trade).where(
+                Trade.market_type == MARKET_TYPE_FUTURES,
+                Trade.status == "open",
+            )
+        ).all()
+    )
+    if any(t.symbol == sym for t in open_trades):
+        raise ValueError(
+            f"An open {sym}/{MARKET_TYPE_FUTURES} position already exists. Close it first."
+        )
+    if len(open_trades) >= MAX_OPEN_TRADES:
+        raise ValueError(
+            f"Max open trades cap ({MAX_OPEN_TRADES}) reached. Close a position first."
+        )
+
+    # 3. Live BTCUSDT mark price strictly from demo-fapi.binance.com
+    mark = mark_price_override
+    if mark is None:
+        mark = fetch_demo_mark_prices([sym]).get(sym)
+    if not mark or mark <= 0:
+        raise RuntimeError("Unable to fetch live BTCUSDT mark price from demo-fapi.binance.com.")
+
+    # 4. Smallest allowed BTCUSDT USDT-M futures lot size (step=0.001, min_notional=$100 -> target $105)
+    step = 0.001
+    min_notional = 105.0  # $100 Binance USDT-M BTCUSDT MIN_NOTIONAL + 5% price buffer
+    qty = round(max(step, math.ceil((min_notional / mark) / step) * step), 6)
+
+    # 5. Mandatory protective SL (-2.0%) and TP (+3.0%) verified well before 1x isolated liquidation
+    stop_loss = round(mark * 0.98, 2)
+    take_profit = round(mark * 1.03, 2)
+    liq_price = assert_stop_before_liquidation("long", mark, stop_loss, leverage=1)
+
+    risk_dollars = qty * (mark - stop_loss)
+    ref_equity = account_equity_override
+    if ref_equity is None:
+        acc = fetch_live_account_summary(session)
+        ref_equity = acc["wallet_balance_usdt"] if acc["wallet_balance_usdt"] > 0 else 10_000.0
+    if risk_dollars > ref_equity * MAX_RISK_PER_TRADE_PCT + 1e-9:
+        raise SafetyViolationError(
+            f"Smallest BTCUSDT test order risk (${risk_dollars:.2f}) exceeds 1% of account equity (${ref_equity:.2f})."
+        )
+
+    bracket = get_leverage_bracket_cache().get_bracket(sym, notional_usdt=qty * mark)
+    lev_reason = f"Test Demo Trade (forced 1x isolated / {bracket.max_leverage}x exch max)"
+    decision = RiskDecision(
+        approved=True,
+        reason="test_demo_trade_1x",
+        symbol=sym,
+        market_type=MARKET_TYPE_FUTURES,
+        side="long",
+        qty=qty,
+        entry_price=mark,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        max_hold_until=datetime.now(timezone.utc) + timedelta(hours=24),
+        liquidation_price=liq_price,
+        leverage=1,
+        selected_leverage=1,
+        coin_exchange_max_leverage=bracket.max_leverage,
+        leverage_reason=lev_reason,
+        margin_mode="isolated",
+        risk_pct=round(risk_dollars / ref_equity, 6),
+        risk_amount=round(risk_dollars, 4),
+    )
+
+    settings = get_settings()
+    cid = f"demo_test_{uuid.uuid4().hex[:16]}"
+    used_exchange = False
+
+    if executor is not None:
+        trade = executor.execute(session, decision, client_order_id=cid)
+        used_exchange = True
+    elif settings.binance_demo_api_key and settings.binance_demo_api_secret:
+        ex = BinanceDemoExecutor(market_type=MARKET_TYPE_FUTURES)
+        trade = ex.execute(session, decision, client_order_id=cid)
+        used_exchange = True
+    else:
+        trade = Trade(
+            symbol=sym,
+            broker="paper_demo_usdtm_futures",
+            market_type=MARKET_TYPE_FUTURES,
+            leverage=1,
+            selected_leverage=1,
+            coin_exchange_max_leverage=bracket.max_leverage,
+            leverage_reason=lev_reason,
+            margin_mode="isolated",
+            client_order_id=cid,
+            stop_order_id="paper_sl_attached",
+            side="long",
+            qty=qty,
+            entry_price=mark,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            max_hold_until=decision.max_hold_until,
+            risk_pct=decision.risk_pct,
+            liquidation_price=liq_price,
+            status="open",
+            reason="test_demo_trade_paper_only",
+        )
+        session.add(trade)
+        session.commit()
+        session.refresh(trade)
+
+    msg = (
+        f"Test Demo Trade opened (#{trade.id}): {trade.symbol} LONG 1x isolated, "
+        f"qty={trade.qty}, entry=${trade.entry_price:.2f}, SL=${trade.stop_loss:.2f}, "
+        f"TP=${(trade.take_profit or take_profit):.2f} (exchange_order={used_exchange})."
+    )
+    record_system_log(session, "INFO", "positions", msg)
+    dispatch_alert(session, "INFO", "test_demo_trade", msg)
+
+    return {
+        "trade_id": trade.id,
+        "symbol": trade.symbol,
+        "market_type": trade.market_type,
+        "side": trade.side,
+        "leverage": trade.leverage,
+        "qty": trade.qty,
+        "entry_price": trade.entry_price,
+        "stop_loss": trade.stop_loss,
+        "take_profit": trade.take_profit,
+        "liquidation_price": trade.liquidation_price,
+        "stop_order_id": trade.stop_order_id,
+        "risk_dollars": round(risk_dollars, 2),
+        "exchange_order_submitted": used_exchange,
+        "status": trade.status,
     }
 
 

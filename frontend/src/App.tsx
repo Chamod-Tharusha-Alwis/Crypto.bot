@@ -12,6 +12,7 @@ import {
   fetchMarketSymbols,
   fetchOverview,
   login,
+  openTestDemoTrade,
   resetKillSwitch,
   rollbackModel,
   runAiScanNow,
@@ -165,6 +166,36 @@ export function App() {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestDemoTrade() {
+    const confirmed = window.confirm(
+      "DEMO ONLY — Open smallest allowed BTCUSDT USDT-M Futures LONG order at 1x isolated margin?\n\n" +
+        "• Stop-Loss: -2.0% (exchange STOP_MARKET with fail-close)\n" +
+        "• Take-Profit: +3.0% (exchange TAKE_PROFIT_MARKET)\n" +
+        "• Risk: well under 1% cap · respects kill switch & open trade limits\n\n" +
+        "Click OK to place this demo test trade. You can close it immediately with Close Position."
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await openTestDemoTrade();
+      setActivePage("terminal");
+      setChartSymbol(res.symbol);
+      setChartMarketType(res.market_type);
+      setNotice(
+        `Test Demo Trade #${res.trade_id} opened: ${res.symbol} LONG 1x, qty=${res.qty}, ` +
+          `entry=$${fmtPrice(res.entry_price)}, SL=$${fmtPrice(res.stop_loss)}, TP=$${fmtPrice(res.take_profit)} ` +
+          `(${res.exchange_order_submitted ? "Binance Demo order submitted" : "paper DB mode"}).`
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Test Demo Trade failed");
     } finally {
       setBusy(false);
     }
@@ -385,6 +416,15 @@ export function App() {
           </button>
 
           <button
+            className="btn-emerald"
+            disabled={busy}
+            onClick={() => void handleTestDemoTrade()}
+            title="Open smallest allowed BTCUSDT 1x isolated demo order with SL & TP"
+          >
+            Test Demo Trade
+          </button>
+
+          <button
             className="btn-ghost"
             disabled={busy}
             onClick={async () => {
@@ -406,6 +446,15 @@ export function App() {
             }}
           >
             Backfill Data
+          </button>
+
+          <button
+            className="btn-emerald"
+            disabled={busy}
+            onClick={() => void handleTestDemoTrade()}
+            title="Open smallest allowed BTCUSDT 1x isolated demo order with SL & TP"
+          >
+            Test Demo Trade
           </button>
 
           <button
