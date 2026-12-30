@@ -6,9 +6,12 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.dashboard import build_dashboard_router
 from app.collector.mql5_bridge import router as mt5_ea_router
 from app.config import get_settings
+from app.db.session import get_db
 from app.safety import (
     ALLOWED_BINANCE_DEMO_HOSTS,
     FUTURES_MAX_LEVERAGE,
@@ -34,7 +37,21 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
     app.include_router(mt5_ea_router)
+    app.include_router(build_dashboard_router(db_dep=get_db))
 
     @app.get("/health")
     def health() -> dict[str, object]:

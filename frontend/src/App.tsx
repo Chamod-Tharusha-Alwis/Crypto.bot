@@ -1,0 +1,430 @@
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  fetchOverview,
+  login,
+  resetKillSwitch,
+  rollbackModel,
+  setAuthToken,
+  setBotLeverage,
+  startBot,
+  stopBot,
+  triggerKillSwitch,
+  type OverviewResponse,
+} from "./api";
+import { EquityChart } from "./components/EquityChart";
+
+export default function App() {
+  const [data, setData] = useState<OverviewResponse | null>(null);
+  const [marketFilter, setMarketFilter] = useState<string>("all");
+  const [error, setError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [username, setUsername] = useState<string>("admin");
+  const [password, setPassword] = useState<string>("");
+  const [busy, setBusy] = useState<boolean>(false);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetchOverview(marketFilter);
+      setData(res);
+      setAuthRequired(false);
+      setError(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "AUTH_REQUIRED") {
+        setAuthRequired(true);
+      } else {
+        setError(msg);
+      }
+    }
+  }, [marketFilter]);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 10_000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      await login(username, password);
+      setPassword("");
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Login failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runAction(fn: () => Promise<unknown>) {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (authRequired) {
+    return (
+      <div className="login-shell">
+        <div className="demo-banner">
+          DEMO / PAPER ONLY — REAL MONEY PERMANENTLY DISABLED
+        </div>
+        <form className="card login-card" onSubmit={handleLogin}>
+          <h2>Operator Login</h2>
+          <p className="muted">Authenticate to control demo bots and inspect model metrics.</p>
+          {error && <div className="error-box">{error}</div>}
+          <label>
+            Username
+            <input value={username} onChange={(e) => setUsername(e.target.value)} required />
+          </label>
+          <label>
+            Password
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </label>
+          <button type="submit" disabled={busy}>
+            {busy ? "Signing in..." : "Sign In"}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <div className="demo-banner">
+        DEMO / PAPER ONLY — REAL MONEY PERMANENTLY DISABLED (1% Trade Risk · 3% Daily Limit · Isolated Max 3x)
+      </div>
+
+      <header className="topbar">
+        <div>
+          <h1>BTCUSDT &amp; XAUUSD Algorithmic Trading Platform</h1>
+          <p className="muted">
+            Separated USDT-M Futures (default), Spot (long-only), and MT5 Demo Gold (MQL5 EA)
+          </p>
+        </div>
+        <div className="topbar-controls">
+          <select value={marketFilter} onChange={(e) => setMarketFilter(e.target.value)}>
+            <option value="all">All Markets</option>
+            <option value="usdtm_futures">USDT-M Futures</option>
+            <option value="spot">Spot (Long Only)</option>
+            <option value="mt5_demo">MT5 Demo (XAUUSD)</option>
+          </select>
+          <button onClick={() => void load()} disabled={busy}>
+            Refresh
+          </button>
+          <button
+            className="secondary"
+            onClick={() => {
+              setAuthToken(null);
+              void load();
+            }}
+          >
+            Logout
+          </button>
+        </div>
+      </header>
+
+      {error && <div className="error-box">{error}</div>}
+
+      {!data ? (
+        <div className="card">Loading demo platform state...</div>
+      ) : (
+        <>
+          <section className="kpi-grid">
+            <div className="card kpi">
+              <span className="muted">Realized PnL</span>
+              <strong className={data.summary.realized_pnl >= 0 ? "pos" : "neg"}>
+                ${data.summary.realized_pnl.toFixed(2)}
+              </strong>
+            </div>
+            <div className="card kpi">
+              <span className="muted">Max Drawdown</span>
+              <strong className="neg">{(data.summary.max_drawdown_pct * 100).toFixed(2)}%</strong>
+            </div>
+            <div className="card kpi">
+              <span className="muted">Win Rate (Closed)</span>
+              <strong>
+                {(data.summary.win_rate * 100).toFixed(1)}% ({data.summary.closed_trades})
+              </strong>
+            </div>
+            <div className="card kpi">
+              <span className="muted">Open Trades</span>
+              <strong>{data.summary.open_trades}</strong>
+            </div>
+            <div className="card kpi">
+              <span className="muted">Fees / Funding Paid</span>
+              <strong>
+                ${data.summary.total_fees.toFixed(2)} / ${data.summary.total_funding_paid.toFixed(2)}
+              </strong>
+            </div>
+          </section>
+
+          <section className="bot-grid">
+            {data.bots.map((bot) => (
+              <div className="card bot-card" key={`${bot.symbol}_${bot.market_type}`}>
+                <div className="bot-header">
+                  <div>
+                    <h3>{bot.symbol}</h3>
+                    <span className="tag">{bot.market_type}</span>
+                    <span className="tag">{bot.margin_mode}</span>
+                    <span className="tag">{bot.position_mode}</span>
+                    <span className="tag">{bot.leverage}x</span>
+                  </div>
+                  <span
+                    className={`status-pill ${
+                      bot.kill_switch_triggered
+                        ? "danger"
+                        : bot.running
+                        ? "ok"
+                        : "idle"
+                    }`}
+                  >
+                    {bot.kill_switch_triggered
+                      ? "KILL SWITCH"
+                      : bot.running
+                      ? "RUNNING"
+                      : "STOPPED"}
+                  </span>
+                </div>
+
+                <div className="bot-meta">
+                  <div>Active Model: <code>{bot.active_model_tag || "none"}</code></div>
+                  {bot.kill_switch_reason && (
+                    <div className="neg">Kill Reason: {bot.kill_switch_reason}</div>
+                  )}
+                </div>
+
+                <div className="bot-actions">
+                  {bot.running ? (
+                    <button
+                      className="secondary"
+                      disabled={busy}
+                      onClick={() => void runAction(() => stopBot(bot.symbol, bot.market_type))}
+                    >
+                      Stop Bot
+                    </button>
+                  ) : (
+                    <button
+                      disabled={busy || bot.kill_switch_triggered}
+                      onClick={() => void runAction(() => startBot(bot.symbol, bot.market_type))}
+                    >
+                      Start Bot
+                    </button>
+                  )}
+
+                  {bot.market_type !== "spot" && (
+                    <select
+                      aria-label={`Leverage ${bot.symbol}`}
+                      value={bot.leverage}
+                      disabled={busy}
+                      onChange={(e) =>
+                        void runAction(() =>
+                          setBotLeverage(bot.symbol, bot.market_type, Number(e.target.value))
+                        )
+                      }
+                    >
+                      <option value={1}>1x</option>
+                      <option value={2}>2x (Default)</option>
+                      <option value={3}>3x (Hard Max)</option>
+                    </select>
+                  )}
+
+                  {bot.kill_switch_triggered ? (
+                    <button
+                      className="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(() => resetKillSwitch(bot.symbol, bot.market_type))
+                      }
+                    >
+                      Reset Kill Switch
+                    </button>
+                  ) : (
+                    <button
+                      className="danger-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(() =>
+                          triggerKillSwitch(bot.symbol, bot.market_type, "manual_dashboard_halt")
+                        )
+                      }
+                    >
+                      Kill Switch
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </section>
+
+          <section className="card">
+            <h2>Equity &amp; Drawdown</h2>
+            <EquityChart points={data.equity_curve} />
+          </section>
+
+          <section className="card">
+            <h2>Trades</h2>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Symbol</th>
+                    <th>Market</th>
+                    <th>Side / Lev</th>
+                    <th>Qty</th>
+                    <th>Entry</th>
+                    <th>Exit</th>
+                    <th>Stop Loss</th>
+                    <th>Liq Px</th>
+                    <th>Fee / Fund</th>
+                    <th>PnL</th>
+                    <th>Status / Reason</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.trades.length === 0 ? (
+                    <tr>
+                      <td colSpan={12} className="muted">
+                        No demo trades recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    data.trades.map((t) => (
+                      <tr key={t.id}>
+                        <td>{t.id}</td>
+                        <td>{t.symbol}</td>
+                        <td>{t.market_type}</td>
+                        <td>
+                          {t.side} ({t.leverage}x)
+                        </td>
+                        <td>{t.qty.toFixed(4)}</td>
+                        <td>{t.entry_price.toFixed(2)}</td>
+                        <td>{t.exit_price !== null ? t.exit_price.toFixed(2) : "-"}</td>
+                        <td>{t.stop_loss.toFixed(2)}</td>
+                        <td>{t.liquidation_price !== null ? t.liquidation_price.toFixed(2) : "-"}</td>
+                        <td>
+                          ${t.fee.toFixed(2)} / ${t.funding_paid.toFixed(2)}
+                        </td>
+                        <td className={(t.pnl ?? 0) >= 0 ? "pos" : "neg"}>
+                          {t.pnl !== null ? `$${t.pnl.toFixed(2)}` : "-"}
+                        </td>
+                        <td>
+                          {t.status} {t.reason ? `(${t.reason})` : ""}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="card">
+            <h2>Model Versions &amp; Honest Baseline Comparisons</h2>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Version</th>
+                    <th>Symbol / Market</th>
+                    <th>Status</th>
+                    <th>Honest Assessment / Decision</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.models.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="muted">
+                        No model versions trained yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    data.models.map((m) => (
+                      <tr key={m.id}>
+                        <td><code>{m.version_tag}</code></td>
+                        <td>{m.symbol} ({m.market_type})</td>
+                        <td><span className="tag">{m.status}</span></td>
+                        <td>
+                          {m.decision_reason ||
+                            String(m.baseline_comparison?.honest_assessment || "-")}
+                        </td>
+                        <td>
+                          {m.status === "retired" && (
+                            <button
+                              className="secondary"
+                              disabled={busy}
+                              onClick={() =>
+                                void runAction(() =>
+                                  rollbackModel(m.symbol, m.market_type, m.id)
+                                )
+                              }
+                            >
+                              Rollback
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="two-col">
+            <div className="card">
+              <h2>Recent Alerts</h2>
+              {data.alerts.length === 0 ? (
+                <p className="muted">No alerts triggered.</p>
+              ) : (
+                <ul className="log-list">
+                  {data.alerts.map((a) => (
+                    <li key={a.id}>
+                      <span className="tag">{a.severity}</span> [{a.category}] {a.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="card">
+              <h2>Data Quality &amp; System Logs</h2>
+              {data.data_quality.length === 0 && data.logs.length === 0 ? (
+                <p className="muted">No logs yet.</p>
+              ) : (
+                <ul className="log-list">
+                  {data.data_quality.slice(0, 6).map((dq) => (
+                    <li key={`dq-${dq.id}`}>
+                      [DQ] {dq.symbol}/{dq.market_type} ({dq.timeframe}): +{dq.rows_inserted} rows,{" "}
+                      {dq.duplicates_found} dups, {dq.gaps_found} gaps
+                    </li>
+                  ))}
+                  {data.logs.slice(0, 8).map((l) => (
+                    <li key={`log-${l.id}`}>
+                      [{l.level}] {l.module}: {l.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
