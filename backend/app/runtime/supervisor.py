@@ -35,6 +35,7 @@ from app.execution.mt5_ea_executor import enqueue_mt5_demo_order
 from app.ml.walk_forward import load_model_and_predict_latest
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
+from app.risk.dynamic_leverage import get_leverage_bracket_cache, select_dynamic_leverage
 from app.risk.engine import AccountState, MarketSnapshot, OrderIntent, RiskEngine, get_or_create_bot_state
 from app.runtime.reconciler import (
     ExchangePositionSnapshot,
@@ -98,7 +99,7 @@ def collect_latest_demo_market_data(
     candle_limit: int = 50,
     funding_limit: int = 30,
     include_top30: bool = True,
-    top_n: int = 30,
+    top_n: int = 40,
     timeframe: str = "1h",
     http_client: httpx.Client | None = None,
 ) -> dict[str, object]:
@@ -143,26 +144,39 @@ def collect_latest_demo_market_data(
         rep_fr = ingest_funding_rates(session, fr_raw, "BTCUSDT", now_utc=now)
         summary["funding_inserted"] = rep_fr["rows_inserted"]
 
-        # 4. Top-N USDT-M perpetual universe (excludes new listings & wide spreads)
+        # 4. Top-N screened USDT-M perpetual universe + any coins with currently open positions
         if include_top30 and top_n > 0:
             try:
-                universe = fetch_top_usdtm_perpetuals(
-                    top_n=top_n, min_listing_age_days=90, max_spread_bps=10.0, now_utc=now, client=client
+                from app.scanner.all_coin import fetch_and_screen_all_usdtm_perpetuals
+
+                _, shortlist = fetch_and_screen_all_usdtm_perpetuals(
+                    shortlist_n=top_n, now_utc=now, client=client
+                )
+                open_fut_syms = list(
+                    session.scalars(
+                        select(Trade.symbol).where(
+                            Trade.market_type == MARKET_TYPE_FUTURES,
+                            Trade.status == "open",
+                        )
+                    ).all()
+                )
+                sync_symbols = list(
+                    dict.fromkeys([c.symbol for c in shortlist] + open_fut_syms)
                 )
                 collected_syms = 0
                 inserted_total = 0
-                for coin in universe:
-                    if coin.symbol == "BTCUSDT":
+                for sym in sync_symbols:
+                    if sym == "BTCUSDT":
                         collected_syms += 1
                         continue
                     try:
                         c_raw = fetch_binance_klines(
-                            coin.symbol, MARKET_TYPE_FUTURES, timeframe, limit=candle_limit, client=client
+                            sym, MARKET_TYPE_FUTURES, timeframe, limit=candle_limit, client=client
                         )
                         c_rep = ingest_candles(
                             session,
                             c_raw,
-                            coin.symbol,
+                            sym,
                             MARKET_TYPE_FUTURES,
                             timeframe,
                             "binance_demo_futures",
@@ -171,7 +185,7 @@ def collect_latest_demo_market_data(
                         collected_syms += 1
                         inserted_total += c_rep.rows_inserted
                     except Exception as exc:
-                        summary["errors"].append(f"{coin.symbol}: {redact_text(str(exc))}")
+                        summary["errors"].append(f"{sym}: {redact_text(str(exc))}")
                 summary["top30_symbols_collected"] = collected_syms
                 summary["top30_candles_inserted"] = inserted_total
             except Exception as exc:
@@ -413,7 +427,7 @@ class RuntimeSupervisor:
             session.commit()
             return {"bot": f"{bot.symbol}/{bot.market_type}", "action": "blocked_unapproved_model"}
 
-        # 4. Evaluate through non-overridable RiskEngine (applying REDUCE size_multiplier cleanly)
+        # 4. Dynamic per-coin leverage selection (for futures bots) + RiskEngine evaluation
         open_same = session.scalar(
             select(Trade).where(
                 Trade.symbol == sym,
@@ -425,6 +439,32 @@ class RuntimeSupervisor:
         effective_equity = account_equity * (
             0.5 if safety_decision.decision == DECISION_REDUCE else 1.0
         )
+
+        lev_override: int | None = None
+        coin_exch_max: int | None = None
+        lev_reason: str | None = None
+        mmr = 0.004
+        if bot.market_type == MARKET_TYPE_FUTURES and close_px > 0:
+            atr_pct = atr_14 / close_px
+            sl_dist_pct = max((atr_14 * 2.0) / close_px, 0.006)
+            planned_notional = (effective_equity * 0.01) / sl_dist_pct
+            bracket = get_leverage_bracket_cache().get_bracket(sym, notional_usdt=planned_notional)
+            mmr = bracket.mmr
+            lev_res = select_dynamic_leverage(
+                symbol=sym,
+                stop_loss_distance_pct=sl_dist_pct,
+                atr_pct=atr_pct,
+                safety_filter_decision=safety_decision.decision,
+                coin_exchange_max_leverage=bracket.max_leverage,
+                mmr=mmr,
+                notional_usdt=planned_notional,
+                manual_cap=bot.leverage if bot.leverage_mode == "manual" else None,
+                leverage_mode=bot.leverage_mode,
+            )
+            lev_override = lev_res.selected_leverage
+            coin_exch_max = lev_res.coin_exchange_max_leverage
+            lev_reason = lev_res.leverage_reason
+
         decision = RiskEngine().evaluate(
             session=session,
             intent=OrderIntent(
@@ -441,8 +481,11 @@ class RuntimeSupervisor:
                 has_open_position=(open_same is not None),
                 open_position_side=open_same.side if open_same else None,
             ),
-            market=MarketSnapshot(price=close_px, atr_14=atr_14),
+            market=MarketSnapshot(price=close_px, atr_14=atr_14, maintenance_margin_rate=mmr),
             now_utc=now,
+            leverage_override=lev_override,
+            coin_exchange_max_leverage=coin_exch_max,
+            leverage_reason=lev_reason,
         )
         if not decision.approved:
             sig_row = ScannerSignal(
@@ -492,6 +535,10 @@ class RuntimeSupervisor:
             estimated_cost=0.0018,
             entry_price=trade.entry_price,
             stop_loss=trade.stop_loss,
+            selected_leverage=decision.selected_leverage or decision.leverage,
+            coin_exchange_max_leverage=decision.coin_exchange_max_leverage,
+            leverage_reason=decision.leverage_reason,
+            confidence=confidence,
             action_taken="auto_demo_executed",
             reason=f"trade_id={trade.id} stop_order_id={trade.stop_order_id}",
             model_version_id=active_model.id if active_model else None,
@@ -624,7 +671,7 @@ class RuntimeSupervisor:
         collect_data: bool = True,
         candle_limit: int = 24,
         include_top30: bool = True,
-        top_n: int = 30,
+        top_n: int = 40,
         news_fetcher: Callable[[], NewsFeedSnapshot] = fetch_untrusted_news_snapshot,
         executor_factory: Callable[[str], BinanceDemoExecutor] | None = None,
         now_utc: datetime | None = None,

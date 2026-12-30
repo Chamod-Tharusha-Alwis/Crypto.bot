@@ -4,7 +4,7 @@ Enforces:
 - Maximum 5 open trades, strictly 1 per coin.
 - Total open risk <= 3% of equity, at most 1% risk per trade (leverage NEVER increases risk).
 - 3% UTC daily loss limit & persistent kill switch.
-- Default 2x leverage, hard max 3x, isolated margin, one-way mode, pre-liquidation SL.
+- Default 2x leverage, hard max 5x, isolated margin, one-way mode, pre-liquidation SL.
 - Correlation cap blocking highly correlated stacked exposure.
 """
 

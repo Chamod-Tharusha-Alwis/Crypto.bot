@@ -507,5 +507,213 @@ def test_live_account_summary_candles_positions_and_manual_close_endpoints(
                 assert any(
                     l.module == "positions" for l in s.scalars(select(SystemLog)).all()
                 )
+
+            # Live /api/market/symbols & /api/scanner/run-now endpoints (JWT-authenticated)
+            assert client.get("/api/market/symbols").status_code == 401
+            assert client.post("/api/scanner/run-now", json={}).status_code == 401
+
+            r_syms = client.get("/api/market/symbols?refresh=true", headers=headers)
+            assert r_syms.status_code == 200
+            syms_body = r_syms.json()
+            assert syms_body["count"] > 0
+            assert syms_body["shortlisted_count"] > 0
+            assert all("coin_exchange_max_leverage" in s for s in syms_body["symbols"][:10])
+
+            r_scan = client.post(
+                "/api/scanner/run-now",
+                json={"collect_candles": False, "shortlist_n": 10, "candle_limit": 30},
+                headers=headers,
+            )
+            assert r_scan.status_code == 200
+            scan_body = r_scan.json()
+            assert scan_body["total_perpetuals_screened"] > 0
+            assert scan_body["shortlisted_count"] > 0
+            assert scan_body["executed_trade_ids"] == []  # bot still STOPPED in signal_only!
     finally:
         get_settings.cache_clear()
+
+
+def test_all_market_ai_auto_demo_end_to_end_dynamic_leverage_and_reduce_1x(
+    migrated_db, tmp_path: Path
+) -> None:
+    """Verify ALL_MARKET_AI -> dynamic 1x-5x leverage -> RiskEngine (1% risk) ->
+    BinanceDemoExecutor (isolated + set_leverage + entry + SL + TP + idempotency + REDUCE=1x)."""
+    from app.execution.binance_demo import BinanceDemoExecutor
+    from app.ml.walk_forward import save_model_artifact
+    from app.risk.engine import get_or_create_bot_state
+    from app.safety import EXECUTION_MODE_AUTO_DEMO
+    from app.scanner.all_coin import UNIVERSAL_FEATURE_COLS, build_cross_coin_features
+    import lightgbm as lgb
+    import pandas as pd
+
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=timezone.utc)
+    old_dt = now - timedelta(days=200)
+
+    class _RecordingDemoExchange:
+        def __init__(self) -> None:
+            self.urls = {"api": {"fapiPrivate": "https://demo-fapi.binance.com/fapi/v1"}}
+            self.margin_calls: list[tuple[str, str]] = []
+            self.leverage_calls: list[tuple[int, str]] = []
+            self.orders: list[dict] = []
+
+        def set_position_mode(self, _hedged, _sym): pass
+
+        def set_margin_mode(self, mode, sym):
+            self.margin_calls.append((mode, sym))
+
+        def set_leverage(self, lev, sym):
+            self.leverage_calls.append((int(lev), sym))
+
+        def create_order(self, symbol, type, side, amount, price=None, params=None):
+            self.orders.append({"symbol": symbol, "type": type, "side": side, "amount": amount, "params": params})
+            if type == "STOP_MARKET":
+                return {"id": f"sl-{len(self.orders)}"}
+            if type == "TAKE_PROFIT_MARKET":
+                return {"id": f"tp-{len(self.orders)}"}
+            return {"id": f"mkt-{len(self.orders)}", "filled": amount}
+
+    with Session(migrated_db) as session:
+        # Seed calm steady uptrend (~1% hourly ATR -> dynamic leverage selects 4x or 5x!)
+        t0 = now - timedelta(hours=320)
+        for sym, base_px in (("BTCUSDT", 65_000.0), ("SOLUSDT", 150.0)):
+            rets = np.where(np.arange(320) % 4 == 0, -0.001, 0.0015)
+            close = base_px * np.exp(np.cumsum(rets))
+            open_ = np.roll(close, 1)
+            open_[0] = base_px
+            recs = [
+                CandleRecord(
+                    symbol=sym,
+                    market_type=MARKET_TYPE_FUTURES,
+                    timeframe="1h",
+                    open_time=t0 + timedelta(hours=i),
+                    close_time=t0 + timedelta(hours=i + 1),
+                    open=float(open_[i]),
+                    high=float(max(open_[i], close[i]) * 1.003),
+                    low=float(min(open_[i], close[i]) * 0.997),
+                    close=float(close[i]),
+                    volume=500.0,
+                    source="test_e2e",
+                )
+                for i in range(320)
+            ]
+            ingest_candles(session, recs, sym, MARKET_TYPE_FUTURES, "1h", "test_e2e", now_utc=now + timedelta(minutes=5))
+
+        # Train a universal model that emits high bullish probability on the uptrend features
+        from app.collector.service import load_candles_df
+
+        df_btc = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, "1h")
+        feat = build_cross_coin_features(df_btc).dropna(subset=list(UNIVERSAL_FEATURE_COLS))
+        y = np.ones(len(feat), dtype=int)
+        y[0] = 0
+        booster = lgb.train(
+            {"objective": "binary", "verbose": -1, "min_data_in_leaf": 1, "num_leaves": 4},
+            lgb.Dataset(feat[list(UNIVERSAL_FEATURE_COLS)], label=y),
+            num_boost_round=15,
+        )
+        art = save_model_artifact(booster, tmp_path, ALL_MARKET_AI_SYMBOL, MARKET_TYPE_FUTURES, "e2e_v1", {})
+
+        from app.db.models import ModelVersion
+
+        mv = ModelVersion(
+            symbol=ALL_MARKET_AI_SYMBOL,
+            market_type=MARKET_TYPE_FUTURES,
+            timeframe="1h",
+            version_tag="e2e_v1",
+            artifact_path=str(art),
+            train_start=t0,
+            train_end=now,
+            val_start=t0,
+            val_end=now,
+            metrics_json={"total_return_pct": 0.12, "sharpe": 1.4},
+            baseline_comparison_json={"honest_assessment": "test_approved"},
+            status="active",
+            approved_for_auto=True,
+        )
+        session.add(mv)
+        session.flush()
+
+        bot = get_or_create_bot_state(
+            session, ALL_MARKET_AI_SYMBOL, MARKET_TYPE_FUTURES, leverage=2, leverage_mode="auto"
+        )
+        bot.active_model_id = mv.id
+        bot.running = True
+        bot.execution_mode = EXECUTION_MODE_AUTO_DEMO
+        session.commit()
+
+        screened = [
+            ScreenedCoin("BTCUSDT", "TRADING", 2e9, 2.0, 65000.0, 65000.0, 1.0, 0.0001, old_dt, True, None, 10.0),
+            ScreenedCoin("SOLUSDT", "TRADING", 5e8, 3.0, 150.0, 150.0, 2.0, 0.0001, old_dt, True, None, 9.0),
+        ]
+        calm_news = lambda: NewsFeedSnapshot(
+            fetched_at_utc=now - timedelta(minutes=5),
+            feeds_succeeded=["coindesk", "decrypt", "federal_reserve"],
+            items=[UntrustedNewsItem("coindesk", "Calm session", "", now, "INFO")],
+        )
+        fake_ex = _RecordingDemoExchange()
+        ex_factory = lambda mtype: BinanceDemoExecutor(mtype, exchange=fake_ex)
+
+        # 1. Run ALL_MARKET_AI auto_demo scan -> executes with dynamic leverage (1x..5x), SL + TP!
+        res = run_all_market_ai_scan(
+            session=session,
+            collect_candles=False,
+            min_edge_pct=0.0005,
+            now_utc=now,
+            news_fetcher=calm_news,
+            executor_factory=ex_factory,
+            screened_override=(screened, screened),
+        )
+        assert len(res["executed_trade_ids"]) >= 1
+        assert len(fake_ex.margin_calls) >= 1
+        assert all(m == "isolated" for m, _ in fake_ex.margin_calls)
+        assert len(fake_ex.leverage_calls) >= 1
+        selected_lev = fake_ex.leverage_calls[0][0]
+        assert 2 <= selected_lev <= FUTURES_MAX_LEVERAGE  # calm coin auto-selects >1x up to 5x!
+
+        order_types = [o["type"] for o in fake_ex.orders]
+        assert "market" in order_types
+        assert "STOP_MARKET" in order_types
+        assert "TAKE_PROFIT_MARKET" in order_types
+
+        open_trades = list(session.scalars(select(Trade).where(Trade.status == "open")).all())
+        assert len(open_trades) == len(res["executed_trade_ids"])
+        for t in open_trades:
+            assert t.selected_leverage == t.leverage
+            assert 1 <= t.leverage <= FUTURES_MAX_LEVERAGE
+            assert t.coin_exchange_max_leverage is not None
+            assert t.leverage_reason and "Auto" in t.leverage_reason
+            assert t.stop_order_id is not None
+
+        # 2. Re-running same bar is strictly idempotent & never re-calls set_leverage on open coin (-4161 guard)!
+        orders_before = len(fake_ex.orders)
+        lev_calls_before = len(fake_ex.leverage_calls)
+        run_all_market_ai_scan(
+            session=session,
+            collect_candles=False,
+            min_edge_pct=0.0005,
+            now_utc=now,
+            news_fetcher=calm_news,
+            executor_factory=ex_factory,
+            screened_override=(screened, screened),
+        )
+        assert len(fake_ex.orders) == orders_before
+        assert len(fake_ex.leverage_calls) == lev_calls_before
+
+        # 3. Under REDUCE safety decision (partial RSS outage), dynamic leverage MUST force 1x!
+        reduce_news = lambda: NewsFeedSnapshot(
+            fetched_at_utc=now - timedelta(minutes=5),
+            feeds_succeeded=["coindesk", "decrypt"],
+            feeds_failed={"federal_reserve": "timeout"},
+            items=[UntrustedNewsItem("coindesk", "Calm session", "", now, "INFO")],
+        )
+        res_red = run_all_market_ai_scan(
+            session=session,
+            collect_candles=False,
+            min_edge_pct=0.0005,
+            now_utc=now,
+            news_fetcher=reduce_news,
+            executor_factory=ex_factory,
+            screened_override=(screened, screened),
+        )
+        assert res_red["safety_decision"]["decision"] == "REDUCE"
+        assert all(s["selected_leverage"] == 1 for s in res_red["top_signals"])
+

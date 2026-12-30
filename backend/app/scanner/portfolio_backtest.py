@@ -6,7 +6,7 @@ Guarantees:
 - Next-bar open entry with fees, spread, slippage, 8h funding rates, and isolated liquidation.
 - Exit by stop-loss (well before liquidation), take-profit, or time limit, then re-scan.
 - Max 5 open trades, 1 per coin, <= 1% per trade, <= 3% total open risk, 3% daily loss limit,
-  correlation cap, default 2x isolated leverage (hard max 3x).
+  correlation cap, default 2x isolated leverage (hard max 5x).
 """
 
 from __future__ import annotations

@@ -4,7 +4,7 @@ Hard safety guarantees:
 1. Calls `exchange.enable_demo_trading(True)` (never `set_sandbox_mode`).
 2. Removes unused COIN-M (`dapi*`) endpoints and asserts EVERY remaining URL targets
    ONLY `demo-fapi.binance.com` or `demo-api.binance.com`.
-3. Enforces isolated margin, one-way mode, leverage <= 3x on futures; 1x long-only on spot.
+3. Enforces isolated margin, one-way mode, leverage <= 5x on futures; 1x long-only on spot.
 4. Places an exchange-side stop-loss strictly well before liquidation after every entry.
 5. FAIL-CLOSE: If exchange stop-loss placement fails or lacks an order ID, immediately
    market-closes the open position and raises `StopLossPlacementFailedError`.
