@@ -21,12 +21,18 @@ from app.collector.binance_public import (
 from app.collector.service import load_candles_df
 from app.config import get_settings
 from app.db.models import BotState, EquitySnapshot, ScannerSignal, Trade
-from app.execution.binance_demo import BinanceDemoExecutor, build_binance_demo_client
+from app.execution.binance_demo import (
+    BinanceDemoExecutor,
+    _ccxt_symbol,
+    build_binance_demo_client,
+)
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
 from app.risk.dynamic_leverage import get_leverage_bracket_cache
 from app.risk.engine import RiskDecision
+from app.runtime.reconciler import normalize_exchange_symbol
 from app.safety import (
+    ACCOUNT_ENV_DEMO,
     MARKET_TYPE_FUTURES,
     MARKET_TYPE_MT5_DEMO,
     MARKET_TYPE_SPOT,
@@ -148,9 +154,23 @@ def fetch_live_account_summary(
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
-    # DB-level trade & risk stats (always available even if exchange is degraded)
-    open_trades = list(session.scalars(select(Trade).where(Trade.status == "open")).all())
-    closed_trades = list(session.scalars(select(Trade).where(Trade.status == "closed")).all())
+    # DB-level trade & risk stats (strictly account_env='demo')
+    open_trades = list(
+        session.scalars(
+            select(Trade).where(
+                Trade.account_env == ACCOUNT_ENV_DEMO,
+                Trade.status == "open",
+            )
+        ).all()
+    )
+    closed_trades = list(
+        session.scalars(
+            select(Trade).where(
+                Trade.account_env == ACCOUNT_ENV_DEMO,
+                Trade.status == "closed",
+            )
+        ).all()
+    )
     today_realized = sum(
         float(t.pnl or 0.0)
         for t in closed_trades
@@ -158,10 +178,14 @@ def fetch_live_account_summary(
     )
     wins = sum(1 for t in closed_trades if (t.pnl or 0.0) > 0)
     win_rate = (wins / len(closed_trades)) if closed_trades else 0.0
-    total_open_risk_pct = sum(float(t.risk_pct or 0.01) for t in open_trades)
 
     eq_snaps = list(
-        session.scalars(select(EquitySnapshot).order_by(EquitySnapshot.timestamp.desc()).limit(200)).all()
+        session.scalars(
+            select(EquitySnapshot)
+            .where(EquitySnapshot.account_env == ACCOUNT_ENV_DEMO)
+            .order_by(EquitySnapshot.timestamp.desc())
+            .limit(200)
+        ).all()
     )
     max_drawdown_pct = max((float(e.drawdown_pct) for e in eq_snaps), default=0.0)
 
@@ -178,7 +202,7 @@ def fetch_live_account_summary(
     }
     spot_available = 0.0
     spot_total = 0.0
-    exchange_open_count = 0
+    exchange_open_keys: set[tuple[str, str]] = set()
 
     has_keys = bool(settings.binance_demo_api_key and settings.binance_demo_api_secret)
     if not has_keys and futures_exchange is None and spot_exchange is None:
@@ -192,12 +216,14 @@ def fetch_live_account_summary(
             fx = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
             f_bal = fx.fetch_balance()
             futures_metrics = parse_binance_demo_futures_balance(f_bal)
-            # Count active non-zero exchange positions if present in raw info
+            # Track active non-zero exchange positions using the same normalized (symbol, market_type) key
             info_pos = (f_bal.get("info") or {}).get("positions") if isinstance(f_bal, dict) else None
             if isinstance(info_pos, list):
-                exchange_open_count = sum(
-                    1 for p in info_pos if abs(_safe_float(p.get("positionAmt"))) > 0
-                )
+                for p in info_pos:
+                    if abs(_safe_float(p.get("positionAmt"))) > 0:
+                        norm_s = normalize_exchange_symbol(p.get("symbol"))
+                        if norm_s:
+                            exchange_open_keys.add((norm_s, MARKET_TYPE_FUTURES))
         except Exception as exc:
             degraded = True
             degraded_reasons.append(f"Futures demo balance unavailable: {redact_text(str(exc))}")
@@ -215,7 +241,15 @@ def fetch_live_account_summary(
 
     ref_equity = futures_metrics["wallet_balance_usdt"] or 10_000.0
     daily_loss_used_pct = max(0.0, (-today_realized / ref_equity)) if ref_equity > 0 else 0.0
-    open_positions_count = max(len(open_trades), exchange_open_count)
+
+    # Union of DB open demo positions and live exchange open positions -> matches /api/positions/live 1:1
+    db_open_keys = {(normalize_exchange_symbol(t.symbol), t.market_type) for t in open_trades}
+    reconciled_keys = db_open_keys | exchange_open_keys
+    open_positions_count = len(reconciled_keys)
+    exchange_only_count = len(exchange_open_keys - db_open_keys)
+    total_open_risk_pct = (
+        sum(float(t.risk_pct or 0.01) for t in open_trades) + exchange_only_count * 0.01
+    )
 
     return {
         **futures_metrics,
@@ -598,22 +632,149 @@ def fetch_live_candles_with_forming(
     }
 
 
+def fetch_live_demo_exchange_positions(
+    futures_exchange: Any | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], bool]:
+    """Fetch live non-zero USDT-M Futures positions & open SL/TP orders from Binance Demo.
+
+    Returns (positions_by_symbol, orders_by_symbol, exchange_checked).
+    Strictly demo-fapi.binance.com via CCXT enable_demo_trading(True). Never crashes on missing keys.
+    """
+    settings = get_settings()
+    if futures_exchange is None and not (
+        settings.binance_demo_api_key and settings.binance_demo_api_secret
+    ):
+        return {}, {}, False
+
+    try:
+        ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
+        if hasattr(ex, "options") and isinstance(ex.options, dict):
+            ex.options["warnOnFetchOpenOrdersWithoutSymbol"] = False
+            fo = ex.options.get("fetchOpenOrders")
+            if isinstance(fo, dict):
+                fo["warnWithoutSymbol"] = False
+            else:
+                ex.options["fetchOpenOrders"] = {"warnWithoutSymbol": False}
+
+        raw_positions = ex.fetch_positions() if hasattr(ex, "fetch_positions") else []
+        pos_map: dict[str, dict[str, Any]] = {}
+        for p in raw_positions or []:
+            if not isinstance(p, dict):
+                continue
+            info = p.get("info") if isinstance(p.get("info"), dict) else {}
+            pos_amt = _safe_float(info.get("positionAmt"), 0.0)
+            contracts = abs(_safe_float(p.get("contracts"), 0.0)) or abs(pos_amt)
+            if contracts <= 0:
+                continue
+            sym = normalize_exchange_symbol(p.get("symbol") or info.get("symbol"))
+            if not sym:
+                continue
+            raw_side = str(p.get("side") or "").lower()
+            if raw_side in ("long", "short"):
+                side = raw_side
+            else:
+                side = "long" if pos_amt >= 0 else "short"
+
+            entry = _safe_float(p.get("entryPrice"), _safe_float(info.get("entryPrice"), 0.0))
+            mark = _safe_float(p.get("markPrice"), _safe_float(info.get("markPrice"), entry))
+            lev = max(1, int(round(_safe_float(p.get("leverage"), _safe_float(info.get("leverage"), 1.0)))))
+            margin_mode = str(p.get("marginMode") or info.get("marginType") or "isolated").lower()
+            notional = abs(_safe_float(p.get("notional"), _safe_float(info.get("notional"), entry * contracts)))
+            margin_used = _safe_float(
+                p.get("initialMargin"),
+                _safe_float(
+                    info.get("positionInitialMargin"),
+                    _safe_float(info.get("isolatedWallet"), (notional / lev) if lev > 0 else notional),
+                ),
+            )
+            unrealized_raw = p.get("unrealizedPnl")
+            if unrealized_raw is None:
+                unrealized_raw = info.get("unRealizedProfit")
+            if unrealized_raw is not None and unrealized_raw != "":
+                unrealized = _safe_float(unrealized_raw)
+            else:
+                unrealized = (mark - entry) * contracts if side == "long" else (entry - mark) * contracts
+            liq = _safe_float(p.get("liquidationPrice"), _safe_float(info.get("liquidationPrice"), 0.0))
+            ts_ms = int(_safe_float(p.get("timestamp"), _safe_float(info.get("updateTime"), 0.0)))
+
+            pos_map[sym] = {
+                "symbol": sym,
+                "side": side,
+                "qty": contracts,
+                "entry_price": entry,
+                "mark_price": mark,
+                "leverage": lev,
+                "margin_mode": margin_mode,
+                "margin_used_usdt": margin_used,
+                "notional_usdt": notional if notional > 0 else entry * contracts,
+                "unrealized_pnl_usdt": unrealized,
+                "liquidation_price": liq if liq > 0 else None,
+                "timestamp_ms": ts_ms if ts_ms > 0 else None,
+            }
+
+        # Best-effort fetch of open SL / TP orders on Binance Demo
+        orders_map: dict[str, dict[str, Any]] = {}
+        if pos_map and hasattr(ex, "fetch_open_orders"):
+            try:
+                open_orders = ex.fetch_open_orders() or []
+                for o in open_orders:
+                    if not isinstance(o, dict):
+                        continue
+                    o_info = o.get("info") if isinstance(o.get("info"), dict) else {}
+                    sym = normalize_exchange_symbol(o.get("symbol") or o_info.get("symbol"))
+                    if sym not in pos_map:
+                        continue
+                    otype = str(o.get("type") or o_info.get("type") or "").upper()
+                    stop_px = _safe_float(o.get("stopPrice"), _safe_float(o_info.get("stopPrice"), 0.0))
+                    if stop_px <= 0:
+                        continue
+                    slot = orders_map.setdefault(sym, {})
+                    if "TAKE_PROFIT" in otype:
+                        slot["take_profit"] = stop_px
+                        slot["tp_order_id"] = str(o.get("id") or o_info.get("orderId") or "")
+                    elif "STOP" in otype:
+                        slot["stop_loss"] = stop_px
+                        slot["stop_order_id"] = str(o.get("id") or o_info.get("orderId") or "")
+            except Exception:
+                pass
+
+        return pos_map, orders_map, True
+    except Exception:
+        return {}, {}, False
+
+
 def fetch_live_positions(
     session: Session,
     mark_prices_override: dict[str, float] | None = None,
     client: httpx.Client | None = None,
+    futures_exchange: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Combine open DB trades with live Binance Demo mark prices, PnL, ROI%, and distance-to-SL."""
+    """Combine open demo DB trades WITH live Binance Demo exchange positions (handling BTC/USDT:USDT vs BTCUSDT).
+
+    Returns every active position tagged with source: 'db+exchange' | 'exchange_only' | 'db_only'.
+    NEVER drops an active Binance Demo position just because the DB row is missing or marked closed.
+    """
     assert_paper_demo_mode(get_settings().trading_mode)
     open_trades = list(
         session.scalars(
-            select(Trade).where(Trade.status == "open").order_by(Trade.opened_at.desc())
+            select(Trade)
+            .where(Trade.account_env == ACCOUNT_ENV_DEMO, Trade.status == "open")
+            .order_by(Trade.opened_at.desc())
         ).all()
     )
-    if not open_trades:
+
+    # Fetch live non-zero positions directly from Binance Demo Futures (demo-fapi.binance.com)
+    ex_pos_map, ex_orders_map, _ex_checked = fetch_live_demo_exchange_positions(
+        futures_exchange=futures_exchange
+    )
+
+    if not open_trades and not ex_pos_map:
         return []
 
-    fut_syms = sorted({t.symbol for t in open_trades if t.market_type == MARKET_TYPE_FUTURES})
+    fut_syms = sorted(
+        {normalize_exchange_symbol(t.symbol) for t in open_trades if t.market_type == MARKET_TYPE_FUTURES}
+        | set(ex_pos_map.keys())
+    )
     mark_map = (
         dict(mark_prices_override)
         if mark_prices_override is not None
@@ -638,42 +799,77 @@ def fetch_live_positions(
                 http.close()
 
     results: list[dict[str, Any]] = []
+    matched_ex_syms: set[str] = set()
+
     for t in open_trades:
-        if t.market_type == MARKET_TYPE_SPOT:
-            mark = mark_map.get(f"spot:{t.symbol}") or mark_map.get(t.symbol) or float(t.entry_price)
-        elif t.market_type == MARKET_TYPE_MT5_DEMO:
-            df_c = load_candles_df(session, t.symbol, MARKET_TYPE_MT5_DEMO, "1h")
-            mark = float(df_c["close"].iloc[-1]) if not df_c.empty else float(t.entry_price)
+        norm_sym = normalize_exchange_symbol(t.symbol)
+        ex_pos = ex_pos_map.get(norm_sym) if t.market_type == MARKET_TYPE_FUTURES else None
+        ex_ord = ex_orders_map.get(norm_sym, {}) if t.market_type == MARKET_TYPE_FUTURES else {}
+
+        if ex_pos is not None:
+            matched_ex_syms.add(norm_sym)
+            source = "db+exchange"
+            side = ex_pos["side"]
+            qty = float(ex_pos["qty"])
+            entry = float(ex_pos["entry_price"]) if ex_pos["entry_price"] > 0 else float(t.entry_price)
+            mark = (
+                mark_map.get(norm_sym)
+                or float(ex_pos["mark_price"])
+                or entry
+            )
+            lev = max(1, int(ex_pos["leverage"] or t.selected_leverage or t.leverage or 1))
+            notional = float(ex_pos["notional_usdt"]) if ex_pos["notional_usdt"] > 0 else (entry * qty)
+            margin_used = float(ex_pos["margin_used_usdt"]) if ex_pos["margin_used_usdt"] > 0 else (notional / lev)
+            unrealized = (
+                float(ex_pos["unrealized_pnl_usdt"])
+                if mark_prices_override is None
+                else ((mark - entry) * qty if side == "long" else (entry - mark) * qty)
+            )
+            liq = ex_pos["liquidation_price"] or t.liquidation_price
+            sl = float(ex_ord.get("stop_loss") or t.stop_loss or 0.0)
+            tp = ex_ord.get("take_profit") or t.take_profit
+            stop_order_id = ex_ord.get("stop_order_id") or t.stop_order_id
+            margin_mode = ex_pos["margin_mode"] or t.margin_mode
         else:
-            mark = mark_map.get(t.symbol) or float(t.entry_price)
+            source = "db_only"
+            side = t.side
+            qty = float(t.qty)
+            entry = float(t.entry_price)
+            if t.market_type == MARKET_TYPE_SPOT:
+                mark = mark_map.get(f"spot:{t.symbol}") or mark_map.get(norm_sym) or entry
+            elif t.market_type == MARKET_TYPE_MT5_DEMO:
+                df_c = load_candles_df(session, t.symbol, MARKET_TYPE_MT5_DEMO, "1h")
+                mark = float(df_c["close"].iloc[-1]) if not df_c.empty else entry
+            else:
+                mark = mark_map.get(norm_sym) or entry
+            lev = max(1, int(t.selected_leverage or t.leverage or 1))
+            notional = entry * qty
+            margin_used = notional / lev
+            unrealized = (mark - entry) * qty if side == "long" else (entry - mark) * qty
+            liq = t.liquidation_price
+            sl = float(t.stop_loss or 0.0)
+            tp = t.take_profit
+            stop_order_id = t.stop_order_id
+            margin_mode = t.margin_mode
 
-        entry = float(t.entry_price)
-        qty = float(t.qty)
-        lev = max(1, int(t.selected_leverage or t.leverage or 1))
-        notional = entry * qty
-        margin_used = notional / lev
-        unrealized = (mark - entry) * qty if t.side == "long" else (entry - mark) * qty
         roi_pct = (unrealized / margin_used) if margin_used > 0 else 0.0
-
-        sl = float(t.stop_loss)
         if mark > 0 and sl > 0:
-            dist_to_sl = ((mark - sl) / mark) if t.side == "long" else ((sl - mark) / mark)
+            dist_to_sl = ((mark - sl) / mark) if side == "long" else ((sl - mark) / mark)
         else:
             dist_to_sl = 0.0
 
-        liq = t.liquidation_price
         if liq is None and t.market_type != MARKET_TYPE_SPOT and entry > 0:
             try:
-                liq = estimate_isolated_liquidation_price(t.side, entry, lev)
+                liq = estimate_isolated_liquidation_price(side, entry, lev)
             except Exception:
                 liq = None
 
         results.append(
             {
                 "id": t.id,
-                "symbol": t.symbol,
+                "symbol": norm_sym or t.symbol,
                 "market_type": t.market_type,
-                "side": t.side,
+                "side": side,
                 "qty": qty,
                 "entry_price": entry,
                 "mark_price": round(mark, 6),
@@ -681,20 +877,112 @@ def fetch_live_positions(
                 "selected_leverage": lev,
                 "coin_exchange_max_leverage": t.coin_exchange_max_leverage,
                 "leverage_reason": t.leverage_reason,
-                "margin_mode": t.margin_mode,
+                "margin_mode": margin_mode,
                 "margin_used_usdt": round(margin_used, 4),
                 "notional_usdt": round(notional, 4),
                 "unrealized_pnl_usdt": round(unrealized, 4),
                 "unrealized_pnl_pct": round(roi_pct, 6),
                 "stop_loss": sl,
-                "take_profit": t.take_profit,
+                "take_profit": tp,
                 "liquidation_price": round(liq, 6) if liq is not None else None,
                 "distance_to_sl_pct": round(dist_to_sl, 6),
-                "stop_order_id": t.stop_order_id,
+                "stop_order_id": stop_order_id,
                 "opened_at": t.opened_at.isoformat() if t.opened_at else None,
+                "source": source,
             }
         )
+
+    # Surface ALL exchange-only active positions (never drop an active Binance Demo position!)
+    for sym, ex_pos in sorted(ex_pos_map.items()):
+        if sym in matched_ex_syms:
+            continue
+        ex_ord = ex_orders_map.get(sym, {})
+        side = ex_pos["side"]
+        qty = float(ex_pos["qty"])
+        entry = float(ex_pos["entry_price"])
+        mark = mark_map.get(sym) or float(ex_pos["mark_price"]) or entry
+        lev = max(1, int(ex_pos["leverage"] or 1))
+        notional = float(ex_pos["notional_usdt"]) if ex_pos["notional_usdt"] > 0 else (entry * qty)
+        margin_used = float(ex_pos["margin_used_usdt"]) if ex_pos["margin_used_usdt"] > 0 else (notional / lev)
+        unrealized = (
+            float(ex_pos["unrealized_pnl_usdt"])
+            if mark_prices_override is None
+            else ((mark - entry) * qty if side == "long" else (entry - mark) * qty)
+        )
+        roi_pct = (unrealized / margin_used) if margin_used > 0 else 0.0
+        sl = float(ex_ord.get("stop_loss") or 0.0)
+        tp = ex_ord.get("take_profit")
+        stop_order_id = ex_ord.get("stop_order_id")
+        if mark > 0 and sl > 0:
+            dist_to_sl = ((mark - sl) / mark) if side == "long" else ((sl - mark) / mark)
+        else:
+            dist_to_sl = 0.0
+        liq = ex_pos["liquidation_price"]
+        if liq is None and entry > 0:
+            try:
+                liq = estimate_isolated_liquidation_price(side, entry, lev)
+            except Exception:
+                liq = None
+        opened_iso = (
+            datetime.fromtimestamp(ex_pos["timestamp_ms"] / 1000.0, tz=timezone.utc).isoformat()
+            if ex_pos.get("timestamp_ms")
+            else None
+        )
+
+        results.append(
+            {
+                "id": 0,
+                "symbol": sym,
+                "market_type": MARKET_TYPE_FUTURES,
+                "side": side,
+                "qty": qty,
+                "entry_price": entry,
+                "mark_price": round(mark, 6),
+                "leverage": lev,
+                "selected_leverage": lev,
+                "coin_exchange_max_leverage": None,
+                "leverage_reason": "Live Binance Demo position (no matching open DB trade row)",
+                "margin_mode": ex_pos["margin_mode"] or "isolated",
+                "margin_used_usdt": round(margin_used, 4),
+                "notional_usdt": round(notional, 4),
+                "unrealized_pnl_usdt": round(unrealized, 4),
+                "unrealized_pnl_pct": round(roi_pct, 6),
+                "stop_loss": sl,
+                "take_profit": tp,
+                "liquidation_price": round(liq, 6) if liq is not None else None,
+                "distance_to_sl_pct": round(dist_to_sl, 6),
+                "stop_order_id": stop_order_id,
+                "opened_at": opened_iso,
+                "source": "exchange_only",
+            }
+        )
+
     return results
+
+
+def _cancel_symbol_open_orders_safe(exchange: Any, ccxt_symbol: str, norm_symbol: str) -> int:
+    """Best-effort cancel of open SL/TP orders on Binance Demo after/during manual close."""
+    cancelled = 0
+    try:
+        if hasattr(exchange, "cancel_all_orders"):
+            exchange.cancel_all_orders(ccxt_symbol)
+            return 1
+    except Exception:
+        pass
+    try:
+        if hasattr(exchange, "fetch_open_orders") and hasattr(exchange, "cancel_order"):
+            for o in exchange.fetch_open_orders(ccxt_symbol) or []:
+                oid = o.get("id")
+                osym = normalize_exchange_symbol(o.get("symbol") or (o.get("info") or {}).get("symbol"))
+                if oid and (not osym or osym == norm_symbol):
+                    try:
+                        exchange.cancel_order(oid, ccxt_symbol)
+                        cancelled += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return cancelled
 
 
 def close_open_demo_position(
@@ -704,44 +992,127 @@ def close_open_demo_position(
     reason: str = "manual_dashboard_emergency_close",
     executor: BinanceDemoExecutor | None = None,
     mark_price_override: float | None = None,
+    futures_exchange: Any | None = None,
 ) -> dict[str, Any]:
-    """Manually close an open demo position, log audit trail, and dispatch alert."""
+    """Manually close an open demo position (DB+exchange, DB-only, OR exchange_only),
+    with fail-safe SL cleanup, audit log, and alert."""
     assert_paper_demo_mode(get_settings().trading_mode)
-    sym = symbol.upper().strip()
+    sym = normalize_exchange_symbol(symbol)
+    if not sym:
+        raise ValueError("symbol is required.")
+
     trade = session.scalar(
         select(Trade)
         .where(
+            Trade.account_env == ACCOUNT_ENV_DEMO,
             Trade.symbol == sym,
             Trade.market_type == market_type,
             Trade.status == "open",
         )
         .order_by(Trade.opened_at.desc())
     )
-    if trade is None:
-        raise LookupError(f"No open demo position found for {sym}/{market_type}.")
 
     settings = get_settings()
     mark = mark_price_override
     if mark is None and market_type == MARKET_TYPE_FUTURES:
         mark = fetch_demo_mark_prices([sym]).get(sym)
+
+    # Handle exchange_only position (active on Binance Demo with no open DB row)!
+    if trade is None:
+        if market_type != MARKET_TYPE_FUTURES:
+            raise LookupError(f"No open demo position found for {sym}/{market_type}.")
+        ex_client = futures_exchange or (executor.exchange if executor is not None else None)
+        ex_pos_map, ex_ord_map, _ = fetch_live_demo_exchange_positions(futures_exchange=ex_client)
+        ex_pos = ex_pos_map.get(sym)
+        if ex_pos is None:
+            raise LookupError(f"No open demo position found for {sym}/{market_type}.")
+
+        fallback_px = mark or float(ex_pos["mark_price"]) or float(ex_pos["entry_price"])
+        ex_ord = ex_ord_map.get(sym, {})
+        ex_sl = float(ex_ord.get("stop_loss") or 0.0)
+        entry_px = float(ex_pos["entry_price"]) if ex_pos["entry_price"] > 0 else fallback_px
+        safe_sl = (
+            ex_sl
+            if ex_sl > 0
+            else (entry_px * 0.98 if ex_pos["side"] == "long" else entry_px * 1.02)
+        )
+        safe_lev = min(max(int(ex_pos["leverage"] or 1), 1), 20)
+
+        # Create an audit Trade record strictly in demo env so history + close flow stay unified
+        trade = Trade(
+            account_env=ACCOUNT_ENV_DEMO,
+            symbol=sym,
+            broker=f"binance_demo_{market_type}",
+            market_type=market_type,
+            leverage=safe_lev,
+            selected_leverage=safe_lev,
+            margin_mode="isolated",
+            side=ex_pos["side"],
+            qty=float(ex_pos["qty"]),
+            entry_price=entry_px,
+            stop_loss=safe_sl,
+            take_profit=ex_ord.get("take_profit"),
+            stop_order_id=ex_ord.get("stop_order_id"),
+            liquidation_price=ex_pos.get("liquidation_price"),
+            status="open",
+            reason=f"exchange_only_manual_close:{reason}",
+        )
+        session.add(trade)
+        session.flush()
+
+        active_exec = executor or BinanceDemoExecutor(
+            market_type=market_type, exchange=futures_exchange
+        )
+        ccxt_sym = _ccxt_symbol(sym, market_type)
+        _cancel_symbol_open_orders_safe(active_exec.exchange, ccxt_sym, sym)
+        trade = active_exec.close_position_market(
+            session, trade, exit_price_fallback=fallback_px, reason=f"exchange_only_{reason}"
+        )
+        _cancel_symbol_open_orders_safe(active_exec.exchange, ccxt_sym, sym)
+
+        msg = (
+            f"Manual close executed for EXCHANGE-ONLY {trade.symbol}/{trade.market_type} "
+            f"({trade.side} {trade.leverage}x): entry={trade.entry_price:.4f}, "
+            f"exit={trade.exit_price:.4f}, pnl=${(trade.pnl or 0.0):.2f} (SL orders cleaned)."
+        )
+        record_system_log(session, "WARNING", "positions", msg)
+        dispatch_alert(session, "WARNING", "manual_position_close", msg)
+
+        return {
+            "trade_id": trade.id,
+            "symbol": trade.symbol,
+            "market_type": trade.market_type,
+            "status": trade.status,
+            "source": "exchange_only",
+            "exit_price": trade.exit_price,
+            "pnl": round(float(trade.pnl or 0.0), 4),
+            "exchange_order_submitted": True,
+            "closed_at": trade.closed_at.isoformat() if trade.closed_at else None,
+        }
+
     fallback_px = mark or float(trade.entry_price)
 
     used_exchange = False
     if executor is not None:
+        ccxt_sym = _ccxt_symbol(sym, market_type)
+        _cancel_symbol_open_orders_safe(executor.exchange, ccxt_sym, sym)
         trade = executor.close_position_market(
             session, trade, exit_price_fallback=fallback_px, reason=reason
         )
+        _cancel_symbol_open_orders_safe(executor.exchange, ccxt_sym, sym)
         used_exchange = True
     elif (
         market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT)
-        and settings.binance_demo_api_key
-        and settings.binance_demo_api_secret
+        and (futures_exchange is not None or (settings.binance_demo_api_key and settings.binance_demo_api_secret))
     ):
         try:
-            ex = BinanceDemoExecutor(market_type=market_type)
+            ex = BinanceDemoExecutor(market_type=market_type, exchange=futures_exchange)
+            ccxt_sym = _ccxt_symbol(sym, market_type)
+            _cancel_symbol_open_orders_safe(ex.exchange, ccxt_sym, sym)
             trade = ex.close_position_market(
                 session, trade, exit_price_fallback=fallback_px, reason=reason
             )
+            _cancel_symbol_open_orders_safe(ex.exchange, ccxt_sym, sym)
             used_exchange = True
         except Exception as exc:
             # If demo exchange had no live matching position (e.g. DB paper trade), close DB cleanly and log warning
@@ -781,6 +1152,7 @@ def close_open_demo_position(
         "symbol": trade.symbol,
         "market_type": trade.market_type,
         "status": trade.status,
+        "source": "db+exchange" if used_exchange else "db_only",
         "exit_price": trade.exit_price,
         "pnl": round(float(trade.pnl or 0.0), 4),
         "exchange_order_submitted": used_exchange,

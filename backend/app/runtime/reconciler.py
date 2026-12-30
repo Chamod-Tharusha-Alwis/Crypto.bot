@@ -17,10 +17,21 @@ from app.db.models import Trade
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log
 from app.safety import (
+    ACCOUNT_ENV_DEMO,
     FUTURES_MAX_LEVERAGE,
     MARKET_TYPE_FUTURES,
     estimate_isolated_liquidation_price,
 )
+
+
+def normalize_exchange_symbol(raw: str | None) -> str:
+    """Normalize CCXT/Binance symbols like 'BTC/USDT:USDT', 'BTC/USDT', or 'btcusdt' to 'BTCUSDT'."""
+    if not raw:
+        return ""
+    s = str(raw).strip().upper()
+    if ":" in s:
+        s = s.split(":", 1)[0]
+    return s.replace("/", "").replace("-", "")
 
 
 @dataclass(frozen=True)
@@ -66,12 +77,24 @@ def reconcile_positions_after_restart(
 
     db_open_trades = list(
         session.scalars(
-            select(Trade).where(Trade.market_type == market_type, Trade.status == "open")
+            select(Trade).where(
+                Trade.account_env == ACCOUNT_ENV_DEMO,
+                Trade.market_type == market_type,
+                Trade.status == "open",
+            )
         ).all()
     )
-    db_by_sym = {t.symbol.upper(): t for t in db_open_trades}
-    ex_by_sym = {p.symbol.upper(): p for p in exchange_positions if p.qty > 0}
-    stop_by_sym = {s.symbol.upper(): s for s in exchange_stop_orders if s.stop_price > 0}
+    db_by_sym = {normalize_exchange_symbol(t.symbol): t for t in db_open_trades}
+    ex_by_sym = {
+        normalize_exchange_symbol(p.symbol): p
+        for p in exchange_positions
+        if p.qty > 0 and normalize_exchange_symbol(p.symbol)
+    }
+    stop_by_sym = {
+        normalize_exchange_symbol(s.symbol): s
+        for s in exchange_stop_orders
+        if s.stop_price > 0 and normalize_exchange_symbol(s.symbol)
+    }
 
     # 1. DB says OPEN, but exchange is FLAT -> closed while offline (e.g. SL/TP hit during restart)
     for sym, tr in db_by_sym.items():
@@ -103,10 +126,12 @@ def reconcile_positions_after_restart(
                 else None
             )
             tr = Trade(
+                account_env=ACCOUNT_ENV_DEMO,
                 symbol=sym,
                 broker=f"binance_demo_{market_type}",
                 market_type=market_type,
                 leverage=safe_lev if market_type == MARKET_TYPE_FUTURES else 1,
+                selected_leverage=safe_lev if market_type == MARKET_TYPE_FUTURES else 1,
                 margin_mode="isolated" if market_type == MARKET_TYPE_FUTURES else "cash",
                 side=pos.side,
                 qty=pos.qty,
@@ -148,11 +173,9 @@ def reconcile_positions_after_restart(
                 msg = f"Reconciliation: re-attached missing exchange stop-loss ({reattached_id}) for {sym}."
                 record_system_log(session, "WARNING", "reconciler", msg)
                 dispatch_alert(session, "WARNING", "stop_loss_reattached", msg)
-            else:
-                # Fail-close unprotected position immediately!
-                exit_px = pos.entry_price
-                if close_position_fn is not None:
-                    exit_px = close_position_fn(pos)
+            elif close_position_fn is not None:
+                # Fail-close unprotected position immediately on the exchange!
+                exit_px = close_position_fn(pos)
                 tr.status = "closed"
                 tr.exit_price = exit_px
                 tr.reason = "reconciled_fail_close_missing_sl"
@@ -164,6 +187,18 @@ def reconcile_positions_after_restart(
                 )
                 record_system_log(session, "CRITICAL", "reconciler", msg)
                 dispatch_alert(session, "CRITICAL", "reconcile_fail_close", msg)
+            else:
+                # Exchange position is STILL open without a stop-loss and no close callback was given;
+                # NEVER mark it closed in DB while open on exchange — keep visible and alert loudly!
+                tr.status = "open"
+                tr.reason = "reconciled_open_missing_sl_attention"
+                warn = (
+                    f"CRITICAL Reconciliation: {sym} is OPEN on demo exchange with NO active stop-loss "
+                    f"(kept open in DB for immediate visibility/manual close)."
+                )
+                report.warnings.append(warn)
+                record_system_log(session, "CRITICAL", "reconciler", warn)
+                dispatch_alert(session, "CRITICAL", "reconcile_missing_sl", warn)
 
     session.commit()
     return report

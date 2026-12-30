@@ -593,14 +593,33 @@ def build_dashboard_router(
 
     @router.get("/positions/live")
     def get_live_positions(db: Session = Depends(db_dep)) -> dict[str, object]:
-        """Open demo positions enriched with live Binance Demo mark price, PnL, ROI%, SL distance."""
+        """Reconciled open demo positions (DB + live Binance Demo) with mark price, PnL, ROI%, SL distance."""
         positions = fetch_live_positions(db)
         total_unrealized = sum(float(p["unrealized_pnl_usdt"]) for p in positions)
         total_margin = sum(float(p["margin_used_usdt"]) for p in positions)
         return {
             "count": len(positions),
+            "exchange_only_count": sum(1 for p in positions if p.get("source") == "exchange_only"),
             "total_unrealized_pnl_usdt": round(total_unrealized, 4),
             "total_margin_used_usdt": round(total_margin, 4),
+            "positions": positions,
+        }
+
+    @router.post("/positions/reconcile")
+    def api_reconcile_positions_now(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Manually reconcile PostgreSQL open demo trades against live Binance Demo Futures positions."""
+        report = DemoTradingSupervisor().startup_reconcile(
+            session=db, market_type=MARKET_TYPE_FUTURES
+        )
+        positions = fetch_live_positions(db)
+        return {
+            "closed_in_db": report.closed_in_db,
+            "imported_from_exchange": report.imported_from_exchange,
+            "stops_verified": report.stops_verified,
+            "stops_reattached": report.stops_reattached,
+            "fail_closed_positions": report.fail_closed_positions,
+            "warnings": report.warnings,
+            "open_positions_count": len(positions),
             "positions": positions,
         }
 

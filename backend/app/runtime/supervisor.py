@@ -46,6 +46,7 @@ from app.runtime.reconciler import (
     ExchangePositionSnapshot,
     ExchangeStopOrderSnapshot,
     ReconciliationReport,
+    normalize_exchange_symbol,
     reconcile_positions_after_restart,
 )
 from app.safety import (
@@ -234,35 +235,48 @@ def fetch_demo_exchange_snapshots_safe(
 
         raw_pos = exchange.fetch_positions()
         for p in raw_pos:
-            contracts = float(p.get("contracts") or 0.0)
+            info = p.get("info") if isinstance(p.get("info"), dict) else {}
+            raw_amt = info.get("positionAmt")
+            pos_amt = float(raw_amt) if raw_amt not in (None, "") else 0.0
+            contracts = abs(float(p.get("contracts") or 0.0)) or abs(pos_amt)
             if contracts <= 0:
                 continue
-            sym = str(p.get("symbol", "")).split(":")[0].replace("/", "")
-            side = "long" if str(p.get("side", "long")).lower() == "long" else "short"
+            sym = normalize_exchange_symbol(p.get("symbol") or info.get("symbol"))
+            if not sym:
+                continue
+            raw_side = str(p.get("side") or "").lower()
+            if raw_side in ("long", "short"):
+                side = raw_side
+            else:
+                side = "long" if pos_amt >= 0 else "short"
+            entry_px = float(p.get("entryPrice") or info.get("entryPrice") or 0.0)
+            lev_val = int(float(p.get("leverage") or info.get("leverage") or 2))
+            mm = str(p.get("marginMode") or info.get("marginType") or "isolated").lower()
             positions.append(
                 ExchangePositionSnapshot(
                     symbol=sym,
                     side=side,
                     qty=contracts,
-                    entry_price=float(p.get("entryPrice") or 0.0),
-                    leverage=int(p.get("leverage") or 2),
-                    margin_mode=str(p.get("marginMode") or "isolated").lower(),
+                    entry_price=entry_px,
+                    leverage=max(1, lev_val),
+                    margin_mode=mm,
                 )
             )
         open_orders = exchange.fetch_open_orders()
         for o in open_orders:
-            otype = str(o.get("type") or "").upper()
+            otype = str(o.get("type") or (o.get("info") or {}).get("type") or "").upper()
             stop_px = float(o.get("stopPrice") or (o.get("info") or {}).get("stopPrice") or 0.0)
             if "STOP" in otype and stop_px > 0:
-                sym = str(o.get("symbol", "")).split(":")[0].replace("/", "")
-                stops.append(
-                    ExchangeStopOrderSnapshot(
-                        order_id=str(o.get("id") or ""),
-                        symbol=sym,
-                        stop_price=stop_px,
-                        qty=float(o.get("amount") or 0.0),
+                sym = normalize_exchange_symbol(o.get("symbol") or (o.get("info") or {}).get("symbol"))
+                if sym:
+                    stops.append(
+                        ExchangeStopOrderSnapshot(
+                            order_id=str(o.get("id") or ""),
+                            symbol=sym,
+                            stop_price=stop_px,
+                            qty=float(o.get("amount") or 0.0),
+                        )
                     )
-                )
     return positions, stops
 
 

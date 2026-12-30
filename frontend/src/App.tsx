@@ -13,6 +13,7 @@ import {
   fetchOverview,
   login,
   openTestDemoTrade,
+  reconcilePositionsNow,
   resetKillSwitch,
   rollbackModel,
   runAiScanNow,
@@ -197,6 +198,30 @@ export function App() {
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Test Demo Trade failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReconcilePositions() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await reconcilePositionsNow();
+      setLivePositions(res.positions);
+      const parts: string[] = [];
+      if (res.imported_from_exchange.length) parts.push(`imported ${res.imported_from_exchange.join(", ")}`);
+      if (res.closed_in_db.length) parts.push(`closed stale DB ${res.closed_in_db.join(", ")}`);
+      if (res.stops_verified.length) parts.push(`SL verified ${res.stops_verified.join(", ")}`);
+      if (res.warnings.length) parts.push(`warnings: ${res.warnings.join("; ")}`);
+      setNotice(
+        `Position reconciliation complete (${res.open_positions_count} open)` +
+          (parts.length ? `: ${parts.join(" · ")}` : ".")
+      );
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Position reconciliation failed");
     } finally {
       setBusy(false);
     }
@@ -722,18 +747,53 @@ export function App() {
                 Live Active Positions ({livePositions.length} / {maxOpen})
               </h2>
               <span className="muted">
-                Click any row to focus chart with Entry / SL / TP / Est Liq overlays. Polls every 4s.
+                Reconciled from PostgreSQL + live Binance Demo Futures. Click any row to focus chart. Polls every 4s.
               </span>
             </div>
-            <div className="tabular">
-              <span className="muted" style={{ marginRight: 12 }}>
+            <div className="tabular" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span className="muted">
                 Unrealized:{" "}
                 <strong className={livePosUnrealized >= 0 ? "pos" : "neg"}>
                   {fmtUsd(livePosUnrealized, true)}
                 </strong>
               </span>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={busy}
+                onClick={() => void handleReconcilePositions()}
+                title="Sync PostgreSQL open trades with live Binance Demo exchange positions"
+              >
+                Reconcile Now
+              </button>
             </div>
           </div>
+
+          {account && account.open_positions_count !== livePositions.length && (
+            <div className="inline-warn" style={{ marginBottom: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+              <span>
+                Position count mismatch: KPI summary reports <strong>{account.open_positions_count}</strong> open
+                position(s) while Active Positions table shows <strong>{livePositions.length}</strong>. Click{" "}
+                <strong>Reconcile Now</strong> to resync.
+              </span>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={busy}
+                onClick={() => void handleReconcilePositions()}
+              >
+                Reconcile Now
+              </button>
+            </div>
+          )}
+
+          {livePositions.some((p) => p.source === "exchange_only") && (
+            <div className="inline-warn" style={{ marginBottom: 10 }}>
+              Live Binance Demo position(s) detected without a matching open DB trade row (marked{" "}
+              <strong>EXCHANGE ONLY</strong>). You can sync them via <strong>Reconcile Now</strong> or close them
+              directly with <strong>Close Position</strong>.
+            </div>
+          )}
 
           <div className="table-scroll">
             <table className="tabular">
@@ -755,7 +815,7 @@ export function App() {
               <tbody>
                 {livePositions.map((pos) => (
                   <tr
-                    key={pos.id}
+                    key={`${pos.symbol}:${pos.market_type}:${pos.id}`}
                     className="clickable-row"
                     onClick={() => {
                       setChartSymbol(pos.symbol);
@@ -763,7 +823,22 @@ export function App() {
                     }}
                   >
                     <td>
-                      <strong>{pos.symbol}</strong>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <strong>{pos.symbol}</strong>
+                        {pos.source === "exchange_only" ? (
+                          <span className="pill warn" title="Active on Binance Demo without matching open DB trade row">
+                            EXCHANGE ONLY
+                          </span>
+                        ) : pos.source === "db+exchange" ? (
+                          <span className="pill ok" title="Matched between PostgreSQL and live Binance Demo">
+                            SYNCED
+                          </span>
+                        ) : pos.source === "db_only" ? (
+                          <span className="pill idle" title="Recorded in PostgreSQL only">
+                            DB ONLY
+                          </span>
+                        ) : null}
+                      </div>
                       <span className="lev-sub">{pos.market_type}</span>
                     </td>
                     <td>

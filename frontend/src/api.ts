@@ -238,6 +238,7 @@ export interface LivePosition {
   distance_to_sl_pct: number;
   stop_order_id: string | null;
   opened_at: string | null;
+  source?: "db+exchange" | "exchange_only" | "db_only";
 }
 
 export interface LiveCandleBar {
@@ -499,11 +500,25 @@ export function fetchAccountSummary(): Promise<AccountSummary> {
 
 export function fetchLivePositions(): Promise<{
   count: number;
+  exchange_only_count?: number;
   total_unrealized_pnl_usdt: number;
   total_margin_used_usdt: number;
   positions: LivePosition[];
 }> {
   return apiRequest("/api/positions/live");
+}
+
+export function reconcilePositionsNow(): Promise<{
+  closed_in_db: string[];
+  imported_from_exchange: string[];
+  stops_verified: string[];
+  stops_reattached: string[];
+  fail_closed_positions: string[];
+  warnings: string[];
+  open_positions_count: number;
+  positions: LivePosition[];
+}> {
+  return apiRequest("/api/positions/reconcile", { method: "POST" });
 }
 
 export function openTestDemoTrade(): Promise<{
