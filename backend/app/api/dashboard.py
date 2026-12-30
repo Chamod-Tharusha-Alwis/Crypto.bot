@@ -10,6 +10,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Alert, BotState, DataQualityLog, EquitySnapshot, ModelVersion, SystemLog, Trade
+from app.observability.alerts import dispatch_alert
+from app.observability.logging import record_system_log
 from app.retraining.service import rollback_model
 from app.risk.engine import get_or_create_bot_state, reset_kill_switch, trigger_kill_switch
 from app.safety import (
@@ -282,6 +284,18 @@ def build_dashboard_router(
             state = trigger_kill_switch(db, symbol, market_type, body.reason)
         except SafetyViolationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        record_system_log(
+            db,
+            "CRITICAL",
+            "dashboard",
+            f"Kill switch triggered for {state.symbol}/{state.market_type}: {body.reason}",
+        )
+        dispatch_alert(
+            db,
+            severity="CRITICAL",
+            category="kill_switch",
+            message=f"Kill switch triggered for {state.symbol}/{state.market_type}: {body.reason}",
+        )
         return {
             "symbol": state.symbol,
             "market_type": state.market_type,
@@ -298,6 +312,12 @@ def build_dashboard_router(
             state = reset_kill_switch(db, symbol, market_type)
         except SafetyViolationError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        record_system_log(
+            db,
+            "WARNING",
+            "dashboard",
+            f"Kill switch reset for {state.symbol}/{state.market_type}",
+        )
         return {
             "symbol": state.symbol,
             "market_type": state.market_type,
@@ -316,6 +336,18 @@ def build_dashboard_router(
             mv = rollback_model(db, symbol, market_type, target_model_id=body.target_model_id)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        record_system_log(
+            db,
+            "WARNING",
+            "retraining",
+            f"Model rolled back for {mv.symbol}/{mv.market_type} to {mv.version_tag}",
+        )
+        dispatch_alert(
+            db,
+            severity="WARNING",
+            category="model_rollback",
+            message=f"Model rolled back for {mv.symbol}/{mv.market_type} to {mv.version_tag}",
+        )
         return {
             "symbol": mv.symbol,
             "market_type": mv.market_type,

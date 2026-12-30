@@ -1,17 +1,23 @@
-"""FastAPI application entrypoint."""
+"""FastAPI application entrypoint with JWT auth, observability, and weekly scheduler."""
 
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+import os
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from app.api.auth import build_auth_router, ensure_admin_user, require_current_user
 from app.api.dashboard import build_dashboard_router
 from app.collector.mql5_bridge import router as mt5_ea_router
 from app.config import get_settings
-from app.db.session import get_db
+from app.db.session import get_db, get_session_factory
+from app.observability.alerts import dispatch_alert
+from app.observability.logging import record_system_log, redact_text
+from app.retraining.scheduler import create_weekly_scheduler
 from app.safety import (
     ALLOWED_BINANCE_DEMO_HOSTS,
     FUTURES_MAX_LEVERAGE,
@@ -27,7 +33,24 @@ from app.safety import (
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     assert_paper_demo_mode(settings.trading_mode)
-    yield
+
+    # Seed admin user if ADMIN_PASSWORD is provided in .env (skip cleanly if DB not initialized in unit tests).
+    if os.environ.get("DISABLE_STARTUP_DB_SEED") != "1":
+        try:
+            with get_session_factory()() as session:
+                ensure_admin_user(session)
+        except Exception:
+            pass
+
+    scheduler = None
+    if os.environ.get("DISABLE_SCHEDULER") != "1":
+        scheduler = create_weekly_scheduler()
+        scheduler.start()
+    try:
+        yield
+    finally:
+        if scheduler is not None:
+            scheduler.shutdown(wait=False)
 
 
 def create_app() -> FastAPI:
@@ -50,8 +73,20 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        msg = redact_text(f"Unhandled error on {request.method} {request.url.path}: {exc}")
+        try:
+            with get_session_factory()() as session:
+                record_system_log(session, "ERROR", "fastapi", msg)
+                dispatch_alert(session, "CRITICAL", "unhandled_error", msg)
+        except Exception:
+            record_system_log(None, "ERROR", "fastapi", msg)
+        return JSONResponse(status_code=500, content={"detail": "Internal server error."})
+
     app.include_router(mt5_ea_router)
-    app.include_router(build_dashboard_router(db_dep=get_db))
+    app.include_router(build_auth_router(db_dep=get_db))
+    app.include_router(build_dashboard_router(db_dep=get_db, auth_dep=require_current_user))
 
     @app.get("/health")
     def health() -> dict[str, object]:
