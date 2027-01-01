@@ -20,6 +20,7 @@ import {
   fetchLiveTicker,
 } from "../api";
 import { useTheme } from "../context/ThemeContext";
+import { DemoMarketWsController, type WsConnectionState } from "../utils/demoMarketWs";
 import { mergeCandles, normalizeCandles, selectIncrementalCandles } from "./chartUtils";
 
 interface LiveChartProps {
@@ -31,7 +32,7 @@ interface LiveChartProps {
   topPickSymbols: string[];
 }
 
-type FeedStatus = "LIVE WS" | "POLL 2s" | "STALE";
+type FeedStatus = "LIVE WS" | "REST FALLBACK" | "STALE";
 
 const INITIAL_CANDLE_LIMIT = 1000;
 const PAGINATION_CHUNK_LIMIT = 1000;
@@ -87,7 +88,8 @@ export function LiveChart({
   const [lastPrice, setLastPrice] = useState<number>(0);
   const [priceChangePct, setPriceChangePct] = useState<number>(0);
   const [secondsToClose, setSecondsToClose] = useState<number | null>(null);
-  const [feedStatus, setFeedStatus] = useState<FeedStatus>("POLL 2s");
+  const [feedStatus, setFeedStatus] = useState<FeedStatus>("REST FALLBACK");
+  const [feedReason, setFeedReason] = useState<string>("Connecting live price feed...");
   const [dataSource, setDataSource] = useState<string>("");
   const [loadedCount, setLoadedCount] = useState<number>(0);
   const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
@@ -118,6 +120,10 @@ export function LiveChart({
   const lastTickAtRef = useRef<number | null>(null);
   const lastWsTickAtRef = useRef<number>(0);
   const wsConnectedRef = useRef<boolean>(false);
+  const wsControllerRef = useRef<DemoMarketWsController | null>(null);
+  const applyLiveTickRef = useRef<
+    (price: number, change24hPct: number | null, mode: FeedStatus, isStale: boolean, sourceLabel?: string) => void
+  >(() => {});
   const candleCloseMsRef = useRef<number | null>(null);
 
   const activePosForSymbol = useMemo(
@@ -317,6 +323,7 @@ export function LiveChart({
       }
     }
   };
+  applyLiveTickRef.current = applyLiveTick;
 
   // 1. Mount TradingView lightweight-charts v5 once and clean up strictly on unmount
   useEffect(() => {
@@ -516,14 +523,87 @@ export function LiveChart({
     positionPriceLinesRef.current = lines;
   }, [activePosForSymbol]);
 
-  // 4. Candles sync (1000-bar initial + left-scroll endTime pagination) + Real-Time Demo WS & 1.8s Ticker Fallback
+  // 4a. Safe Binance Demo Futures WebSocket lifecycle (scoped to symbol + marketType only,
+  //     so timeframe switches never tear down or recreate the socket).
+  useEffect(() => {
+    lastWsTickAtRef.current = 0;
+    wsConnectedRef.current = false;
+
+    if (marketType !== "usdtm_futures" || typeof WebSocket === "undefined") {
+      setFeedStatus("REST FALLBACK");
+      setFeedReason("Using 1.8s REST ticker fallback (WebSocket is futures-only)");
+      return;
+    }
+
+    const ctrl = new DemoMarketWsController({
+      maxRetries: 3,
+      baseBackoffMs: 2000,
+      onMessage: (rawData) => {
+        try {
+          const msg = JSON.parse(rawData) as { stream?: string; data?: Record<string, unknown> };
+          const payload = msg.data ?? (msg as unknown as Record<string, unknown>);
+          const stream = msg.stream ?? "";
+          if (stream.includes("markPrice") || payload.e === "markPriceUpdate") {
+            const mark = Number(payload.p);
+            if (Number.isFinite(mark) && mark > 0) {
+              lastWsTickAtRef.current = Date.now();
+              wsConnectedRef.current = true;
+              setFeedReason("Connected to Binance Demo Futures WebSocket");
+              applyLiveTickRef.current(mark, null, "LIVE WS", false, "demo_fapi");
+            }
+          } else if (stream.includes("ticker") || payload.e === "24hrTicker") {
+            const last = Number(payload.c);
+            const chg = Number(payload.P);
+            if (Number.isFinite(chg)) {
+              setPriceChangePct(chg);
+            }
+            if (Number.isFinite(last) && last > 0 && Date.now() - lastWsTickAtRef.current > 1500) {
+              lastWsTickAtRef.current = Date.now();
+              wsConnectedRef.current = true;
+              setFeedReason("Connected to Binance Demo Futures WebSocket");
+              applyLiveTickRef.current(last, Number.isFinite(chg) ? chg : null, "LIVE WS", false, "demo_fapi");
+            }
+          }
+        } catch {
+          // ignore malformed WS frames
+        }
+      },
+      onStateChange: (wsState: WsConnectionState, reason?: string) => {
+        if (wsState === "open") {
+          wsConnectedRef.current = true;
+          setFeedReason("Connected to Binance Demo Futures WebSocket");
+        } else if (wsState === "connecting") {
+          wsConnectedRef.current = false;
+          setFeedReason("Connecting Binance Demo WebSocket (REST fallback active)...");
+        } else {
+          wsConnectedRef.current = false;
+          setFeedStatus((prev) => (prev === "STALE" ? "STALE" : "REST FALLBACK"));
+          setFeedReason(reason || "WebSocket unavailable — using 1.8s REST fallback");
+        }
+      },
+    });
+    wsControllerRef.current = ctrl;
+
+    const sLow = symbol.toLowerCase();
+    const wsUrl = `wss://fstream.binancefuture.com/stream?streams=${sLow}@markPrice@1s/${sLow}@ticker`;
+    ctrl.connect(wsUrl);
+
+    return () => {
+      ctrl.dispose();
+      if (wsControllerRef.current === ctrl) {
+        wsControllerRef.current = null;
+      }
+      wsConnectedRef.current = false;
+    };
+  }, [symbol, marketType]);
+
+  // 4b. Candles sync (1000-bar initial + left-scroll endTime pagination) + 1.8s REST Ticker Fallback
   useEffect(() => {
     let cancelled = false;
     const key = `${symbol}:${marketType}:${timeframe}`;
     let candleAbort: AbortController | null = null;
     let olderAbort: AbortController | null = null;
     let tickerAbort: AbortController | null = null;
-    let ws: WebSocket | null = null;
 
     // Reset state cleanly on symbol/marketType/timeframe change
     loadedKeyRef.current = "";
@@ -535,13 +615,13 @@ export function LiveChart({
     loadingOlderRef.current = false;
     hasMoreHistoryRef.current = true;
     lastTickAtRef.current = null;
-    lastWsTickAtRef.current = 0;
-    wsConnectedRef.current = false;
     candleCloseMsRef.current = null;
     setLoadedCount(0);
     setLoadingOlder(false);
     setHasMoreHistory(true);
-    setFeedStatus("POLL 2s");
+    if (!wsConnectedRef.current) {
+      setFeedStatus("REST FALLBACK");
+    }
 
     if (marketPriceLineRef.current && candleSeriesRef.current) {
       try {
@@ -704,7 +784,7 @@ export function LiveChart({
             applyLiveTick(
               latest.close,
               fallbackChg,
-              wsConnectedRef.current ? "LIVE WS" : "POLL 2s",
+              wsConnectedRef.current ? "LIVE WS" : "REST FALLBACK",
               Boolean(res.stale),
               res.source
             );
@@ -756,7 +836,7 @@ export function LiveChart({
           applyLiveTick(
             latest.close,
             fallbackChg,
-            wsConnectedRef.current ? "LIVE WS" : "POLL 2s",
+            wsConnectedRef.current ? "LIVE WS" : "REST FALLBACK",
             Boolean(res.stale),
             res.source
           );
@@ -788,7 +868,7 @@ export function LiveChart({
         if (cancelled || reqId !== tickerReqSeqRef.current) return;
         const px = t.mark_price > 0 ? t.mark_price : t.last_price;
         if (px > 0) {
-          applyLiveTick(px, t.price_change_pct_24h, "POLL 2s", Boolean(t.stale), t.source);
+          applyLiveTick(px, t.price_change_pct_24h, "REST FALLBACK", Boolean(t.stale), t.source);
         } else if (t.stale) {
           setFeedStatus("STALE");
         }
@@ -797,55 +877,6 @@ export function LiveChart({
         if (e instanceof DOMException && e.name === "AbortError") return;
       }
     };
-
-    // Connect Binance Demo Futures WebSocket (strictly demo/testnet host — never mainnet)
-    if (marketType === "usdtm_futures" && typeof WebSocket !== "undefined") {
-      try {
-        const sLow = symbol.toLowerCase();
-        const wsUrl = `wss://fstream.binancefuture.com/stream?streams=${sLow}@markPrice@1s/${sLow}@ticker`;
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => {
-          if (!cancelled) wsConnectedRef.current = true;
-        };
-        ws.onmessage = (evt) => {
-          if (cancelled || document.hidden) return;
-          try {
-            const msg = JSON.parse(String(evt.data)) as { stream?: string; data?: Record<string, unknown> };
-            const payload = msg.data ?? (msg as unknown as Record<string, unknown>);
-            const stream = msg.stream ?? "";
-            if (stream.includes("markPrice") || payload.e === "markPriceUpdate") {
-              const mark = Number(payload.p);
-              if (Number.isFinite(mark) && mark > 0) {
-                lastWsTickAtRef.current = Date.now();
-                wsConnectedRef.current = true;
-                applyLiveTick(mark, null, "LIVE WS", false, "demo_fapi");
-              }
-            } else if (stream.includes("ticker") || payload.e === "24hrTicker") {
-              const last = Number(payload.c);
-              const chg = Number(payload.P);
-              if (Number.isFinite(chg)) {
-                setPriceChangePct(chg);
-              }
-              if (Number.isFinite(last) && last > 0 && Date.now() - lastWsTickAtRef.current > 1500) {
-                lastWsTickAtRef.current = Date.now();
-                wsConnectedRef.current = true;
-                applyLiveTick(last, Number.isFinite(chg) ? chg : null, "LIVE WS", false, "demo_fapi");
-              }
-            }
-          } catch {
-            // ignore malformed WS frames
-          }
-        };
-        ws.onerror = () => {
-          wsConnectedRef.current = false;
-        };
-        ws.onclose = () => {
-          wsConnectedRef.current = false;
-        };
-      } catch {
-        wsConnectedRef.current = false;
-      }
-    }
 
     // Initial 1000-bar load + immediate ticker sync
     void syncCandles(true).then(() => {
@@ -870,6 +901,7 @@ export function LiveChart({
 
     const onVisibilityChange = () => {
       if (!document.hidden && !cancelled) {
+        wsControllerRef.current?.resumeIfNeeded();
         void syncCandles(false);
         void pollTicker(true);
       }
@@ -882,17 +914,6 @@ export function LiveChart({
       olderAbort?.abort();
       tickerAbort?.abort();
       loadOlderCallbackRef.current = () => {};
-      if (ws) {
-        try {
-          ws.onopen = null;
-          ws.onmessage = null;
-          ws.onerror = null;
-          ws.onclose = null;
-          ws.close();
-        } catch {
-          // ignore
-        }
-      }
       window.clearInterval(candleTimer);
       window.clearInterval(tickerTimer);
       window.clearInterval(watchdogTimer);
@@ -901,7 +922,7 @@ export function LiveChart({
   }, [symbol, marketType, timeframe]);
 
   const feedBadgeClass =
-    feedStatus === "LIVE WS" ? "ok" : feedStatus === "POLL 2s" ? "info" : "danger";
+    feedStatus === "LIVE WS" ? "ok" : feedStatus === "REST FALLBACK" ? "warn" : "danger";
 
   return (
     <section className="panel chart-panel">
@@ -964,7 +985,7 @@ export function LiveChart({
             </span>
             <span
               className={`pill ${feedBadgeClass}`}
-              title={`Market feed status (${dataSource || "demo"})${feedStatus === "STALE" ? " — last tick > 15s old" : ""}`}
+              title={`${feedReason} (${dataSource || "demo"})${feedStatus === "STALE" ? " — last tick > 15s old" : ""}`}
             >
               {feedStatus}
             </span>
