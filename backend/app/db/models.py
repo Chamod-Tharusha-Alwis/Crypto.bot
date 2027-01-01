@@ -420,7 +420,7 @@ class TradingSettings(Base):
             name="ck_trading_settings_total_open_risk",
         ),
         CheckConstraint(
-            "max_open_trades >= 1 AND max_open_trades <= 5",
+            "max_open_trades >= 1 AND max_open_trades <= 10",
             name="ck_trading_settings_max_open_trades",
         ),
         CheckConstraint(

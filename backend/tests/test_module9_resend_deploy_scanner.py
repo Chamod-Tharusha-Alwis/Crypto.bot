@@ -263,7 +263,7 @@ def test_universe_filter_excludes_new_listings_and_wide_spreads() -> None:
 
 
 def test_portfolio_risk_engine_caps_5_trades_1_per_coin_3pct_total_and_correlation() -> None:
-    engine = PortfolioRiskEngine(leverage=2, max_directional_corr=0.75)
+    engine = PortfolioRiskEngine(leverage=2, max_open_trades=5, max_directional_corr=0.75)
 
     # 1. Total open risk cap (3 open at 1% = 3% -> 4th rejected)
     three_at_1pct = [
@@ -275,9 +275,12 @@ def test_portfolio_risk_engine_caps_5_trades_1_per_coin_3pct_total_and_correlati
     assert dec_risk_cap.approved is False
     assert "total_open_risk_cap_reached" in dec_risk_cap.reason
 
-    # 2. Remaining risk budget capping (4 open at 0.6% = 2.4% -> 5th capped to 0.6% risk!)
+    # 2. Remaining risk budget capping (4 open at 0.6% = 2.4%, mixed sides -> 5th capped to 0.6% risk!)
     four_at_06 = [
-        OpenPositionSpec(f"COIN{i}USDT", "long", 0.006, 100.0, 95.0, 110.0, 12.0) for i in range(4)
+        OpenPositionSpec(
+            f"COIN{i}USDT", "long" if i % 2 == 0 else "short", 0.006, 100.0, 95.0, 110.0, 12.0
+        )
+        for i in range(4)
     ]
     dec_5th = engine.evaluate_candidate(
         "FIFTHUSDT", "long", 100.0, 95.0, 110.0, equity=10_000.0, day_start_equity=10_000.0, open_positions=four_at_06
@@ -288,7 +291,10 @@ def test_portfolio_risk_engine_caps_5_trades_1_per_coin_3pct_total_and_correlati
 
     # 3. Max 5 open trades (5 open at 0.5% = 2.5% -> 6th rejected despite risk room)
     five_at_05 = [
-        OpenPositionSpec(f"COIN{i}USDT", "long", 0.005, 100.0, 95.0, 110.0, 10.0) for i in range(5)
+        OpenPositionSpec(
+            f"COIN{i}USDT", "long" if i % 2 == 0 else "short", 0.005, 100.0, 95.0, 110.0, 10.0
+        )
+        for i in range(5)
     ]
     dec_6th = engine.evaluate_candidate(
         "SIXTHUSDT", "long", 100.0, 95.0, 110.0, equity=10_000.0, day_start_equity=10_000.0, open_positions=five_at_05

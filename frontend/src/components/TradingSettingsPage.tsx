@@ -404,11 +404,11 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               />
             </label>
             <label>
-              Max Open Trades (1–5)
+              Max Open Trades (1–10)
               <input
                 type="number"
                 min={1}
-                max={5}
+                max={10}
                 step={1}
                 value={draft.max_open_trades}
                 onChange={(e) => updateField("max_open_trades", Number(e.target.value))}

@@ -154,7 +154,7 @@ class TradingSettingsUpdateRequest(BaseModel):
     risk_per_trade_pct: float = Field(gt=0.0, le=0.01)
     daily_loss_limit_pct: float = Field(gt=0.0, le=0.03)
     max_total_open_risk_pct: float = Field(gt=0.0, le=0.03)
-    max_open_trades: int = Field(ge=1, le=5)
+    max_open_trades: int = Field(ge=1, le=10)
     allowed_direction: str = Field(default="both")
     coin_whitelist: list[str] = Field(default_factory=list)
     coin_blacklist: list[str] = Field(default_factory=list)

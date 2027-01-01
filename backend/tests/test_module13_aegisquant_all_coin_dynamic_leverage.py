@@ -418,7 +418,7 @@ def test_live_account_summary_candles_positions_and_manual_close_endpoints(
             assert r_acc.status_code == 200
             acc = r_acc.json()
             assert acc["degraded"] is True
-            assert acc["max_open_trades"] == 5
+            assert acc["max_open_trades"] == 10
 
             # Live forming candles from Binance Demo public API WITHOUT writing to PostgreSQL!
             with Session(migrated_db) as s:

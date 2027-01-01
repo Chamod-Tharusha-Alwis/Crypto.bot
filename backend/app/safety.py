@@ -39,12 +39,14 @@ ALLOWED_LEVERAGE_MODES: frozenset[str] = frozenset({LEVERAGE_MODE_AUTO, LEVERAGE
 SPOT_REQUIRED_LEVERAGE: int = 1
 SPOT_REQUIRED_MARGIN_MODE: str = "cash"
 
-# Risk caps (unchanged regardless of leverage).
+# Risk caps (unchanged regardless of leverage or max open trade count).
 MAX_RISK_PER_TRADE_PCT: float = 0.01
 MAX_TOTAL_OPEN_RISK_PCT: float = 0.03
 MAX_DAILY_LOSS_PCT: float = 0.03
-MAX_OPEN_TRADES: int = 5
+MAX_OPEN_TRADES: int = 10
 MAX_OPEN_TRADES_PER_COIN: int = 1
+MAX_SAME_DIRECTION_ALTCOINS: int = 4
+MAX_TOTAL_MARGIN_FRACTION: float = 0.85
 DEFAULT_MAX_CORRELATION: float = 0.75
 
 # Execution modes:

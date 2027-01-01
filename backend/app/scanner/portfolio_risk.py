@@ -26,6 +26,8 @@ from app.safety import (
     MAX_OPEN_TRADES,
     MAX_OPEN_TRADES_PER_COIN,
     MAX_RISK_PER_TRADE_PCT,
+    MAX_SAME_DIRECTION_ALTCOINS,
+    MAX_TOTAL_MARGIN_FRACTION,
     MAX_TOTAL_OPEN_RISK_PCT,
     SafetyViolationError,
     assert_market_config,
@@ -219,7 +221,7 @@ class PortfolioRiskEngine:
                 side=side_l,
             )
 
-        # 4. Total open risk <= 3%, individual trade <= 1%
+        # 4. Total open risk <= 3% (NEVER increased for 10 trades); divide existing budget across slots!
         current_open_risk_pct = sum(max(0.0, p.risk_pct) for p in open_positions)
         remaining_risk_pct = self.max_total_open_risk_pct - current_open_risk_pct
         if remaining_risk_pct <= 1e-6:
@@ -230,7 +232,52 @@ class PortfolioRiskEngine:
                 side=side_l,
             )
 
-        effective_risk_pct = min(desired_risk_pct, self.max_risk_per_trade_pct, remaining_risk_pct)
+        # Divide total open risk budget evenly when max_open_trades > 3 so up to 10 positions share <=3%.
+        slot_budget_pct = self.max_total_open_risk_pct / max(1, self.max_open_trades)
+        effective_risk_pct = min(
+            desired_risk_pct,
+            self.max_risk_per_trade_pct,
+            slot_budget_pct if self.max_open_trades > 3 else self.max_risk_per_trade_pct,
+            remaining_risk_pct,
+        )
+
+        # 4b. Same-direction altcoin cluster cap: prevent 10 same-direction alts acting as one giant bet!
+        is_altcoin = sym not in ("BTCUSDT",)
+        if is_altcoin:
+            same_dir_alts = sum(
+                1
+                for p in open_positions
+                if p.symbol.upper() not in ("BTCUSDT",) and p.side.lower() == side_l
+            )
+            if same_dir_alts >= MAX_SAME_DIRECTION_ALTCOINS:
+                return PortfolioRiskDecision(
+                    approved=False,
+                    reason=(
+                        f"altcoin_directional_cluster_cap_reached "
+                        f"({same_dir_alts}/{MAX_SAME_DIRECTION_ALTCOINS} {side_l} altcoins open)"
+                    ),
+                    symbol=sym,
+                    side=side_l,
+                )
+
+        # 4c. Total isolated margin cap across all open trades (unchanged budget across up to 10 trades)
+        used_margin = sum(
+            (abs(p.qty * p.entry_price) / max(1, self.leverage)) for p in open_positions
+        )
+        sl_dist_est = abs(entry_price - stop_loss)
+        est_notional = ((equity * effective_risk_pct) / max(sl_dist_est, 1e-9)) * entry_price
+        cand_margin = est_notional / max(1, self.leverage)
+        max_margin_budget = equity * MAX_TOTAL_MARGIN_FRACTION
+        if used_margin + cand_margin > max_margin_budget + 1e-9:
+            return PortfolioRiskDecision(
+                approved=False,
+                reason=(
+                    f"total_margin_cap_reached "
+                    f"(${used_margin + cand_margin:.2f} > ${max_margin_budget:.2f})"
+                ),
+                symbol=sym,
+                side=side_l,
+            )
 
         # 5. Correlation cap against open positions
         max_dir_corr, max_abs_corr, corr_sym = compute_max_open_correlation(

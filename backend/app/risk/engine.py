@@ -11,15 +11,20 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
 
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db.models import BotState, TradingSettings
+from app.db.models import BotState, Trade, TradingSettings
 from app.risk.trading_settings import check_symbol_and_direction_allowed, serialize_trading_settings
 from app.safety import (
+    ACCOUNT_ENV_DEMO,
     MARKET_TYPE_SPOT,
     MAX_DAILY_LOSS_PCT,
+    MAX_OPEN_TRADES,
     MAX_RISK_PER_TRADE_PCT,
+    MAX_TOTAL_MARGIN_FRACTION,
+    MAX_TOTAL_OPEN_RISK_PCT,
     SafetyViolationError,
     assert_entry_side_allowed,
     assert_market_config,
@@ -27,6 +32,19 @@ from app.safety import (
     assert_stop_before_liquidation,
     estimate_isolated_liquidation_price,
 )
+
+# Transaction-scoped PostgreSQL advisory lock ID serializing trade entry checks across all bots.
+TRADE_ENTRY_ADVISORY_LOCK_KEY = 73910421
+
+
+def acquire_trade_entry_lock(session: Session) -> None:
+    """Serialize trade entry checks within the active DB transaction (prevents open-trade race conditions)."""
+    try:
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": TRADE_ENTRY_ADVISORY_LOCK_KEY})
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -38,6 +56,7 @@ class OrderIntent:
     side: str  # "long" or "short"
     confidence: float
     model_version_id: int | None = None
+    owner_bot_symbol: str | None = None
 
 
 @dataclass(frozen=True)
@@ -194,9 +213,22 @@ class RiskEngine:
         now = now_utc or datetime.now(timezone.utc)
         today_str = now.strftime("%Y-%m-%d")
 
+        # Serialize concurrent entry evaluations across all bots (eliminates max_open_trades race).
+        acquire_trade_entry_lock(session)
+
         # Load persisted TradingSettings when present (applies to NEW trades only;
-        # clamped strictly beneath hardcoded MAX_RISK_PER_TRADE_PCT / MAX_DAILY_LOSS_PCT).
+        # clamped strictly beneath hardcoded MAX_RISK_PER_TRADE_PCT / MAX_DAILY_LOSS_PCT / MAX_OPEN_TRADES).
         ts_row = session.get(TradingSettings, 1)
+        eff_max_open_trades = (
+            min(int(ts_row.max_open_trades), MAX_OPEN_TRADES)
+            if ts_row is not None
+            else MAX_OPEN_TRADES
+        )
+        eff_max_open_risk_pct = (
+            min(float(ts_row.max_total_open_risk_pct), MAX_TOTAL_OPEN_RISK_PCT)
+            if ts_row is not None
+            else MAX_TOTAL_OPEN_RISK_PCT
+        )
         eff_max_risk_pct = (
             min(float(ts_row.risk_per_trade_pct), self._max_risk_per_trade_pct)
             if ts_row is not None
@@ -211,12 +243,57 @@ class RiskEngine:
             float(ts_row.sl_atr_multiplier) if ts_row is not None else self._sl_atr_mult
         )
 
-        state = get_or_create_bot_state(session, sym, intent.market_type)
+        # Use owner_bot_symbol when provided (e.g. ALL_MARKET_AI) so scanning individual altcoins
+        # NEVER creates stray per-coin rows in bot_state!
+        owner_sym = (intent.owner_bot_symbol or sym).upper().strip()
+        state = get_or_create_bot_state(session, owner_sym, intent.market_type)
         eff_leverage = (
             int(leverage_override)
             if (leverage_override is not None and state.market_type != MARKET_TYPE_SPOT)
             else state.leverage
         )
+
+        # Cross-bot global open trades, total open risk (<=3%), and total margin cap enforcement
+        open_demo_trades = list(
+            session.scalars(
+                select(Trade).where(
+                    Trade.account_env == ACCOUNT_ENV_DEMO,
+                    Trade.status == "open",
+                )
+            ).all()
+        )
+        if len(open_demo_trades) >= eff_max_open_trades:
+            return RiskDecision(
+                approved=False,
+                reason=f"max_open_trades_reached ({len(open_demo_trades)}/{eff_max_open_trades})",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=eff_leverage,
+                selected_leverage=eff_leverage,
+                coin_exchange_max_leverage=coin_exchange_max_leverage,
+                leverage_reason=leverage_reason,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+        used_open_risk_pct = sum(float(t.risk_pct or 0.0) for t in open_demo_trades)
+        remaining_open_risk_pct = eff_max_open_risk_pct - used_open_risk_pct
+        if remaining_open_risk_pct <= 1e-6:
+            return RiskDecision(
+                approved=False,
+                reason=f"total_open_risk_cap_reached ({used_open_risk_pct:.2%}/{eff_max_open_risk_pct:.2%})",
+                symbol=sym,
+                market_type=state.market_type,
+                side=side,
+                leverage=eff_leverage,
+                selected_leverage=eff_leverage,
+                coin_exchange_max_leverage=coin_exchange_max_leverage,
+                leverage_reason=leverage_reason,
+                margin_mode=state.margin_mode,
+                model_version_id=intent.model_version_id,
+            )
+        # Never exceed remaining open risk budget; when trading up to 10 slots, respect the same 3% cap
+        eff_max_risk_pct = min(eff_max_risk_pct, remaining_open_risk_pct)
 
         # 1. Enforce market/leverage/margin/position-mode/side locks + user direction/coin filters.
         try:

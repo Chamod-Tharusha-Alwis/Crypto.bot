@@ -1339,9 +1339,14 @@ def run_all_market_ai_scan(
             else (close_px - sl_dist * eff_tp_rr)
         )
 
-        # Size strictly from user risk_per_trade_pct (<= 1%) FIRST — leverage NEVER increases dollar risk!
+        # Size strictly from divided risk budget (<= 1% per trade, <= 3% total across up to 10 trades)
+        # FIRST — leverage NEVER increases dollar risk!
         effective_equity = eff_equity_base * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0)
-        risk_dollars = effective_equity * eff_risk_pct
+        slot_risk_pct = min(
+            eff_risk_pct,
+            (eff_open_risk_pct / max(1, eff_max_open)) if eff_max_open > 3 else eff_risk_pct,
+        )
+        risk_dollars = effective_equity * slot_risk_pct
         qty_by_risk = risk_dollars / max(sl_dist, 1e-9)
         planned_notional = qty_by_risk * close_px
 
@@ -1550,6 +1555,7 @@ def run_all_market_ai_scan(
                         side=direction,
                         confidence=item["confidence"],
                         model_version_id=active_model.id if active_model else None,
+                        owner_bot_symbol=ALL_MARKET_AI_SYMBOL,
                     ),
                     account=AccountState(
                         equity=eff_equity_base * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0),
