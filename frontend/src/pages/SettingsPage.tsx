@@ -5,6 +5,7 @@ import {
   type DemoKeysStatus,
   type UserProfileMe,
   approveAdminUser,
+  changeMyPassword,
   deleteUserDemoKeys,
   enable2fa,
   fetchAdminUsers,
@@ -30,6 +31,9 @@ export function SettingsPage() {
   const [apiSecret, setApiSecret] = useState("");
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null);
   const [totpCode, setTotpCode] = useState("");
+  const [currPwd, setCurrPwd] = useState("");
+  const [newPwd, setNewPwd] = useState("");
+  const [confirmPwd, setConfirmPwd] = useState("");
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [adminUsers, setAdminUsers] = useState<AdminUserItem[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
@@ -120,6 +124,33 @@ export function SettingsPage() {
       await loadAccountData();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Invalid 2FA code");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleChangePassword() {
+    if (!currPwd || !newPwd) return;
+    if (newPwd.length < 10) {
+      setErr("New password must be at least 10 characters.");
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setErr("New password and confirmation do not match.");
+      return;
+    }
+    setBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      await changeMyPassword(currPwd, newPwd);
+      setCurrPwd("");
+      setNewPwd("");
+      setConfirmPwd("");
+      setMsg("Password updated. All previous sessions have been revoked.");
+      await loadAccountData();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Password change failed");
     } finally {
       setBusy(false);
     }
@@ -327,6 +358,41 @@ export function SettingsPage() {
                   </div>
                 </div>
               )}
+            </div>
+
+            <div className="info-box">
+              <h4>Change Password</h4>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                <input
+                  type="password"
+                  placeholder="Current password"
+                  value={currPwd}
+                  onChange={(e) => setCurrPwd(e.target.value)}
+                  autoComplete="current-password"
+                />
+                <input
+                  type="password"
+                  placeholder="New password (min 10 chars)"
+                  value={newPwd}
+                  onChange={(e) => setNewPwd(e.target.value)}
+                  autoComplete="new-password"
+                />
+                <input
+                  type="password"
+                  placeholder="Confirm new password"
+                  value={confirmPwd}
+                  onChange={(e) => setConfirmPwd(e.target.value)}
+                  autoComplete="new-password"
+                />
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  disabled={busy || !currPwd || !newPwd}
+                  onClick={() => void handleChangePassword()}
+                >
+                  Update Password &amp; Revoke Old Sessions
+                </button>
+              </div>
             </div>
 
             <div className="info-box">

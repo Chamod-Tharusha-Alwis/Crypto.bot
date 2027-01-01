@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -40,11 +41,17 @@ def _known_secret_values() -> list[str]:
     return [c for c in candidates if c and len(c) >= 4]
 
 
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|api[_-]?secret|secret|password|passwd|token|x-mbx-apikey)\b\s*[:=]\s*|\bBearer\s+)([^\s,;\"'&]+)"
+)
+
+
 def redact_text(text: str) -> str:
     redacted = text
     for secret in _known_secret_values():
         if secret in redacted:
             redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = _INLINE_SECRET_RE.sub(r"\1[REDACTED]", redacted)
     return redacted
 
 

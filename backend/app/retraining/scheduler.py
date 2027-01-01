@@ -364,6 +364,15 @@ def run_weekly_retraining_cycle(
             status="degraded" if errors else "running",
             last_error="; ".join(errors) if errors else None,
         )
+        if errors:
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(
+                session,
+                "WARNING",
+                "scheduler_job_failed",
+                f"Weekly retraining had errors: {'; '.join(errors)[:300]}",
+            )
     return results
 
 
@@ -377,13 +386,24 @@ def run_daily_summary_job() -> dict[str, object]:
         except Exception as exc:
             err = redact_text(str(exc))
             update_heartbeat(session, "daily_summary_email_colombo", status="degraded", last_error=err)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"Daily summary email job failed: {err}")
             raise
 
 
 def run_hourly_demo_trading_job() -> dict[str, object]:
     """Scheduled hourly UTC job (at minute 1 after 1h candles close)."""
     with get_session_factory()() as session:
-        return DemoTradingSupervisor().run_hourly_cycle(session=session)
+        try:
+            return DemoTradingSupervisor().run_hourly_cycle(session=session)
+        except Exception as exc:
+            err = redact_text(str(exc))
+            update_heartbeat(session, HOURLY_WORKER_NAME, status="degraded", last_error=err)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"Hourly demo trading job failed: {err}")
+            raise
 
 
 def run_30m_auto_trading_job() -> dict[str, object]:
@@ -396,6 +416,9 @@ def run_30m_auto_trading_job() -> dict[str, object]:
         except Exception as exc:
             err = redact_text(str(exc))
             update_heartbeat(session, AUTO_30M_WORKER_NAME, status="degraded", last_error=err)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"30m auto-run job failed: {err}")
             raise
 
 
@@ -412,11 +435,23 @@ def run_daily_retraining_job() -> dict[str, object]:
                 last_decision=f"{sum(1 for r in results if r.get('status') == 'active')} active",
                 last_error="; ".join(errs) if errs else None,
             )
+            if errs:
+                from app.observability.alerts import dispatch_alert
+
+                dispatch_alert(
+                    session,
+                    "WARNING",
+                    "scheduler_job_failed",
+                    f"Daily retraining reported errors: {'; '.join(errs)[:300]}",
+                )
             return {"status": "ok", "results": results}
         except Exception as exc:
             err = redact_text(str(exc))
             logger.warning("Daily multi-bot retraining failed: %s", err)
             update_heartbeat(session, DAILY_RETRAIN_WORKER_NAME, status="degraded", last_error=err)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"Daily retraining job crashed: {err}")
             return {"status": "error", "error": err}
 
 

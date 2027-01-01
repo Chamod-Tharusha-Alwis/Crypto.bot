@@ -1,12 +1,19 @@
 # Production Ubuntu ARM64 Docker Compose (DEMO ONLY)
 # - Exposes ONLY ports 80 and 443 via Caddy (automatic HTTPS for trade.chamodtharusha.com.lk)
 # - Keeps PostgreSQL, FastAPI backend, frontend, and db-backup strictly private on internal network
-# - restart: unless-stopped on every service
+# - restart: unless-stopped + JSON log rotation on every service so logs never exhaust disk
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
 
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-trader}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
@@ -26,6 +33,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - path: .env
         required: true
@@ -53,6 +61,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
     restart: unless-stopped
+    logging: *default-logging
     networks:
       - internal_net
     healthcheck:
@@ -67,6 +76,7 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "80:80"
       - "443:443"
@@ -89,6 +99,7 @@ services:
   db-backup:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       PGHOST: postgres
       PGPORT: "5432"
@@ -97,6 +108,8 @@ services:
       PGDATABASE: ${POSTGRES_DB:-trading_bot}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
       BACKUP_DIR: /backups
+      OFFSITE_S3_URI: ${OFFSITE_S3_URI:-}
+      OFFSITE_RCLONE_REMOTE: ${OFFSITE_RCLONE_REMOTE:-}
     volumes:
       - ./deploy/backup:/scripts:ro
       - ./backups:/backups

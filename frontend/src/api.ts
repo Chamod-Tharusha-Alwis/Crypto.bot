@@ -1445,3 +1445,20 @@ export interface IncomeReconciliationResponse {
 export function fetchIncomeReconciliation(): Promise<IncomeReconciliationResponse> {
   return apiRequest("/api/account/reconcile-income");
 }
+
+export async function changeMyPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ status: string; previous_sessions_revoked: boolean; access_token: string }> {
+  const res = await apiRequest<{ status: string; previous_sessions_revoked: boolean; access_token: string }>(
+    "/api/auth/change-password",
+    {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    }
+  );
+  if (res.access_token) {
+    setAuthToken(res.access_token);
+  }
+  return res;
+}

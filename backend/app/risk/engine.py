@@ -445,6 +445,14 @@ class RiskEngine:
                 f"<= -{eff_max_daily_loss_pct:.2%}"
             )
             trigger_kill_switch(session, sym, state.market_type, reason)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(
+                session,
+                "CRITICAL",
+                "daily_loss_limit",
+                f"{sym}/{state.market_type} {reason}",
+            )
             return RiskDecision(
                 approved=False,
                 reason=reason,

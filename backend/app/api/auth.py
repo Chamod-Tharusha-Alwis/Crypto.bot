@@ -191,6 +191,11 @@ class PasswordResetConfirmBody(BaseModel):
     new_password: str = Field(min_length=10, max_length=256)
 
 
+class ChangePasswordBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=10, max_length=256)
+
+
 class TotpCodeBody(BaseModel):
     code: str = Field(min_length=6, max_length=12)
 
@@ -550,6 +555,47 @@ def build_auth_router(db_dep=get_db) -> APIRouter:
             "totp_enabled": bool(current_user.totp_enabled),
             "kill_switch_triggered": bool(current_user.kill_switch_triggered),
             "kill_switch_reason": current_user.kill_switch_reason,
+        }
+
+    @router.post("/auth/change-password")
+    def change_password(
+        body: ChangePasswordBody,
+        request: Request,
+        current_user: User = Depends(require_current_user),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        if not verify_password(current_user.password_hash, body.current_password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Current password is incorrect.",
+            )
+        if body.current_password == body.new_password:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="New password must differ from current password.",
+            )
+        current_user.password_hash = hash_password(body.new_password)
+        current_user.token_version = int(current_user.token_version or 1) + 1
+        db.commit()
+        new_token = create_access_token(
+            current_user.username,
+            current_user.role,
+            user_id=current_user.id,
+            token_version=int(current_user.token_version),
+        )
+        record_audit_log(
+            db,
+            "password_changed",
+            f"user:{current_user.id}",
+            user=current_user,
+            detail="Previous sessions revoked via token_version increment",
+            ip_address=_client_ip(request),
+        )
+        return {
+            "status": "password_changed",
+            "previous_sessions_revoked": True,
+            "access_token": new_token,
+            "token_type": "bearer",
         }
 
     @router.post("/auth/2fa/setup")
