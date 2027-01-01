@@ -137,8 +137,9 @@ def test_secret_redaction_and_alert_webhook_dispatch(
 
 
 class _DemoMockExchange:
-    def __init__(self) -> None:
+    def __init__(self, fill_price: float = 48500.0) -> None:
         self.urls = {"api": {"fapiPrivate": "https://demo-fapi.binance.com/fapi/v1"}}
+        self.fill_price = fill_price
 
     def set_position_mode(self, _hedged: bool, _symbol: str) -> None:
         pass
@@ -152,7 +153,7 @@ class _DemoMockExchange:
     def create_order(self, symbol: str, type: str, side: str, amount: float, price=None, params=None):
         if type == "STOP_MARKET":
             return {"id": "demo-sl-1001"}
-        return {"id": "demo-mkt-1001", "average": 48500.0, "filled": amount}
+        return {"id": "demo-mkt-1001", "average": self.fill_price, "filled": amount}
 
 
 def test_end_to_end_demo_pipeline_on_postgres(
@@ -221,9 +222,9 @@ def test_end_to_end_demo_pipeline_on_postgres(
             assert dec.approved is True
             assert dec.risk_amount <= 100.0 + 1e-6
 
-            trade = BinanceDemoExecutor(MARKET_TYPE_FUTURES, exchange=_DemoMockExchange()).execute(
-                session, dec
-            )
+            trade = BinanceDemoExecutor(
+                MARKET_TYPE_FUTURES, exchange=_DemoMockExchange(fill_price=dec.entry_price)
+            ).execute(session, dec)
             assert trade.status == "open"
             assert trade.stop_order_id == "demo-sl-1001"
 

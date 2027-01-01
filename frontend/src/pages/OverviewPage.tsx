@@ -9,7 +9,8 @@ import {
   triggerKillSwitch,
 } from "../api";
 import { useAppData } from "../context/AppDataContext";
-import { fmtPct, fmtPrice, fmtUsd } from "../utils/format";
+import { LivePositionsTable } from "../components/LivePositionsTable";
+import { fmtPct, fmtUsd } from "../utils/format";
 
 export function OverviewPage() {
   const { overview, account, livePositions, loading, busy, setBusy, setError, setNotice, refreshAll, setFocusedChart } =
@@ -276,59 +277,23 @@ export function OverviewPage() {
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Open Positions ({livePositions.length} / {maxOpen})</h2>
-            <span className="muted">Click any position to open its live chart on Trade</span>
+            <h2 className="panel-title">Live Open Positions ({livePositions.length} / {maxOpen})</h2>
+            <span className="muted">
+              Exchange leverage · Net TP/SL projections after fees · Click any row to focus chart
+            </span>
           </div>
           <button type="button" className="btn-ghost btn-sm" onClick={() => navigate("/trade")}>
             Open Trade Desk →
           </button>
         </div>
 
-        {livePositions.length === 0 ? (
-          <div className="state-box">No open positions right now.</div>
-        ) : (
-          <div className="table-scroll">
-            <table className="tabular">
-              <thead>
-                <tr>
-                  <th>Symbol</th>
-                  <th>Side</th>
-                  <th>Lev</th>
-                  <th>Entry</th>
-                  <th>Mark</th>
-                  <th>Unrealized PnL</th>
-                  <th>SL / TP</th>
-                </tr>
-              </thead>
-              <tbody>
-                {livePositions.map((p) => (
-                  <tr
-                    key={`${p.symbol}:${p.market_type}:${p.id}`}
-                    className="clickable-row"
-                    onClick={() => {
-                      setFocusedChart(p.symbol, p.market_type);
-                      navigate("/trade");
-                    }}
-                  >
-                    <td><strong>{p.symbol}</strong></td>
-                    <td>
-                      <span className={`pill ${p.side === "long" ? "ok" : "danger"}`}>{p.side}</span>
-                    </td>
-                    <td>{p.selected_leverage}x</td>
-                    <td>${fmtPrice(p.entry_price)}</td>
-                    <td>${fmtPrice(p.mark_price)}</td>
-                    <td className={p.unrealized_pnl_usdt >= 0 ? "pos" : "neg"}>
-                      {fmtUsd(p.unrealized_pnl_usdt, true)} ({fmtPct(p.unrealized_pnl_pct, true)})
-                    </td>
-                    <td>
-                      ${fmtPrice(p.stop_loss)} / {p.take_profit ? `$${fmtPrice(p.take_profit)}` : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <LivePositionsTable
+          positions={livePositions}
+          onSelectPosition={(p) => {
+            setFocusedChart(p.symbol, p.market_type);
+            navigate("/trade");
+          }}
+        />
       </section>
     </>
   );

@@ -32,7 +32,7 @@ from app.safety import MARKET_TYPE_FUTURES, assert_binance_demo_url
 from app.scanner.all_coin import ALL_MARKET_AI_SYMBOL, ALL_MARKET_AI_TIMEFRAME, is_model_valid_for_active
 
 DEMO_FAPI_TIME_URL = "https://demo-fapi.binance.com/fapi/v1/time"
-EXPECTED_ALEMBIC_HEAD = "0013_multiuser_audit"
+EXPECTED_ALEMBIC_HEAD = "0014_aggressive_demo_profile"
 
 _preflight_lock = threading.Lock()
 _last_preflight: dict[str, Any] | None = None
@@ -347,14 +347,33 @@ def run_system_preflight(
             critical=False,
         )
     else:
-        _add(
-            "model_validity",
-            "Active Model Validity",
-            "Warning",
-            "No valid active model (running signal-only safely until a model passes OOS + audit).",
-            "Train models on clean history; auto_demo stays safely locked until one passes.",
-            critical=False,
-        )
+        from app.db.models import BotState
+
+        exp_running = session.scalars(
+            select(BotState).where(
+                BotState.running.is_(True),
+                BotState.execution_mode == "experimental_demo_auto",
+            )
+        ).all()
+        if exp_running:
+            names = ", ".join(b.symbol for b in exp_running)
+            _add(
+                "model_validity",
+                "Active Model Validity",
+                "Warning",
+                f"No valid ML model; {names} running in Experimental Demo Auto (MTF fallback).",
+                "Switch bot(s) to Signal-Only to halt entries until a valid model passes.",
+                critical=False,
+            )
+        else:
+            _add(
+                "model_validity",
+                "Active Model Validity",
+                "Warning",
+                "No valid active model (running signal-only safely until a model passes OOS + audit).",
+                "Train models on clean history; auto_demo stays safely locked until one passes.",
+                critical=False,
+            )
 
     # 9. Disk space
     try:

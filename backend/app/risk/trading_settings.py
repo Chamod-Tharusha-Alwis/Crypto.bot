@@ -13,9 +13,14 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db.models import TradingSettings, TradingSettingsHistory
 from app.observability.logging import record_system_log
+from app.risk.aggressive_profile import (
+    compute_aggressive_demo_sizing,
+    compute_aggressive_worst_case_summary,
+)
 from app.risk.dynamic_leverage import get_leverage_bracket_cache, select_dynamic_leverage
 from app.safety import (
     ALLOWED_SETTINGS_PRESETS,
+    ALLOWED_SIZING_PROFILES,
     ALLOWED_TRADE_DIRECTIONS,
     FUTURES_MAX_LEVERAGE,
     FUTURES_MIN_LEVERAGE,
@@ -216,8 +221,15 @@ def validate_trading_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
             f"simulated_capital_usdt ({sim_cap}) must be between $10 and $1,000,000."
         )
 
+    sizing_profile = str(raw.get("sizing_profile") or "standard").strip().lower()
+    if sizing_profile not in ALLOWED_SIZING_PROFILES:
+        raise SafetyViolationError(
+            f"Invalid sizing_profile={sizing_profile!r}. Allowed: {sorted(ALLOWED_SIZING_PROFILES)}"
+        )
+
     return {
         "preset_name": preset,
+        "sizing_profile": sizing_profile,
         "simulated_capital_usdt": round(sim_cap, 2),
         "min_leverage": min_lev,
         "max_leverage": max_lev,
@@ -274,9 +286,16 @@ def compute_min_leverage_warnings(
 
 
 def serialize_trading_settings(row: TradingSettings) -> dict[str, Any]:
+    sim_cap = float(getattr(row, "simulated_capital_usdt", 100.0) or 100.0)
+    sizing_profile = getattr(row, "sizing_profile", "standard") or "standard"
+    agg_confirmed_at = getattr(row, "aggressive_confirmed_at", None)
     out = {
         "preset_name": row.preset_name,
-        "simulated_capital_usdt": float(getattr(row, "simulated_capital_usdt", 100.0) or 100.0),
+        "sizing_profile": sizing_profile,
+        "aggressive_demo_enabled": bool(sizing_profile == "aggressive_demo" and agg_confirmed_at is not None),
+        "aggressive_confirmed_at": agg_confirmed_at.isoformat() if agg_confirmed_at else None,
+        "aggressive_worst_case": compute_aggressive_worst_case_summary(sim_cap),
+        "simulated_capital_usdt": sim_cap,
         "min_leverage": row.min_leverage,
         "max_leverage": row.max_leverage,
         "risk_per_trade_pct": row.risk_per_trade_pct,
@@ -377,14 +396,32 @@ def update_trading_settings(
     payload: dict[str, Any],
     changed_by: str = "admin",
     note: str | None = None,
+    confirm_aggressive: bool = False,
 ) -> tuple[TradingSettings, TradingSettingsHistory]:
-    """Validate, persist, and audit Trading Settings changes (applies to NEW trades only)."""
+    """Validate, persist, and audit Trading Settings changes (applies to NEW trades only).
+
+    Switching sizing_profile to 'aggressive_demo' STRICTLY requires confirm_aggressive=True.
+    """
     clean = validate_trading_settings_dict(payload)
     row = get_or_create_trading_settings(session)
     prev_snapshot = serialize_trading_settings(row)
     now = datetime.now(timezone.utc)
 
+    was_aggressive = (getattr(row, "sizing_profile", "standard") == "aggressive_demo")
+    wants_aggressive = (clean["sizing_profile"] == "aggressive_demo")
+    if wants_aggressive and not was_aggressive and not confirm_aggressive:
+        raise SafetyViolationError(
+            "Switching to the Demo Aggressive sizing profile (15% margin/trade, up to 75x BTC/ETH, "
+            "5% max SL loss, 15% daily loss) requires explicit confirmation (confirm_aggressive=true)."
+        )
+
     row.preset_name = clean["preset_name"]
+    row.sizing_profile = clean["sizing_profile"]
+    if wants_aggressive:
+        if not was_aggressive or row.aggressive_confirmed_at is None:
+            row.aggressive_confirmed_at = now
+    else:
+        row.aggressive_confirmed_at = None
     row.simulated_capital_usdt = clean["simulated_capital_usdt"]
     row.min_leverage = clean["min_leverage"]
     row.max_leverage = clean["max_leverage"]
@@ -512,6 +549,82 @@ def preview_trade_with_settings(
     bracket = get_leverage_bracket_cache().get_bracket(sym, notional_usdt=notional_usdt)
     eff_exch_max = coin_exchange_max_leverage if coin_exchange_max_leverage is not None else bracket.max_leverage
     eff_mmr = mmr if mmr is not None else bracket.mmr
+
+    if clean.get("sizing_profile") == "aggressive_demo":
+        wc = compute_aggressive_worst_case_summary(account_equity)
+        allowed_ok, filter_reason = check_symbol_and_direction_allowed(clean, sym, norm_side)
+        if safety_filter_decision.upper() == "PAUSE":
+            return {
+                "symbol": sym,
+                "side": norm_side,
+                "sizing_profile": "aggressive_demo",
+                "entry_price": round(entry_price, 6),
+                "atr_pct": round(atr_pct, 6),
+                "account_equity": round(account_equity, 2),
+                "safety_filter_decision": "PAUSE",
+                "would_skip": True,
+                "skip_reason": "Market Safety Filter is PAUSE — 0x leverage, new entries blocked.",
+                "min_leverage_exceeds_safety_cap": False,
+                "warnings": [wc["warning_text"]],
+                "selected_leverage": 0,
+                "safe_leverage": 0,
+                "min_leverage": 1,
+                "max_leverage": 75,
+                "coin_exchange_max_leverage": eff_exch_max,
+                "leverage_reason": "PAUSED 0x",
+                "position_qty": 0.0,
+                "notional_usdt": 0.0,
+                "isolated_margin_required_usdt": 0.0,
+                "max_loss_usdt": 0.0,
+                "max_loss_pct": 0.0,
+                "stop_loss_price": round(stop_loss, 6),
+                "take_profit_price": round(take_profit, 6),
+                "liquidation_price": 0.0,
+                "sl_to_liq_buffer_pct": 0.0,
+                "max_hold_bars": clean["max_hold_bars"],
+                "aggressive_worst_case": wc,
+            }
+        agg = compute_aggressive_demo_sizing(
+            symbol=sym,
+            side=norm_side,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            wallet_usdt=account_equity,
+            coin_exchange_max_leverage=eff_exch_max,
+            mmr=eff_mmr,
+            safety_filter_decision=safety_filter_decision,
+        )
+        return {
+            "symbol": sym,
+            "side": norm_side,
+            "sizing_profile": "aggressive_demo",
+            "coin_tier": agg.tier_label,
+            "entry_price": round(entry_price, 6),
+            "atr_pct": round(atr_pct, 6),
+            "account_equity": round(account_equity, 2),
+            "safety_filter_decision": safety_filter_decision.upper(),
+            "would_skip": not allowed_ok,
+            "skip_reason": None if allowed_ok else filter_reason,
+            "min_leverage_exceeds_safety_cap": False,
+            "warnings": [wc["warning_text"]],
+            "selected_leverage": agg.selected_leverage,
+            "safe_leverage": agg.selected_leverage,
+            "min_leverage": agg.tier_min_leverage,
+            "max_leverage": agg.tier_max_leverage,
+            "coin_exchange_max_leverage": agg.coin_exchange_max_leverage,
+            "leverage_reason": agg.reason,
+            "position_qty": round(agg.qty, 6),
+            "notional_usdt": round(agg.notional_usdt, 2),
+            "isolated_margin_required_usdt": round(agg.actual_margin_usdt, 2),
+            "max_loss_usdt": round(agg.estimated_loss_at_sl_usdt, 2),
+            "max_loss_pct": round(agg.estimated_loss_at_sl_pct_wallet, 6),
+            "stop_loss_price": round(stop_loss, 6),
+            "take_profit_price": round(take_profit, 6),
+            "liquidation_price": round(agg.liquidation_price, 6),
+            "sl_to_liq_buffer_pct": round(agg.sl_to_liq_buffer_pct, 6),
+            "max_hold_bars": clean["max_hold_bars"],
+            "aggressive_worst_case": wc,
+        }
 
     lev_res = select_dynamic_leverage(
         symbol=sym,

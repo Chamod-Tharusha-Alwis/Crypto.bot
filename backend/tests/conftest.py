@@ -15,7 +15,9 @@ from app.db.session import build_engine
 
 
 @pytest.fixture()
-def migrated_db(tmp_path: Path):
+def migrated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Prevent FastAPI lifespan startup_reconcile from touching or importing live Binance Demo positions during isolated DB tests!
+    monkeypatch.setenv("DISABLE_STARTUP_RECONCILE", "1")
     db_url = os.environ.get("TEST_DATABASE_URL")
     if not db_url:
         db_url = f"sqlite:///{(tmp_path / 'test.sqlite').as_posix()}"

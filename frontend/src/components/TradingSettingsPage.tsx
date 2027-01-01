@@ -61,6 +61,7 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmAggressiveChecked, setConfirmAggressiveChecked] = useState(false);
 
   const loadSettings = useCallback(async () => {
     try {
@@ -97,6 +98,7 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
       try {
         const cleanSettings: TradingSettingsData = {
           preset_name: draft.preset_name,
+          sizing_profile: draft.sizing_profile ?? "standard",
           simulated_capital_usdt: draft.simulated_capital_usdt ?? 100,
           min_leverage: draft.min_leverage,
           max_leverage: draft.max_leverage,
@@ -172,12 +174,34 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
   async function handleSave(e: FormEvent) {
     e.preventDefault();
     if (!draft) return;
+    const switchingToAggressive =
+      draft.sizing_profile === "aggressive_demo" && saved?.sizing_profile !== "aggressive_demo";
+    if (switchingToAggressive) {
+      if (!confirmAggressiveChecked) {
+        setError("Check the worst-case loss acknowledgment box before enabling the Demo Aggressive profile.");
+        return;
+      }
+      const w = draft.simulated_capital_usdt ?? 100;
+      const ok = window.confirm(
+        `CONFIRM DEMO AGGRESSIVE PROFILE ($${w.toFixed(2)} wallet):\n` +
+          `• Margin/trade: 15% ($${(w * 0.15).toFixed(2)}), max 5 open ($${(w * 0.75).toFixed(2)} max margin)\n` +
+          `• Worst-case loss at SL: 5% ($${(w * 0.05).toFixed(2)}) per trade\n` +
+          `• Max daily loss (Kill Switch): 15% ($${(w * 0.15).toFixed(2)})\n` +
+          `• Simultaneous 5-SL worst case: 25% ($${(w * 0.25).toFixed(2)})\n` +
+          `• Leverage by tier (BTC/ETH 30–75x, Large Cap 20–50x, Mid/Meme 20–30x, Small <=15x), lowered automatically if limits require.\n\n` +
+          `Real mode remains OFF. Apply to NEW demo trades only?`
+      );
+      if (!ok) return;
+    }
+
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const payload: TradingSettingsData & { note?: string } = {
+      const payload: TradingSettingsData & { note?: string; confirm_aggressive?: boolean } = {
         ...draft,
+        sizing_profile: draft.sizing_profile ?? "standard",
+        confirm_aggressive: draft.sizing_profile === "aggressive_demo",
         coin_whitelist: parseCoinList(whitelistText),
         coin_blacklist: parseCoinList(blacklistText),
         note: note.trim() || undefined,
@@ -185,9 +209,10 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
       const res = await updateTradingSettings(payload);
       setSaved(res.settings);
       setDraft(res.settings);
+      setConfirmAggressiveChecked(false);
       setNote("");
       setNotice(
-        `Saved Trading Settings (${res.settings.preset_name}). Applies to NEW trades only — ${res.history_entry.diff_summary}`
+        `Saved Trading Settings (profile=${res.settings.sizing_profile ?? "standard"}, preset=${res.settings.preset_name}). Applies to NEW trades only — ${res.history_entry.diff_summary}`
       );
       await loadSettings();
       onSaved?.();
@@ -214,6 +239,91 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
 
       {error && <div className="error-bar wrap-anywhere">{error}</div>}
       {notice && <div className="notice-bar wrap-anywhere">{notice}</div>}
+
+      {/* 0. Demo Sizing Profile (Conservative Standard default vs Aggressive Demo OFF by default) */}
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Demo Sizing Profile</h2>
+            <span className="muted">
+              Conservative (Standard) is default. <strong>Aggressive (Demo)</strong> is OFF by default and never available on Real accounts.
+            </span>
+          </div>
+          <span className={`pill ${saved?.sizing_profile === "aggressive_demo" ? "warn" : "ok"}`}>
+            Active: {saved?.sizing_profile === "aggressive_demo" ? "AGGRESSIVE DEMO" : "CONSERVATIVE / STANDARD"}
+          </span>
+        </div>
+
+        <div className="preset-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))" }}>
+          <button
+            type="button"
+            className={`preset-card ${(draft.sizing_profile ?? "standard") === "standard" ? "selected" : ""}`}
+            onClick={() => {
+              setDraft((d) => (d ? { ...d, sizing_profile: "standard" } : d));
+              setConfirmAggressiveChecked(false);
+            }}
+          >
+            <div className="preset-top">
+              <strong>Conservative / Standard (Default)</strong>
+              <span className="pill ok">DEFAULT</span>
+            </div>
+            <p className="muted" style={{ margin: "6px 0", textAlign: "left", whiteSpace: "normal" }}>
+              Risk-first sizing (up to 1% per trade, 3% daily loss, 3% open risk, 1–20x leverage).
+            </p>
+          </button>
+
+          <button
+            type="button"
+            className={`preset-card ${draft.sizing_profile === "aggressive_demo" ? "selected" : ""}`}
+            onClick={() => {
+              setDraft((d) => (d ? { ...d, sizing_profile: "aggressive_demo" } : d));
+            }}
+          >
+            <div className="preset-top">
+              <strong>Aggressive (Demo Only)</strong>
+              <span className="pill warn">OFF BY DEFAULT</span>
+            </div>
+            <p className="muted" style={{ margin: "6px 0", textAlign: "left", whiteSpace: "normal" }}>
+              15% margin/trade (max 5 open) · Tiers: BTC/ETH 30–75x, Large Cap 20–50x, Mid/Meme 20–30x, Small &le;15x ·
+              5% max SL loss, 15% max daily loss (limits always beat tier ranges; SL well before liquidation).
+            </p>
+          </button>
+        </div>
+
+        {draft.sizing_profile === "aggressive_demo" && (() => {
+          const w = draft.simulated_capital_usdt ?? 100;
+          return (
+            <div
+              className="inline-warn"
+              style={{ marginTop: 12, padding: "12px 14px", border: "1px solid rgba(244, 63, 94, 0.55)" }}
+            >
+              <strong>Worst-Case Loss Disclosure (Wallet: {fmtUsd(w)})</strong>
+              <ul style={{ margin: "6px 0 8px 18px", padding: 0, fontSize: 12 }}>
+                <li>Margin per trade: <strong>{fmtUsd(w * 0.15)} (15%)</strong> · Max 5 open ({fmtUsd(w * 0.75)} max margin)</li>
+                <li>Worst-case loss at Stop-Loss: <strong>-{fmtUsd(w * 0.05)} (-5.0%)</strong> per trade (after fees)</li>
+                <li>Max daily loss (Kill Switch trips): <strong>-{fmtUsd(w * 0.15)} (-15.0%)</strong></li>
+                <li>Worst-case if all 5 open trades hit SL simultaneously: <strong>-{fmtUsd(w * 0.25)} (-25.0%)</strong></li>
+                <li>
+                  <strong>Limits override tier ranges:</strong> leverage drops below tier minimum (down to 1x) or margin drops below 15% whenever needed to keep SL loss &le; 5%, stay under the exchange limit, and trigger SL well before liquidation.
+                </li>
+              </ul>
+              {saved?.sizing_profile !== "aggressive_demo" && (
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={confirmAggressiveChecked}
+                    onChange={(e) => setConfirmAggressiveChecked(e.target.checked)}
+                    style={{ width: "auto" }}
+                  />
+                  <span>
+                    I understand the worst-case loss above and confirm switching <strong>DEMO ONLY</strong> new trades to Aggressive.
+                  </span>
+                </label>
+              )}
+            </div>
+          );
+        })()}
+      </section>
 
       {/* 1. Presets */}
       <section className="panel">

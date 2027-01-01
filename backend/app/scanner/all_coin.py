@@ -121,6 +121,9 @@ class ScreenedCoin:
     eligible: bool
     exclusion_reason: str | None
     activity_score: float
+    min_qty: float = 0.0001
+    qty_step: float = 0.0001
+    min_notional: float = 5.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -229,6 +232,28 @@ def screen_all_usdtm_records(
             else 0.0
         )
 
+        f_min_qty = 0.0001
+        f_qty_step = 0.0001
+        f_min_notional = DEFAULT_MIN_NOTIONAL_BY_SYMBOL.get(sym, DEFAULT_ALTCOIN_MIN_NOTIONAL)
+        for flt in info.get("filters") or []:
+            if not isinstance(flt, dict):
+                continue
+            ft = str(flt.get("filterType") or "")
+            if ft in ("LOT_SIZE", "MARKET_LOT_SIZE"):
+                try:
+                    if flt.get("stepSize"):
+                        f_qty_step = float(flt["stepSize"])
+                    if flt.get("minQty"):
+                        f_min_qty = float(flt["minQty"])
+                except (TypeError, ValueError):
+                    pass
+            elif ft == "MIN_NOTIONAL":
+                try:
+                    if flt.get("notional"):
+                        f_min_notional = max(f_min_notional, float(flt["notional"]))
+                except (TypeError, ValueError):
+                    pass
+
         all_coins.append(
             ScreenedCoin(
                 symbol=sym,
@@ -243,6 +268,9 @@ def screen_all_usdtm_records(
                 eligible=eligible,
                 exclusion_reason=excl,
                 activity_score=activity_score,
+                min_qty=f_min_qty,
+                qty_step=f_qty_step,
+                min_notional=f_min_notional,
             )
         )
 
@@ -1351,31 +1379,89 @@ def run_all_market_ai_scan(
         planned_notional = qty_by_risk * close_px
 
         # Min-order risk limit check ($100 simulated capital protection!):
-        # If the smallest legal exchange order on this coin would risk MORE than `risk_dollars`, SKIP!
+        # Account for exact Binance exchangeInfo stepSize (e.g. ENJUSDT stepSize=1) & MIN_NOTIONAL!
         coin_min_notional = (
             min_notional_by_symbol.get(coin.symbol)
             if (min_notional_by_symbol and coin.symbol in min_notional_by_symbol)
-            else DEFAULT_MIN_NOTIONAL_BY_SYMBOL.get(coin.symbol, DEFAULT_ALTCOIN_MIN_NOTIONAL)
+            else max(
+                float(getattr(coin, "min_notional", DEFAULT_ALTCOIN_MIN_NOTIONAL) or DEFAULT_ALTCOIN_MIN_NOTIONAL),
+                DEFAULT_MIN_NOTIONAL_BY_SYMBOL.get(coin.symbol, DEFAULT_ALTCOIN_MIN_NOTIONAL),
+            )
         )
+        coin_min_qty = float(getattr(coin, "min_qty", 0.0001) or 0.0001)
+        coin_qty_step = float(getattr(coin, "qty_step", 0.0001) or 0.0001)
+
+        is_aggressive_demo = bool(
+            getattr(ts_row, "sizing_profile", "standard") == "aggressive_demo"
+            and getattr(ts_row, "aggressive_confirmed_at", None) is not None
+        )
+        bracket = bracket_cache.get_bracket(coin.symbol, notional_usdt=planned_notional)
+
+        if is_aggressive_demo and safety_decision.decision != DECISION_PAUSE:
+            from app.risk.aggressive_profile import compute_aggressive_demo_sizing
+            from app.risk.dynamic_leverage import DynamicLeverageResult
+
+            listing_days = (
+                (now - coin.onboard_date_utc).total_seconds() / 86400.0
+                if coin.onboard_date_utc is not None
+                else None
+            )
+            agg_res = compute_aggressive_demo_sizing(
+                symbol=coin.symbol,
+                side=direction if direction in ("long", "short") else "long",
+                entry_price=close_px,
+                stop_loss=stop_loss,
+                wallet_usdt=eff_equity_base,
+                coin_exchange_max_leverage=bracket.max_leverage,
+                mmr=bracket.mmr,
+                safety_filter_decision=safety_decision.decision,
+                quote_volume_24h=coin.quote_volume_24h,
+                listing_age_days=listing_days,
+            )
+            risk_dollars = agg_res.max_loss_cap_usdt
+            planned_notional = agg_res.notional_usdt
+            lev_res = DynamicLeverageResult(
+                symbol=coin.symbol,
+                selected_leverage=agg_res.selected_leverage,
+                safe_leverage=agg_res.selected_leverage,
+                min_leverage_requested=agg_res.tier_min_leverage,
+                max_leverage_requested=agg_res.tier_max_leverage,
+                coin_exchange_max_leverage=agg_res.coin_exchange_max_leverage,
+                mmr=bracket.mmr,
+                sl_ceiling_leverage=agg_res.sl_ceiling_leverage,
+                volatility_tier_cap=agg_res.tier_max_leverage,
+                safety_cap=agg_res.selected_leverage,
+                isolated_margin_required=agg_res.actual_margin_usdt,
+                leverage_reason=agg_res.reason,
+                skipped_below_min_leverage=False,
+                skip_reason=None,
+            )
+        else:
+            lev_res = select_dynamic_leverage(
+                symbol=coin.symbol,
+                stop_loss_distance_pct=sl_dist_pct,
+                atr_pct=atr_pct,
+                safety_filter_decision=safety_decision.decision,
+                coin_exchange_max_leverage=bracket.max_leverage,
+                mmr=bracket.mmr,
+                notional_usdt=planned_notional,
+                manual_cap=bot.leverage if bot.leverage_mode == "manual" else None,
+                leverage_mode=bot.leverage_mode,
+                min_leverage=int(ts_row.min_leverage),
+                max_leverage=int(ts_row.max_leverage),
+            )
+
+        rounded_qty_est = (
+            math.floor(((planned_notional / close_px) + 1e-12) / coin_qty_step) * coin_qty_step
+            if (coin_qty_step > 0 and close_px > 0)
+            else (planned_notional / close_px if close_px > 0 else 0.0)
+        )
+        rounded_notional_est = rounded_qty_est * close_px
         min_order_risk_dollars = coin_min_notional * sl_dist_pct
         min_order_breaks_risk = (
-            planned_notional < coin_min_notional or min_order_risk_dollars > risk_dollars + 1e-9
-        )
-
-        # Dynamic per-coin leverage selection within user's [min_leverage, max_leverage] range
-        bracket = bracket_cache.get_bracket(coin.symbol, notional_usdt=planned_notional)
-        lev_res = select_dynamic_leverage(
-            symbol=coin.symbol,
-            stop_loss_distance_pct=sl_dist_pct,
-            atr_pct=atr_pct,
-            safety_filter_decision=safety_decision.decision,
-            coin_exchange_max_leverage=bracket.max_leverage,
-            mmr=bracket.mmr,
-            notional_usdt=planned_notional,
-            manual_cap=bot.leverage if bot.leverage_mode == "manual" else None,
-            leverage_mode=bot.leverage_mode,
-            min_leverage=int(ts_row.min_leverage),
-            max_leverage=int(ts_row.max_leverage),
+            rounded_qty_est < coin_min_qty
+            or rounded_notional_est < coin_min_notional
+            or min_order_risk_dollars > risk_dollars + 1e-9
         )
 
         scored_rows.append(
@@ -1398,6 +1484,8 @@ def run_all_market_ai_scan(
                 "lev": lev_res,
                 "bracket": bracket,
                 "coin_min_notional": coin_min_notional,
+                "coin_min_qty": coin_min_qty,
+                "coin_qty_step": coin_qty_step,
                 "min_order_risk_dollars": min_order_risk_dollars,
                 "risk_dollars": risk_dollars,
                 "min_order_breaks_risk": min_order_breaks_risk,
@@ -1557,6 +1645,11 @@ def run_all_market_ai_scan(
                 )
             else:
                 # Approved auto_demo OR Experimental Demo Auto execution with RiskEngine + fail-close SL!
+                # Hard non-overridable Signal-Only check (A.2): NEVER place orders when signal_only or stopped!
+                if not bot.running or bot.execution_mode == EXECUTION_MODE_SIGNAL_ONLY:
+                    raise SafetyViolationError("Refusing order execution: bot is STOPPED or in signal_only mode.")
+                strat_name = "lgbm_universal" if booster is not None else "mtf_experimental_fallback"
+                strat_ver = active_model.version_tag if (active_model is not None and active_model_valid) else "heuristic_v1"
                 r_dec = RiskEngine().evaluate(
                     session=session,
                     intent=OrderIntent(
@@ -1566,6 +1659,13 @@ def run_all_market_ai_scan(
                         confidence=item["confidence"],
                         model_version_id=active_model.id if active_model else None,
                         owner_bot_symbol=ALL_MARKET_AI_SYMBOL,
+                        strategy_name=strat_name,
+                        strategy_version=strat_ver,
+                        timeframe=timeframe,
+                        entry_reason=(
+                            f"{strat_name}: net_edge={item['expected_net']:.2%}, "
+                            f"conf={item['confidence']:.1%}, MTF={item['mtf_bias']:+d}"
+                        ),
                     ),
                     account=AccountState(
                         equity=eff_equity_base * (0.5 if safety_decision.decision == DECISION_REDUCE else 1.0),
@@ -1576,6 +1676,8 @@ def run_all_market_ai_scan(
                     market=MarketSnapshot(
                         price=item["entry_price"],
                         atr_14=item["atr_14"],
+                        min_qty=float(item["coin_min_qty"]),
+                        qty_step=float(item["coin_qty_step"]),
                         min_notional=float(item["coin_min_notional"]),
                         maintenance_margin_rate=lev_res.mmr,
                     ),
@@ -1585,6 +1687,8 @@ def run_all_market_ai_scan(
                     leverage_reason=lev_res.leverage_reason,
                     take_profit=item["take_profit"],
                     max_hold_until=now + timedelta(hours=eff_max_hold),
+                    enforce_execution_mode=True,
+                    safety_filter_decision=safety_decision.decision,
                 )
                 if not r_dec.approved:
                     action = "rejected_by_risk_engine"

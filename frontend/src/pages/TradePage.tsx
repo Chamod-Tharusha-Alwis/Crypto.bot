@@ -1,13 +1,15 @@
 import { useMemo } from "react";
 import {
   type LivePosition,
+  auditExchangeOrders,
   closeLivePosition,
   openTestDemoTrade,
   reconcilePositionsNow,
 } from "../api";
 import { LiveChart } from "../components/LiveChart";
+import { LivePositionsTable } from "../components/LivePositionsTable";
 import { useAppData } from "../context/AppDataContext";
-import { fmtPct, fmtPrice, fmtUsd } from "../utils/format";
+import { fmtPrice, fmtUsd } from "../utils/format";
 
 export function TradePage() {
   const {
@@ -60,10 +62,38 @@ export function TradePage() {
     setError(null);
     try {
       const res = await reconcilePositionsNow();
-      setNotice(`Reconciled positions (${res.open_positions_count} open).`);
+      const levNote = res.leverage_synced?.length ? ` · Leverage synced: ${res.leverage_synced.join(", ")}` : "";
+      const orphNote = res.cancelled_orphan_orders?.length
+        ? ` · Cancelled ${res.cancelled_orphan_orders.length} confirmed orphan order(s)`
+        : "";
+      setNotice(`Reconciled positions (${res.open_positions_count} open)${levNote}${orphNote}.`);
       await refreshAll(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Reconciliation failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAuditOrders() {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await auditExchangeOrders(true);
+      if (!res.checked) {
+        setNotice(res.reason || "Exchange order audit skipped.");
+      } else {
+        setNotice(
+          `SL/TP Audit: ${res.positions_audited ?? 0} pos audited, exact 1 SL + 1 TP = ${
+            res.all_positions_have_exact_sl_tp ? "YES" : "CHECK"
+          }, cancelled ${res.cancelled_orphan_ids?.length ?? 0} confirmed orphan(s), ${
+            res.unconfirmed_extra_orders_count ?? 0
+          } unconfirmed extra order(s) kept.`
+        );
+      }
+      await refreshAll(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Order audit failed");
     } finally {
       setBusy(false);
     }
@@ -104,12 +134,17 @@ export function TradePage() {
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Open Positions ({livePositions.length} / {maxOpen})</h2>
-            <span className="muted">Reconciled with Binance Futures Demo · click row to focus chart</span>
+            <h2 className="panel-title">Live Open Positions ({livePositions.length} / {maxOpen})</h2>
+            <span className="muted">
+              Binance Demo exchange leverage · Net TP/SL projections after fees · Click row to focus chart
+            </span>
           </div>
           <div className="bot-controls-row">
             <button type="button" className="btn-emerald btn-sm" disabled={busy} onClick={() => void handleTestTrade()}>
               Test Demo Trade
+            </button>
+            <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void handleAuditOrders()}>
+              Audit SL/TP &amp; Orphans
             </button>
             <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void handleReconcile()}>
               Reconcile Now
@@ -117,91 +152,12 @@ export function TradePage() {
           </div>
         </div>
 
-        {livePositions.length === 0 ? (
-          <div className="state-box">No open demo positions.</div>
-        ) : (
-          <div className="table-scroll">
-            <table className="tabular">
-              <thead>
-                <tr>
-                  <th>Symbol</th>
-                  <th>Side</th>
-                  <th>Leverage</th>
-                  <th>Size</th>
-                  <th>Entry / Mark</th>
-                  <th>Unrealized PnL</th>
-                  <th>Margin</th>
-                  <th>SL / TP / Liq</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {livePositions.map((pos) => (
-                  <tr
-                    key={`${pos.symbol}:${pos.market_type}:${pos.id}`}
-                    className="clickable-row"
-                    onClick={() => setFocusedChart(pos.symbol, pos.market_type)}
-                  >
-                    <td>
-                      <strong>{pos.symbol}</strong>
-                      <span className="lev-sub">{pos.source || pos.market_type}</span>
-                    </td>
-                    <td>
-                      <span className={`pill ${pos.side === "long" ? "ok" : "danger"}`}>{pos.side}</span>
-                    </td>
-                    <td>
-                      <strong>{pos.selected_leverage}x</strong>
-                      {pos.coin_exchange_max_leverage ? (
-                        <span className="lev-sub">max {pos.coin_exchange_max_leverage}x</span>
-                      ) : null}
-                    </td>
-                    <td>{pos.qty.toFixed(4)}</td>
-                    <td>
-                      ${fmtPrice(pos.entry_price)}
-                      <span className="lev-sub">Mark ${fmtPrice(pos.mark_price)}</span>
-                    </td>
-                    <td className={pos.unrealized_pnl_usdt >= 0 ? "pos" : "neg"}>
-                      <strong>{fmtUsd(pos.unrealized_pnl_usdt, true)}</strong>
-                      <span className="lev-sub">{fmtPct(pos.unrealized_pnl_pct, true)}</span>
-                    </td>
-                    <td>{fmtUsd(pos.margin_used_usdt)}</td>
-                    <td>
-                      <div>
-                        SL ${fmtPrice(pos.stop_loss)}{" "}
-                        {pos.exchange_orders_checked && (
-                          <span className={`pill ${pos.sl_verified_on_exchange ? "ok" : "danger"}`}>
-                            {pos.sl_verified_on_exchange ? "SL OK" : "NO SL"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="lev-sub">
-                        TP {pos.take_profit ? `$${fmtPrice(pos.take_profit)}` : "—"}{" "}
-                        {pos.exchange_orders_checked && (
-                          <span className={`pill ${pos.tp_verified_on_exchange ? "ok" : "warn"}`}>
-                            {pos.tp_verified_on_exchange ? "TP OK" : "NO TP"}
-                          </span>
-                        )}
-                      </div>
-                      <div className="lev-sub">
-                        Liq {pos.liquidation_price ? `$${fmtPrice(pos.liquidation_price)}` : "—"}
-                      </div>
-                    </td>
-                    <td onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="btn-danger btn-sm"
-                        disabled={busy}
-                        onClick={() => void handleClose(pos)}
-                      >
-                        Close
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <LivePositionsTable
+          positions={livePositions}
+          onSelectPosition={(pos) => setFocusedChart(pos.symbol, pos.market_type)}
+          onClosePosition={(pos) => void handleClose(pos)}
+          busy={busy}
+        />
       </section>
     </>
   );

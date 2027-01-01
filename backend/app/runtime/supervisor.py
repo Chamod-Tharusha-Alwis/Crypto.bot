@@ -219,10 +219,12 @@ def collect_latest_demo_market_data(
 def fetch_demo_exchange_snapshots_safe(
     market_type: str = MARKET_TYPE_FUTURES,
 ) -> tuple[list[ExchangePositionSnapshot], list[ExchangeStopOrderSnapshot]]:
-    """Fetch open demo positions & stop orders via CCXT enable_demo_trading(True) when keys exist."""
+    """Fetch open demo positions (with true exchange leverage) & stop orders via CCXT enable_demo_trading(True)."""
     settings = get_settings()
     if not settings.binance_demo_api_key or not settings.binance_demo_api_secret:
         return [], []
+
+    from app.api.live_market import _fetch_exchange_leverage_maps, extract_exchange_position_leverage
 
     exchange = build_binance_demo_client(market_type=market_type)
     positions: list[ExchangePositionSnapshot] = []
@@ -237,6 +239,7 @@ def fetch_demo_exchange_snapshots_safe(
             exchange.options["fetchOpenOrders"] = {"warnWithoutSymbol": False}
 
         raw_pos = exchange.fetch_positions()
+        v2_lev_map, bal_lev_map = _fetch_exchange_leverage_maps(exchange)
         for p in raw_pos:
             info = p.get("info") if isinstance(p.get("info"), dict) else {}
             raw_amt = info.get("positionAmt")
@@ -253,7 +256,22 @@ def fetch_demo_exchange_snapshots_safe(
             else:
                 side = "long" if pos_amt >= 0 else "short"
             entry_px = float(p.get("entryPrice") or info.get("entryPrice") or 0.0)
-            lev_val = int(float(p.get("leverage") or info.get("leverage") or 2))
+            notional = abs(float(p.get("notional") or info.get("notional") or (entry_px * contracts)))
+            raw_margin = float(
+                p.get("initialMargin")
+                or info.get("positionInitialMargin")
+                or info.get("isolatedWallet")
+                or 0.0
+            )
+            lev_val, _ = extract_exchange_position_leverage(
+                p,
+                info,
+                v2_lev_map=v2_lev_map,
+                bal_lev_map=bal_lev_map,
+                notional=notional,
+                margin_used=raw_margin,
+                symbol=sym,
+            )
             mm = str(p.get("marginMode") or info.get("marginType") or "isolated").lower()
             positions.append(
                 ExchangePositionSnapshot(
@@ -261,7 +279,7 @@ def fetch_demo_exchange_snapshots_safe(
                     side=side,
                     qty=contracts,
                     entry_price=entry_px,
-                    leverage=max(1, lev_val),
+                    leverage=max(1, int(lev_val or 2)),
                     margin_mode=mm,
                 )
             )
@@ -313,6 +331,17 @@ class RuntimeSupervisor:
                 place_stop_fn=place_stop_fn,
                 close_position_fn=close_position_fn,
             )
+            # Also audit live exchange SL/TP 1:1 count and cancel ONLY confirmed orphans when keys exist
+            if exchange_positions is None and market_type == MARKET_TYPE_FUTURES:
+                try:
+                    from app.api.live_market import audit_demo_exchange_orders
+
+                    audit_res = audit_demo_exchange_orders(session, cancel_confirmed_orphans=True)
+                    if audit_res.get("checked"):
+                        report.order_audit = audit_res
+                        report.cancelled_orphan_orders.extend(audit_res.get("cancelled_orphan_ids") or [])
+                except Exception:
+                    pass
             update_heartbeat(session, self.worker_name, status="reconciled", reconciled=True)
             return report
         except Exception as exc:
@@ -580,6 +609,8 @@ class RuntimeSupervisor:
             coin_exchange_max_leverage=coin_exch_max,
             leverage_reason=lev_reason,
             max_hold_until=now + timedelta(hours=int(ts_row.max_hold_bars)),
+            enforce_execution_mode=True,
+            safety_filter_decision=safety_decision.decision,
         )
         if not decision.approved:
             sig_row = ScannerSignal(

@@ -181,6 +181,8 @@ class TradingSettingsUpdateRequest(BaseModel):
     tp_rr_ratio: float = Field(ge=1.0, le=6.0)
     max_hold_bars: int = Field(ge=1, le=168)
     early_exit_mode: str = Field(default="alert_only", pattern="^(off|alert_only|auto)$")
+    sizing_profile: str = Field(default="standard", pattern="^(standard|aggressive_demo)$")
+    confirm_aggressive: bool = False
     note: str | None = Field(default=None, max_length=500)
 
 
@@ -391,9 +393,15 @@ def build_dashboard_router(
             if not primary_bot.running:
                 why_reasons.append(f"{primary_bot.symbol} bot is STOPPED (click Start to run).")
             if not p_valid:
-                why_reasons.append(
-                    f"No valid model ({'; '.join(p_invalid_reasons[:2])}) — signal-only until a valid {ALL_MARKET_AI_TIMEFRAME} model passes."
-                )
+                if primary_bot.execution_mode == "experimental_demo_auto" and primary_bot.running:
+                    why_reasons.append(
+                        f"No valid ML model ({'; '.join(p_invalid_reasons[:2])}) — Experimental Demo Auto ACTIVE "
+                        "(trading MTF fallback; switch to Signal-Only to halt orders)."
+                    )
+                else:
+                    why_reasons.append(
+                        f"No valid model ({'; '.join(p_invalid_reasons[:2])}) — signal-only until a valid {ALL_MARKET_AI_TIMEFRAME} model passes."
+                    )
             if primary_bot.execution_mode == "signal_only":
                 why_reasons.append("Execution mode is signal_only (logs signals only; no orders sent).")
             elif primary_bot.execution_mode == "auto_demo":
@@ -454,7 +462,12 @@ def build_dashboard_router(
             if not b.running:
                 b_reasons.append("Bot is STOPPED.")
             if not b_valid:
-                b_reasons.append(f"No valid model ({'; '.join(b_invalid_reasons[:2])}) — signal-only.")
+                if b.execution_mode == "experimental_demo_auto" and b.running:
+                    b_reasons.append(
+                        f"No valid ML model ({'; '.join(b_invalid_reasons[:2])}) — Experimental Demo Auto ACTIVE (MTF fallback)."
+                    )
+                else:
+                    b_reasons.append(f"No valid model ({'; '.join(b_invalid_reasons[:2])}) — signal-only.")
             if b.execution_mode == "signal_only":
                 b_reasons.append("Mode is signal_only (logs signals only; switch to Experimental Demo Auto or approved Auto-Demo to trade).")
             elif b.execution_mode == "auto_demo" and (act_m is None or not act_m.approved_for_auto or not b_valid):
@@ -1056,9 +1069,21 @@ def build_dashboard_router(
             "stops_reattached": report.stops_reattached,
             "fail_closed_positions": report.fail_closed_positions,
             "warnings": report.warnings,
+            "leverage_synced": report.leverage_synced,
+            "cancelled_orphan_orders": report.cancelled_orphan_orders,
             "open_positions_count": len(positions),
             "positions": positions,
         }
+
+    @router.post("/positions/audit-orders")
+    def api_audit_exchange_orders(
+        cancel_confirmed_orphans: bool = Query(default=True),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Verify every open Binance Demo position has exactly 1 SL and 1 TP; cancel ONLY confirmed orphans."""
+        from app.api.live_market import audit_demo_exchange_orders
+
+        return audit_demo_exchange_orders(db, cancel_confirmed_orphans=cancel_confirmed_orphans)
 
     @router.post("/positions/test-demo-trade")
     def api_open_test_demo_trade(db: Session = Depends(db_dep)) -> dict[str, object]:
@@ -1188,12 +1213,13 @@ def build_dashboard_router(
     ) -> dict[str, object]:
         """Validate and save Trading Settings (DEMO ONLY; applies to NEW trades only)."""
         try:
-            payload = body.model_dump(exclude={"note"})
+            payload = body.model_dump(exclude={"note", "confirm_aggressive"})
             row, hist = update_trading_settings(
                 db,
                 payload=payload,
                 changed_by=get_settings().admin_username or "admin",
                 note=body.note,
+                confirm_aggressive=body.confirm_aggressive,
             )
         except (SafetyViolationError, ValueError) as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc

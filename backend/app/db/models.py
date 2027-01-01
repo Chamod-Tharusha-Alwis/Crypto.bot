@@ -123,14 +123,25 @@ class Trade(Base):
             "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
             name="ck_trades_market_type",
         ),
-        CheckConstraint("leverage >= 1 AND leverage <= 20", name="ck_trades_leverage_bounds"),
+        CheckConstraint(
+            "sizing_profile IN ('standard', 'aggressive_demo') "
+            "AND (account_env != 'real' OR sizing_profile = 'standard')",
+            name="ck_trades_sizing_profile",
+        ),
+        CheckConstraint(
+            "(sizing_profile = 'standard' AND leverage >= 1 AND leverage <= 20) "
+            "OR (account_env = 'demo' AND sizing_profile = 'aggressive_demo' AND leverage >= 1 AND leverage <= 75)",
+            name="ck_trades_leverage_bounds",
+        ),
         CheckConstraint(
             "market_type != 'spot' OR (side = 'long' AND leverage = 1 AND margin_mode = 'cash')",
             name="ck_trades_spot_rules",
         ),
         CheckConstraint(
             "market_type NOT IN ('usdtm_futures', 'mt5_demo') OR "
-            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 20)",
+            "(side IN ('long', 'short') AND margin_mode = 'isolated' AND ("
+            "(sizing_profile = 'standard' AND leverage BETWEEN 1 AND 20) OR "
+            "(account_env = 'demo' AND sizing_profile = 'aggressive_demo' AND leverage BETWEEN 1 AND 75)))",
             name="ck_trades_futures_rules",
         ),
         CheckConstraint("account_env IN ('demo', 'real')", name="ck_trades_account_env"),
@@ -138,6 +149,7 @@ class Trade(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     account_env: Mapped[str] = mapped_column(String(16), nullable=False, default="demo")
+    sizing_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="standard")
     symbol: Mapped[str] = mapped_column(String(20), nullable=False)
     broker: Mapped[str] = mapped_column(String(32), nullable=False)
     market_type: Mapped[str] = mapped_column(String(20), nullable=False, default="usdtm_futures")
@@ -528,10 +540,18 @@ class TradingSettings(Base):
             "simulated_capital_usdt >= 10.0 AND simulated_capital_usdt <= 1000000.0",
             name="ck_trading_settings_sim_capital",
         ),
+        CheckConstraint(
+            "sizing_profile IN ('standard', 'aggressive_demo')",
+            name="ck_trading_settings_sizing_profile",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     preset_name: Mapped[str] = mapped_column(String(24), nullable=False, default="conservative")
+    sizing_profile: Mapped[str] = mapped_column(String(32), nullable=False, default="standard")
+    aggressive_confirmed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     simulated_capital_usdt: Mapped[float] = mapped_column(Float, nullable=False, default=100.0)
     min_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     max_leverage: Mapped[int] = mapped_column(Integer, nullable=False, default=3)

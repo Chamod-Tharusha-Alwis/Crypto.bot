@@ -305,6 +305,7 @@ export interface LivePosition {
   mark_price: number;
   leverage: number;
   selected_leverage: number;
+  leverage_source?: string;
   coin_exchange_max_leverage: number | null;
   leverage_reason: string | null;
   margin_mode: string;
@@ -314,13 +315,29 @@ export interface LivePosition {
   unrealized_pnl_pct: number;
   stop_loss: number;
   take_profit: number | null;
+  profit_at_tp_usdt?: number | null;
+  profit_at_tp_pct?: number | null;
+  loss_at_sl_usdt?: number | null;
+  loss_at_sl_pct?: number | null;
+  estimated_roundtrip_fee_usdt?: number;
   liquidation_price: number | null;
   distance_to_sl_pct: number;
   stop_order_id: string | null;
   tp_order_id?: string | null;
   tp_verified_on_exchange?: boolean;
   sl_verified_on_exchange?: boolean;
+  sl_order_count?: number;
+  tp_order_count?: number;
+  exactly_one_sl_and_tp?: boolean;
+  extra_orders_count?: number;
   exchange_orders_checked?: boolean;
+  strategy_name?: string | null;
+  strategy_version?: string | null;
+  model_confidence?: number | null;
+  entry_reason?: string | null;
+  historical_win_rate?: number | null;
+  historical_sample_size?: number;
+  historical_win_rate_display?: string;
   opened_at: string | null;
   source?: "db+exchange" | "exchange_only" | "db_only";
 }
@@ -608,6 +625,8 @@ export function fetchLivePositions(): Promise<{
 export function reconcilePositionsNow(): Promise<{
   closed_in_db: string[];
   imported_from_exchange: string[];
+  leverage_synced?: string[];
+  cancelled_orphan_orders?: string[];
   stops_verified: string[];
   stops_reattached: string[];
   fail_closed_positions: string[];
@@ -803,8 +822,27 @@ export function resetKillSwitch(symbol: string, marketType: string): Promise<unk
   return apiRequest(`/api/bots/${symbol}/${marketType}/kill-switch/reset`, { method: "POST" });
 }
 
+export interface AggressiveWorstCaseSummary {
+  wallet_usdt: number;
+  margin_per_trade_pct: number;
+  margin_per_trade_usdt: number;
+  max_open_trades: number;
+  max_total_margin_usdt: number;
+  max_loss_per_trade_pct: number;
+  worst_case_loss_per_trade_usdt: number;
+  max_daily_loss_pct: number;
+  worst_case_daily_loss_usdt: number;
+  worst_case_all_5_sl_hit_usdt: number;
+  worst_case_all_5_sl_hit_pct: number;
+  warning_text: string;
+}
+
 export interface TradingSettingsData {
   preset_name: "conservative" | "balanced" | "aggressive" | "custom";
+  sizing_profile?: "standard" | "aggressive_demo";
+  aggressive_demo_enabled?: boolean;
+  aggressive_confirmed_at?: string | null;
+  aggressive_worst_case?: AggressiveWorstCaseSummary;
   simulated_capital_usdt?: number;
   min_leverage: number;
   max_leverage: number;
@@ -880,11 +918,25 @@ export function fetchTradingSettings(): Promise<{
 }
 
 export function updateTradingSettings(
-  payload: TradingSettingsData & { note?: string }
+  payload: TradingSettingsData & { note?: string; confirm_aggressive?: boolean }
 ): Promise<{ settings: TradingSettingsData; history_entry: TradingSettingsHistoryItem }> {
   return apiRequest("/api/settings/trading", {
     method: "PUT",
     body: JSON.stringify(payload),
+  });
+}
+
+export function auditExchangeOrders(cancelConfirmedOrphans = true): Promise<{
+  checked: boolean;
+  positions_audited?: number;
+  all_positions_have_exact_sl_tp?: boolean;
+  confirmed_orphans_count?: number;
+  cancelled_orphan_ids?: string[];
+  unconfirmed_extra_orders_count?: number;
+  reason?: string;
+}> {
+  return apiRequest(`/api/positions/audit-orders?cancel_confirmed_orphans=${String(cancelConfirmedOrphans)}`, {
+    method: "POST",
   });
 }
 

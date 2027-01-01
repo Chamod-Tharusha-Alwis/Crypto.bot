@@ -59,7 +59,7 @@ docker compose -f docker-compose.prod.yml ps
 docker compose -f docker-compose.prod.yml exec backend alembic current
 ```
 
-Expected Alembic head: `0013_multiuser_audit (head)`.
+Expected Alembic head: `0014_aggressive_demo_profile (head)`.
 
 ---
 

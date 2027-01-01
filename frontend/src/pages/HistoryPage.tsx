@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { type ProfitReportResponse, type TradeItem, fetchProfitReport } from "../api";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
+import { LivePositionsTable } from "../components/LivePositionsTable";
 import { PerformanceTab } from "../components/PerformanceTab";
 import { useAppData } from "../context/AppDataContext";
 import { fmtPct, fmtPrice, fmtUsd, fmtUtc } from "../utils/format";
 
 export function HistoryPage() {
-  const { overview, loading } = useAppData();
+  const { overview, livePositions, loading, setFocusedChart } = useAppData();
+  const navigate = useNavigate();
   const [range, setRange] = useState<string>("30d");
   const [sideFilter, setSideFilter] = useState<string>("all");
   const [coinFilter, setCoinFilter] = useState<string>("");
@@ -177,6 +180,24 @@ export function HistoryPage() {
 
   return (
     <>
+      <section className="panel">
+        <div className="panel-header">
+          <div>
+            <h2 className="panel-title">Live Open Trades ({livePositions.length})</h2>
+            <span className="muted">
+              Same live exchange metrics, net TP/SL projections, strategy &amp; historical win rate as Overview and Trade
+            </span>
+          </div>
+        </div>
+        <LivePositionsTable
+          positions={livePositions}
+          onSelectPosition={(p) => {
+            setFocusedChart(p.symbol, p.market_type);
+            navigate("/trade");
+          }}
+        />
+      </section>
+
       <section className="panel">
         <div className="panel-header">
           <div>

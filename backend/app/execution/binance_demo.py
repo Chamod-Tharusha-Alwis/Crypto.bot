@@ -23,6 +23,8 @@ from app.config import get_settings
 from app.db.models import Trade
 from app.risk.engine import RiskDecision
 from app.safety import (
+    AGGRESSIVE_DEMO_MAX_LEVERAGE,
+    FUTURES_MAX_LEVERAGE,
     MARKET_TYPE_FUTURES,
     MARKET_TYPE_SPOT,
     SafetyViolationError,
@@ -135,14 +137,24 @@ class BinanceDemoExecutor:
             self.exchange.load_markets()
 
     def configure_futures_account(
-        self, symbol: str, leverage: int, has_open_position: bool = False
+        self,
+        symbol: str,
+        leverage: int,
+        has_open_position: bool = False,
+        max_leverage_limit: int = FUTURES_MAX_LEVERAGE,
     ) -> None:
-        """Enforce one-way mode, isolated margin, and leverage <= 20x on Binance USDT-M Demo.
+        """Enforce one-way mode, isolated margin, and leverage on Binance USDT-M Demo.
 
         Skips margin-mode/leverage calls when an open position already exists on `symbol`
         to avoid Binance error -4161 (leverage/margin change forbidden with open position).
         """
-        assert_market_config(MARKET_TYPE_FUTURES, leverage, "isolated", "one_way")
+        assert_market_config(
+            MARKET_TYPE_FUTURES,
+            leverage,
+            "isolated",
+            "one_way",
+            max_leverage_limit=max_leverage_limit,
+        )
         verify_exchange_demo_urls(self.exchange)
         self._ensure_markets_loaded()
         ccxt_sym = _ccxt_symbol(symbol, MARKET_TYPE_FUTURES)
@@ -151,9 +163,6 @@ class BinanceDemoExecutor:
             return
 
         # One-way position mode (hedged=False):
-        # Binance raises -4059 if already one-way, or -4067 ("Position side cannot be changed
-        # if there exists open orders") when another open order exists on the account even if
-        # the account is ALREADY in one-way mode. Verify one-way mode instead of failing!
         try:
             self.exchange.set_position_mode(False, ccxt_sym)
         except Exception as exc:
@@ -181,30 +190,176 @@ class BinanceDemoExecutor:
         try:
             self.exchange.set_margin_mode("isolated", ccxt_sym)
         except Exception as exc:
-            if "No need to change margin type" not in str(exc) and "-4046" not in str(exc):
+            err_txt = str(exc)
+            if (
+                "No need to change margin type" not in err_txt
+                and "-4046" not in err_txt
+                and "-4048" not in err_txt
+            ):
                 raise
 
         self.exchange.set_leverage(leverage, ccxt_sym)
 
+    def get_symbol_filters(self, ccxt_sym: str) -> dict[str, float]:
+        """Extract exact Binance LOT_SIZE / PRICE_FILTER / MIN_NOTIONAL from loaded CCXT markets."""
+        out = {"min_qty": 0.0, "qty_step": 0.0, "min_notional": 0.0, "price_tick": 0.0}
+        try:
+            self._ensure_markets_loaded()
+            markets = getattr(self.exchange, "markets", None) or {}
+            mkt = markets.get(ccxt_sym) if isinstance(markets, dict) else None
+            if not isinstance(mkt, dict):
+                return out
+            limits = mkt.get("limits") if isinstance(mkt.get("limits"), dict) else {}
+            amt_lim = limits.get("amount") if isinstance(limits.get("amount"), dict) else {}
+            cost_lim = limits.get("cost") if isinstance(limits.get("cost"), dict) else {}
+            prec = mkt.get("precision") if isinstance(mkt.get("precision"), dict) else {}
+            if amt_lim.get("min") is not None:
+                out["min_qty"] = float(amt_lim["min"])
+            if cost_lim.get("min") is not None:
+                out["min_notional"] = float(cost_lim["min"])
+            if prec.get("amount") is not None:
+                p_amt = float(prec["amount"])
+                out["qty_step"] = p_amt if p_amt < 1 else (10.0 ** (-int(p_amt)) if p_amt > 0 else 1.0)
+            if prec.get("price") is not None:
+                p_px = float(prec["price"])
+                out["price_tick"] = p_px if p_px < 1 else (10.0 ** (-int(p_px)) if p_px > 0 else 1.0)
+            # Also parse raw Binance filters when present (exact stepSize / tickSize / notional)
+            raw_filters = (mkt.get("info") or {}).get("filters") if isinstance(mkt.get("info"), dict) else None
+            if isinstance(raw_filters, list):
+                for flt in raw_filters:
+                    if not isinstance(flt, dict):
+                        continue
+                    ftype = str(flt.get("filterType") or "")
+                    if ftype in ("LOT_SIZE", "MARKET_LOT_SIZE"):
+                        if flt.get("stepSize"):
+                            out["qty_step"] = max(out["qty_step"], float(flt["stepSize"]))
+                        if flt.get("minQty"):
+                            out["min_qty"] = max(out["min_qty"], float(flt["minQty"]))
+                    elif ftype == "PRICE_FILTER" and flt.get("tickSize"):
+                        out["price_tick"] = float(flt["tickSize"])
+                    elif ftype == "MIN_NOTIONAL" and flt.get("notional"):
+                        out["min_notional"] = max(out["min_notional"], float(flt["notional"]))
+        except Exception:
+            pass
+        return out
+
+    def _round_price(self, ccxt_sym: str, px: float) -> float:
+        try:
+            if hasattr(self.exchange, "price_to_precision"):
+                return float(self.exchange.price_to_precision(ccxt_sym, px))
+        except Exception:
+            pass
+        return float(px)
+
     def _round_order_filters(
-        self, ccxt_sym: str, qty: float, stop_loss: float, take_profit: float | None
+        self,
+        ccxt_sym: str,
+        qty: float,
+        stop_loss: float,
+        take_profit: float | None,
+        ref_price: float = 0.0,
     ) -> tuple[float, float, float | None]:
-        """Round qty and prices to Binance LOT_SIZE / PRICE_FILTER when markets metadata exists."""
+        """Round qty and prices to Binance LOT_SIZE / PRICE_FILTER and validate post-rounding minimums.
+
+        Prevents Binance -4164 (notional < minNotional) and -1111 (precision) errors on integer-step
+        coins like ENJUSDT and TURBOUSDT!
+        """
         r_qty = qty
         r_sl = stop_loss
         r_tp = take_profit
+        filters = self.get_symbol_filters(ccxt_sym)
         try:
             self._ensure_markets_loaded()
             if hasattr(self.exchange, "amount_to_precision"):
                 r_qty = float(self.exchange.amount_to_precision(ccxt_sym, qty))
-            if hasattr(self.exchange, "price_to_precision"):
-                r_sl = float(self.exchange.price_to_precision(ccxt_sym, stop_loss))
-                if take_profit is not None and take_profit > 0:
-                    r_tp = float(self.exchange.price_to_precision(ccxt_sym, take_profit))
+            elif filters["qty_step"] > 0:
+                import math
+
+                r_qty = math.floor((qty + 1e-12) / filters["qty_step"]) * filters["qty_step"]
+            r_sl = self._round_price(ccxt_sym, stop_loss)
+            if take_profit is not None and take_profit > 0:
+                r_tp = self._round_price(ccxt_sym, take_profit)
         except Exception:
-            # Mock exchanges or un-loaded metadata gracefully fall back to original precision.
             pass
+
+        if r_qty <= 0 or (filters["min_qty"] > 0 and r_qty < filters["min_qty"]):
+            raise ValueError(
+                f"Rounded qty {r_qty} for {ccxt_sym} is below exchange minQty ({filters['min_qty']})."
+            )
+        if ref_price > 0 and filters["min_notional"] > 0 and (r_qty * ref_price) < filters["min_notional"]:
+            raise ValueError(
+                f"Rounded notional ${(r_qty * ref_price):.2f} ({r_qty} @ {ref_price}) for {ccxt_sym} "
+                f"is below exchange MIN_NOTIONAL (${filters['min_notional']:.2f})."
+            )
         return r_qty, r_sl, r_tp
+
+    def _create_conditional_exit_order(
+        self,
+        ccxt_sym: str,
+        order_type: str,
+        side: str,
+        amount: float,
+        trigger_price: float,
+    ) -> dict[str, Any]:
+        """Place STOP_MARKET or TAKE_PROFIT_MARKET with graceful Binance -4120 Algo Order fallback."""
+        params = {
+            "stopPrice": trigger_price,
+            "reduceOnly": True,
+            "workingType": "MARK_PRICE",
+        }
+        try:
+            return self.exchange.create_order(
+                symbol=ccxt_sym,
+                type=order_type,
+                side=side,
+                amount=amount,
+                price=None,
+                params=params,
+            )
+        except Exception as exc:
+            err_txt = str(exc)
+            if "-4120" in err_txt or "Algo Order" in err_txt:
+                # Binance Futures conditional orders migrated to Algo Order API on newer demo accounts.
+                if hasattr(self.exchange, "fapiPrivatePostAlgoOrder"):
+                    raw_sym = ccxt_sym.split(":")[0].replace("/", "")
+                    px_str = (
+                        self.exchange.price_to_precision(ccxt_sym, trigger_price)
+                        if hasattr(self.exchange, "price_to_precision")
+                        else str(trigger_price)
+                    )
+                    qty_str = (
+                        self.exchange.amount_to_precision(ccxt_sym, amount)
+                        if hasattr(self.exchange, "amount_to_precision")
+                        else str(amount)
+                    )
+                    resp = self.exchange.fapiPrivatePostAlgoOrder(
+                        {
+                            "algoType": "CONDITIONAL",
+                            "symbol": raw_sym,
+                            "side": side.upper(),
+                            "type": order_type,
+                            "quantity": qty_str,
+                            "triggerPrice": px_str,
+                            "reduceOnly": "true",
+                            "workingType": "MARK_PRICE",
+                        }
+                    ) or {}
+                    oid = str(resp.get("algoId") or resp.get("orderId") or resp.get("clientAlgoId") or "")
+                    return {"id": oid, "info": resp}
+                # Fallback: CCXT unified triggerPrice param (triggers CCXT's internal algo routing)
+                return self.exchange.create_order(
+                    symbol=ccxt_sym,
+                    type="market",
+                    side=side,
+                    amount=amount,
+                    price=None,
+                    params={
+                        "triggerPrice": trigger_price,
+                        "reduceOnly": True,
+                        "workingType": "MARK_PRICE",
+                    },
+                )
+            raise
 
     def execute(
         self,
@@ -231,8 +386,17 @@ class BinanceDemoExecutor:
                 f"Executor market_type ({self.market_type}) != decision ({decision.market_type})."
             )
 
+        max_lev_limit = (
+            AGGRESSIVE_DEMO_MAX_LEVERAGE
+            if getattr(decision, "max_leverage_limit", FUTURES_MAX_LEVERAGE) > FUTURES_MAX_LEVERAGE
+            else FUTURES_MAX_LEVERAGE
+        )
         assert_market_config(
-            decision.market_type, decision.leverage, decision.margin_mode, "one_way"
+            decision.market_type,
+            decision.leverage,
+            decision.margin_mode,
+            "one_way",
+            max_leverage_limit=max_lev_limit,
         )
         assert_entry_side_allowed(decision.market_type, decision.side)
 
@@ -241,7 +405,11 @@ class BinanceDemoExecutor:
         self._ensure_markets_loaded()
         if decision.market_type == MARKET_TYPE_FUTURES:
             assert_stop_before_liquidation(
-                decision.side, decision.entry_price, decision.stop_loss, decision.leverage
+                decision.side,
+                decision.entry_price,
+                decision.stop_loss,
+                decision.leverage,
+                max_leverage_limit=max_lev_limit,
             )
             open_same = session.scalar(
                 select(Trade).where(
@@ -251,15 +419,26 @@ class BinanceDemoExecutor:
                 )
             )
             self.configure_futures_account(
-                decision.symbol, decision.leverage, has_open_position=(open_same is not None)
+                decision.symbol,
+                decision.leverage,
+                has_open_position=(open_same is not None),
+                max_leverage_limit=max_lev_limit,
             )
 
         ccxt_sym = _ccxt_symbol(decision.symbol, decision.market_type)
         order_qty, stop_price, tp_price = self._round_order_filters(
-            ccxt_sym, decision.qty, decision.stop_loss, decision.take_profit
+            ccxt_sym, decision.qty, decision.stop_loss, decision.take_profit, ref_price=decision.entry_price
         )
         entry_order_side = "buy" if decision.side == "long" else "sell"
         close_order_side = "sell" if decision.side == "long" else "buy"
+
+        # Clean up any leftover orphan reduce-only orders on this flat symbol before opening fresh entry
+        if decision.market_type == MARKET_TYPE_FUTURES and open_same is None:
+            try:
+                if hasattr(self.exchange, "cancel_all_orders"):
+                    self.exchange.cancel_all_orders(ccxt_sym)
+            except Exception:
+                pass
 
         # 1. Place market entry order on Binance Demo (with deterministic newClientOrderId if given).
         entry_params = {"newClientOrderId": client_order_id} if client_order_id else {}
@@ -276,6 +455,19 @@ class BinanceDemoExecutor:
         filled_qty = float(entry_order.get("filled") or entry_order.get("amount") or order_qty)
         entry_order_id = str(entry_order.get("id") or "")
 
+        # Re-anchor TP ONLY if fill slippage crossed original TP (NEVER widen a stop-loss!
+        # If filled_price already breached stop_price, assert_stop_before_liquidation below
+        # MUST fail and trigger immediate FAIL-CLOSE!).
+        filters = self.get_symbol_filters(ccxt_sym)
+        min_tick = max(filters.get("price_tick", 0.0), filled_price * 0.0005)
+        if tp_price is not None and tp_price > 0:
+            if decision.side == "long" and tp_price <= (filled_price + min_tick):
+                orig_tp_dist = max(abs((decision.take_profit or filled_price) - decision.entry_price), filled_price * 0.01)
+                tp_price = self._round_price(ccxt_sym, filled_price + orig_tp_dist)
+            elif decision.side == "short" and tp_price >= (filled_price - min_tick):
+                orig_tp_dist = max(abs(decision.entry_price - (decision.take_profit or filled_price)), filled_price * 0.01)
+                tp_price = self._round_price(ccxt_sym, max(min_tick, filled_price - orig_tp_dist))
+
         # 2. Immediately validate post-fill SL vs liquidation AND place exchange-side stop-loss.
         #    ANY failure after the entry fill MUST fail-close the position immediately so no
         #    position is ever left open without an exchange stop-loss!
@@ -283,19 +475,18 @@ class BinanceDemoExecutor:
         try:
             if decision.market_type == MARKET_TYPE_FUTURES:
                 liq_price = assert_stop_before_liquidation(
-                    decision.side, filled_price, stop_price, decision.leverage
+                    decision.side,
+                    filled_price,
+                    stop_price,
+                    decision.leverage,
+                    max_leverage_limit=max_lev_limit,
                 )
-                stop_order = self.exchange.create_order(
-                    symbol=ccxt_sym,
-                    type="STOP_MARKET",
+                stop_order = self._create_conditional_exit_order(
+                    ccxt_sym=ccxt_sym,
+                    order_type="STOP_MARKET",
                     side=close_order_side,
                     amount=filled_qty,
-                    price=None,
-                    params={
-                        "stopPrice": stop_price,
-                        "reduceOnly": True,
-                        "workingType": "MARK_PRICE",
-                    },
+                    trigger_price=stop_price,
                 )
             else:
                 # Spot: STOP_LOSS_LIMIT slightly below stopPrice for guaranteed fill.
@@ -368,20 +559,15 @@ class BinanceDemoExecutor:
                 f"Exchange stop-loss placement failed ({stop_exc}); position immediately closed."
             ) from stop_exc
 
-        # 4. Optional exchange take-profit order (never blocks or jeopardizes active SL).
+        # 4. Exchange take-profit order (exactly 1 TP alongside 1 SL; uses Algo Order fallback if needed).
         if decision.market_type == MARKET_TYPE_FUTURES and tp_price is not None and tp_price > 0:
             try:
-                self.exchange.create_order(
-                    symbol=ccxt_sym,
-                    type="TAKE_PROFIT_MARKET",
+                self._create_conditional_exit_order(
+                    ccxt_sym=ccxt_sym,
+                    order_type="TAKE_PROFIT_MARKET",
                     side=close_order_side,
                     amount=filled_qty,
-                    price=None,
-                    params={
-                        "stopPrice": tp_price,
-                        "reduceOnly": True,
-                        "workingType": "MARK_PRICE",
-                    },
+                    trigger_price=tp_price,
                 )
             except Exception:
                 pass
@@ -390,6 +576,7 @@ class BinanceDemoExecutor:
             symbol=decision.symbol,
             broker=f"binance_demo_{decision.market_type}",
             market_type=decision.market_type,
+            sizing_profile="aggressive_demo" if max_lev_limit > FUTURES_MAX_LEVERAGE else "standard",
             leverage=decision.leverage,
             selected_leverage=decision.selected_leverage or decision.leverage,
             coin_exchange_max_leverage=decision.coin_exchange_max_leverage,

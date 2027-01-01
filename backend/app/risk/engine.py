@@ -19,6 +19,12 @@ from app.db.models import BotState, Trade, TradingSettings
 from app.risk.trading_settings import check_symbol_and_direction_allowed, serialize_trading_settings
 from app.safety import (
     ACCOUNT_ENV_DEMO,
+    AGGRESSIVE_DEMO_MAX_DAILY_LOSS_PCT,
+    AGGRESSIVE_DEMO_MAX_LEVERAGE,
+    AGGRESSIVE_DEMO_MAX_LOSS_PER_TRADE_PCT,
+    AGGRESSIVE_DEMO_MAX_OPEN_TRADES,
+    EXECUTION_MODE_SIGNAL_ONLY,
+    FUTURES_MAX_LEVERAGE,
     MARKET_TYPE_SPOT,
     MAX_DAILY_LOSS_PCT,
     MAX_OPEN_TRADES,
@@ -110,6 +116,7 @@ class RiskDecision:
     timeframe: str | None = None
     confidence: float | None = None
     entry_reason: str | None = None
+    max_leverage_limit: int = FUTURES_MAX_LEVERAGE
 
 
 def _floor_to_step(value: float, step: float) -> float:
@@ -214,6 +221,8 @@ class RiskEngine:
         leverage_reason: str | None = None,
         take_profit: float | None = None,
         max_hold_until: datetime | None = None,
+        enforce_execution_mode: bool = False,
+        safety_filter_decision: str = "TRADE",
     ) -> RiskDecision:
         assert_paper_demo_mode(get_settings().trading_mode)
 
@@ -225,29 +234,42 @@ class RiskEngine:
         # Serialize concurrent entry evaluations across all bots (eliminates max_open_trades race).
         acquire_trade_entry_lock(session)
 
-        # Load persisted TradingSettings when present (applies to NEW trades only;
-        # clamped strictly beneath hardcoded MAX_RISK_PER_TRADE_PCT / MAX_DAILY_LOSS_PCT / MAX_OPEN_TRADES).
+        # Load persisted TradingSettings when present (applies to NEW trades only).
         ts_row = session.get(TradingSettings, 1)
-        eff_max_open_trades = (
-            min(int(ts_row.max_open_trades), MAX_OPEN_TRADES)
-            if ts_row is not None
-            else MAX_OPEN_TRADES
+        is_aggressive_demo = bool(
+            ts_row is not None
+            and getattr(ts_row, "sizing_profile", "standard") == "aggressive_demo"
+            and getattr(ts_row, "aggressive_confirmed_at", None) is not None
+            and intent.market_type != MARKET_TYPE_SPOT
         )
-        eff_max_open_risk_pct = (
-            min(float(ts_row.max_total_open_risk_pct), MAX_TOTAL_OPEN_RISK_PCT)
-            if ts_row is not None
-            else MAX_TOTAL_OPEN_RISK_PCT
-        )
-        eff_max_risk_pct = (
-            min(float(ts_row.risk_per_trade_pct), self._max_risk_per_trade_pct)
-            if ts_row is not None
-            else self._max_risk_per_trade_pct
-        )
-        eff_max_daily_loss_pct = (
-            min(float(ts_row.daily_loss_limit_pct), self._max_daily_loss_pct)
-            if ts_row is not None
-            else self._max_daily_loss_pct
-        )
+        max_lev_limit = AGGRESSIVE_DEMO_MAX_LEVERAGE if is_aggressive_demo else FUTURES_MAX_LEVERAGE
+
+        if is_aggressive_demo:
+            eff_max_open_trades = AGGRESSIVE_DEMO_MAX_OPEN_TRADES
+            eff_max_risk_pct = AGGRESSIVE_DEMO_MAX_LOSS_PER_TRADE_PCT
+            eff_max_open_risk_pct = AGGRESSIVE_DEMO_MAX_LOSS_PER_TRADE_PCT * AGGRESSIVE_DEMO_MAX_OPEN_TRADES
+            eff_max_daily_loss_pct = AGGRESSIVE_DEMO_MAX_DAILY_LOSS_PCT
+        else:
+            eff_max_open_trades = (
+                min(int(ts_row.max_open_trades), MAX_OPEN_TRADES)
+                if ts_row is not None
+                else MAX_OPEN_TRADES
+            )
+            eff_max_open_risk_pct = (
+                min(float(ts_row.max_total_open_risk_pct), MAX_TOTAL_OPEN_RISK_PCT)
+                if ts_row is not None
+                else MAX_TOTAL_OPEN_RISK_PCT
+            )
+            eff_max_risk_pct = (
+                min(float(ts_row.risk_per_trade_pct), self._max_risk_per_trade_pct)
+                if ts_row is not None
+                else self._max_risk_per_trade_pct
+            )
+            eff_max_daily_loss_pct = (
+                min(float(ts_row.daily_loss_limit_pct), self._max_daily_loss_pct)
+                if ts_row is not None
+                else self._max_daily_loss_pct
+            )
         eff_sl_atr_mult = (
             float(ts_row.sl_atr_multiplier) if ts_row is not None else self._sl_atr_mult
         )
@@ -256,6 +278,32 @@ class RiskEngine:
         # NEVER creates stray per-coin rows in bot_state!
         owner_sym = (intent.owner_bot_symbol or sym).upper().strip()
         state = get_or_create_bot_state(session, owner_sym, intent.market_type)
+
+        # Hard Signal-Only & Running enforcement for automated bot loops (A.2 guarantee).
+        if enforce_execution_mode:
+            if not state.running:
+                return RiskDecision(
+                    approved=False,
+                    reason="blocked_bot_stopped",
+                    symbol=sym,
+                    market_type=state.market_type,
+                    side=side,
+                    leverage=state.leverage,
+                    margin_mode=state.margin_mode,
+                    model_version_id=intent.model_version_id,
+                )
+            if state.execution_mode == EXECUTION_MODE_SIGNAL_ONLY:
+                return RiskDecision(
+                    approved=False,
+                    reason="blocked_signal_only_mode",
+                    symbol=sym,
+                    market_type=state.market_type,
+                    side=side,
+                    leverage=state.leverage,
+                    margin_mode=state.margin_mode,
+                    model_version_id=intent.model_version_id,
+                )
+
         eff_leverage = (
             int(leverage_override)
             if (leverage_override is not None and state.market_type != MARKET_TYPE_SPOT)
@@ -307,7 +355,11 @@ class RiskEngine:
         # 1. Enforce market/leverage/margin/position-mode/side locks + user direction/coin filters.
         try:
             assert_market_config(
-                state.market_type, eff_leverage, state.margin_mode, state.position_mode
+                state.market_type,
+                eff_leverage,
+                state.margin_mode,
+                state.position_mode,
+                max_leverage_limit=max_lev_limit,
             )
             assert_entry_side_allowed(state.market_type, side)
         except SafetyViolationError as exc:
@@ -431,6 +483,7 @@ class RiskEngine:
                 entry_price=market.price,
                 leverage=eff_leverage,
                 maintenance_margin_rate=market.maintenance_margin_rate,
+                max_leverage_limit=max_lev_limit,
             )
             # Clamp stop distance to at most 45% of distance to liquidation (well before liq).
             max_safe_sl_dist = abs(market.price - liq_price) * 0.45
@@ -444,6 +497,7 @@ class RiskEngine:
                 stop_loss=stop_loss,
                 leverage=eff_leverage,
                 maintenance_margin_rate=market.maintenance_margin_rate,
+                max_leverage_limit=max_lev_limit,
             )
         elif stop_loss <= 0 or stop_loss >= market.price:
             return RiskDecision(
@@ -457,13 +511,32 @@ class RiskEngine:
                 model_version_id=intent.model_version_id,
             )
 
-        # 6. Strict <=1% risk sizing — leverage NEVER increases dollar risk!
-        max_risk_dollars = account.equity * eff_max_risk_pct
-        raw_qty_by_risk = max_risk_dollars / abs(market.price - stop_loss)
+        # 6. Sizing: Aggressive Demo profile (15% margin, <=5% SL loss, limits beat tiers) OR Standard <=1% risk!
+        if is_aggressive_demo:
+            from app.risk.aggressive_profile import compute_aggressive_demo_sizing
 
-        # Buying power cap: never exceed equity * eff_leverage * 0.98.
-        max_notional = account.equity * eff_leverage * 0.98
-        qty = _floor_to_step(min(raw_qty_by_risk, max_notional / market.price), market.qty_step)
+            agg = compute_aggressive_demo_sizing(
+                symbol=sym,
+                side=side,
+                entry_price=market.price,
+                stop_loss=stop_loss,
+                wallet_usdt=account.equity,
+                coin_exchange_max_leverage=coin_exchange_max_leverage or max_lev_limit,
+                mmr=market.maintenance_margin_rate,
+                safety_filter_decision=safety_filter_decision,
+            )
+            eff_leverage = agg.selected_leverage
+            liq_price = agg.liquidation_price
+            leverage_reason = agg.reason
+            max_risk_dollars = agg.max_loss_cap_usdt
+            qty = _floor_to_step(agg.qty, market.qty_step)
+        else:
+            max_risk_dollars = account.equity * eff_max_risk_pct
+            raw_qty_by_risk = max_risk_dollars / abs(market.price - stop_loss)
+
+            # Buying power cap: never exceed equity * eff_leverage * 0.98.
+            max_notional = account.equity * eff_leverage * 0.98
+            qty = _floor_to_step(min(raw_qty_by_risk, max_notional / market.price), market.qty_step)
 
         if qty < market.min_qty or (qty * market.price) < market.min_notional:
             return RiskDecision(
@@ -500,7 +573,7 @@ class RiskEngine:
             coin_exchange_max_leverage=coin_exchange_max_leverage,
             leverage_reason=leverage_reason,
             margin_mode=state.margin_mode,
-            risk_pct=eff_max_risk_pct,
+            risk_pct=round(actual_risk / account.equity, 6) if account.equity > 0 else eff_max_risk_pct,
             risk_amount=actual_risk,
             kill_switch_tripped=False,
             model_version_id=intent.model_version_id,
@@ -509,4 +582,5 @@ class RiskEngine:
             timeframe=intent.timeframe,
             confidence=intent.confidence,
             entry_reason=intent.entry_reason,
+            max_leverage_limit=max_lev_limit,
         )

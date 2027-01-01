@@ -17,10 +17,17 @@ ALLOWED_MARKET_TYPES: frozenset[str] = frozenset(
     {MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT, MARKET_TYPE_MT5_DEMO}
 )
 
-# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, hard max 20x).
+# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, standard hard max 20x).
 FUTURES_DEFAULT_LEVERAGE: int = 2
 FUTURES_MIN_LEVERAGE: int = 1
 FUTURES_MAX_LEVERAGE: int = 20
+# Demo-only Aggressive sizing profile hard ceiling (OFF by default; NEVER permitted on Real Account).
+AGGRESSIVE_DEMO_MAX_LEVERAGE: int = 75
+AGGRESSIVE_DEMO_MARGIN_PER_TRADE_PCT: float = 0.15
+AGGRESSIVE_DEMO_MAX_OPEN_TRADES: int = 5
+AGGRESSIVE_DEMO_MAX_LOSS_PER_TRADE_PCT: float = 0.05
+AGGRESSIVE_DEMO_MAX_DAILY_LOSS_PCT: float = 0.15
+ALLOWED_SIZING_PROFILES: frozenset[str] = frozenset({"standard", "aggressive_demo"})
 FUTURES_REQUIRED_MARGIN_MODE: str = "isolated"
 FUTURES_REQUIRED_POSITION_MODE: str = "one_way"
 
@@ -153,6 +160,7 @@ def assert_market_config(
     leverage: int,
     margin_mode: str,
     position_mode: str,
+    max_leverage_limit: int = FUTURES_MAX_LEVERAGE,
 ) -> None:
     """Enforce market-specific leverage, margin mode, and position mode locks."""
     if market_type not in ALLOWED_MARKET_TYPES:
@@ -165,13 +173,14 @@ def assert_market_config(
             f"Only {FUTURES_REQUIRED_POSITION_MODE!r} position mode is permitted; got {position_mode!r}."
         )
 
+    eff_max_lev = min(int(max_leverage_limit), AGGRESSIVE_DEMO_MAX_LEVERAGE)
     if market_type in {MARKET_TYPE_FUTURES, MARKET_TYPE_MT5_DEMO}:
         if not isinstance(leverage, int) or isinstance(leverage, bool):
             raise SafetyViolationError(f"Leverage must be an integer; got {leverage!r}.")
-        if leverage < FUTURES_MIN_LEVERAGE or leverage > FUTURES_MAX_LEVERAGE:
+        if leverage < FUTURES_MIN_LEVERAGE or leverage > eff_max_lev:
             raise SafetyViolationError(
                 f"Leverage {leverage}x exceeds hard bounds "
-                f"[{FUTURES_MIN_LEVERAGE}x, {FUTURES_MAX_LEVERAGE}x]."
+                f"[{FUTURES_MIN_LEVERAGE}x, {eff_max_lev}x]."
             )
         if margin_mode != FUTURES_REQUIRED_MARGIN_MODE:
             raise SafetyViolationError(
@@ -210,13 +219,15 @@ def estimate_isolated_liquidation_price(
     entry_price: float,
     leverage: int,
     maintenance_margin_rate: float = 0.004,
+    max_leverage_limit: int = FUTURES_MAX_LEVERAGE,
 ) -> float:
     """Estimate isolated-margin liquidation price for a linear leveraged position."""
     if entry_price <= 0:
         raise SafetyViolationError(f"entry_price must be positive; got {entry_price!r}.")
-    if leverage < FUTURES_MIN_LEVERAGE or leverage > FUTURES_MAX_LEVERAGE:
+    eff_max_lev = min(int(max_leverage_limit), AGGRESSIVE_DEMO_MAX_LEVERAGE)
+    if leverage < FUTURES_MIN_LEVERAGE or leverage > eff_max_lev:
         raise SafetyViolationError(
-            f"Leverage {leverage}x outside allowed bounds [{FUTURES_MIN_LEVERAGE}, {FUTURES_MAX_LEVERAGE}]."
+            f"Leverage {leverage}x outside allowed bounds [{FUTURES_MIN_LEVERAGE}, {eff_max_lev}]."
         )
     if not (0.0 <= maintenance_margin_rate < 1.0 / leverage):
         raise SafetyViolationError(
@@ -238,6 +249,7 @@ def assert_stop_before_liquidation(
     leverage: int,
     maintenance_margin_rate: float = 0.004,
     max_liq_distance_fraction: float = 0.5,
+    max_leverage_limit: int = FUTURES_MAX_LEVERAGE,
 ) -> float:
     """Validate that stop_loss is on the protective side AND placed well before liquidation."""
     if stop_loss <= 0 or entry_price <= 0:
@@ -250,6 +262,7 @@ def assert_stop_before_liquidation(
         entry_price=entry_price,
         leverage=leverage,
         maintenance_margin_rate=maintenance_margin_rate,
+        max_leverage_limit=max_leverage_limit,
     )
     normalized = side.lower().strip()
 
