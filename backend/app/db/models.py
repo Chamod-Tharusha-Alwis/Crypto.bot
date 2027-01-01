@@ -166,6 +166,11 @@ class Trade(Base):
     pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="open")
     reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    strategy_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    strategy_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    timeframe: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("model_versions.id"), nullable=True
     )
@@ -448,6 +453,10 @@ class TradingSettings(Base):
             name="ck_trading_settings_max_hold_bars",
         ),
         CheckConstraint(
+            "early_exit_mode IN ('off', 'alert_only', 'auto')",
+            name="ck_trading_settings_early_exit_mode",
+        ),
+        CheckConstraint(
             "preset_name IN ('conservative', 'balanced', 'aggressive', 'custom')",
             name="ck_trading_settings_preset",
         ),
@@ -465,7 +474,7 @@ class TradingSettings(Base):
     risk_per_trade_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.005)
     daily_loss_limit_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.02)
     max_total_open_risk_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.02)
-    max_open_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    max_open_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     allowed_direction: Mapped[str] = mapped_column(String(16), nullable=False, default="both")
     coin_whitelist_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     coin_blacklist_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
@@ -474,6 +483,7 @@ class TradingSettings(Base):
     sl_atr_multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
     tp_rr_ratio: Mapped[float] = mapped_column(Float, nullable=False, default=2.0)
     max_hold_bars: Mapped[int] = mapped_column(Integer, nullable=False, default=24)
+    early_exit_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="alert_only")
     updated_by: Mapped[str] = mapped_column(String(64), nullable=False, default="system")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow

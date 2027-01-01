@@ -815,6 +815,7 @@ export interface TradingSettingsData {
   sl_atr_multiplier: number;
   tp_rr_ratio: number;
   max_hold_bars: number;
+  early_exit_mode?: "off" | "alert_only" | "auto";
   updated_by?: string;
   updated_at?: string | null;
   applies_to_new_trades_only?: boolean;

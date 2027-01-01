@@ -233,6 +233,11 @@ def validate_trading_settings_dict(raw: dict[str, Any]) -> dict[str, Any]:
         "sl_atr_multiplier": round(sl_mult, 3),
         "tp_rr_ratio": round(tp_rr, 3),
         "max_hold_bars": hold_bars,
+        "early_exit_mode": (
+            str(raw.get("early_exit_mode") or "alert_only").strip().lower()
+            if str(raw.get("early_exit_mode") or "alert_only").strip().lower() in ("off", "alert_only", "auto")
+            else "alert_only"
+        ),
     }
 
 
@@ -286,6 +291,7 @@ def serialize_trading_settings(row: TradingSettings) -> dict[str, Any]:
         "sl_atr_multiplier": row.sl_atr_multiplier,
         "tp_rr_ratio": row.tp_rr_ratio,
         "max_hold_bars": row.max_hold_bars,
+        "early_exit_mode": getattr(row, "early_exit_mode", "alert_only") or "alert_only",
         "updated_by": row.updated_by,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "applies_to_new_trades_only": True,

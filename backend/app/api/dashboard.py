@@ -165,6 +165,7 @@ class TradingSettingsUpdateRequest(BaseModel):
     sl_atr_multiplier: float = Field(ge=0.5, le=5.0)
     tp_rr_ratio: float = Field(ge=1.0, le=6.0)
     max_hold_bars: int = Field(ge=1, le=168)
+    early_exit_mode: str = Field(default="alert_only", pattern="^(off|alert_only|auto)$")
     note: str | None = Field(default=None, max_length=500)
 
 
@@ -970,6 +971,33 @@ def build_dashboard_router(
     def api_health_preflight_run(db: Session = Depends(db_dep)) -> dict[str, object]:
         """Run all 12 preflight checks and send critical alert if any critical check fails."""
         return run_system_preflight(db, notify_on_critical=True)
+
+    @router.post("/early-exit/backtest-compare")
+    def api_early_exit_backtest_compare(
+        symbol: str = Query(default="BTCUSDT"),
+        timeframe: str = Query(default="1h"),
+        max_hold_bars: int = Query(default=24, ge=4, le=168),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Compare cost-inclusive backtest WITH vs WITHOUT early exit on stored closed candles."""
+        from app.backtest.engine import BacktestConfig
+        from app.collector.service import load_candles_df, load_funding_rates_df
+        from app.indicators.engine import compute_indicators
+        from app.risk.early_exit import compare_backtest_with_and_without_early_exit
+
+        df = load_candles_df(db, symbol.upper().strip(), MARKET_TYPE_FUTURES, timeframe)
+        if len(df) < 100:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Need >= 100 closed {timeframe} candles for {symbol}; got {len(df)}.",
+            )
+        ind = compute_indicators(df)
+        sigs = (ind["ema_20"] > ind["ema_50"]).astype(int) - (ind["ema_20"] < ind["ema_50"]).astype(int)
+        fr = load_funding_rates_df(db, symbol.upper().strip())
+        cfg = BacktestConfig(symbol=symbol.upper().strip(), market_type=MARKET_TYPE_FUTURES, leverage=2)
+        return compare_backtest_with_and_without_early_exit(
+            df, sigs, cfg, funding_df=fr, max_hold_bars=max_hold_bars
+        )
 
     @router.get("/positions/live")
     def get_live_positions(db: Session = Depends(db_dep)) -> dict[str, object]:

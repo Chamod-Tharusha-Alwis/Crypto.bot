@@ -485,6 +485,19 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
                 onChange={(e) => updateField("tp_rr_ratio", Number(e.target.value))}
               />
             </label>
+            <label>
+              Early Exit ("Cancel If Suspicious")
+              <select
+                value={draft.early_exit_mode ?? "alert_only"}
+                onChange={(e) =>
+                  updateField("early_exit_mode", e.target.value as "off" | "alert_only" | "auto")
+                }
+              >
+                <option value="alert_only">Alert Only (Default)</option>
+                <option value="auto">Auto (Reduce-Only)</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
           </div>
 
           <div className="form-grid" style={{ marginTop: 10 }}>

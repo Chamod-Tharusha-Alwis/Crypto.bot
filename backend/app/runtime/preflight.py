@@ -32,7 +32,7 @@ from app.safety import MARKET_TYPE_FUTURES, assert_binance_demo_url
 from app.scanner.all_coin import ALL_MARKET_AI_SYMBOL, ALL_MARKET_AI_TIMEFRAME, is_model_valid_for_active
 
 DEMO_FAPI_TIME_URL = "https://demo-fapi.binance.com/fapi/v1/time"
-EXPECTED_ALEMBIC_HEAD = "0010_bot_cleanup_max_10"
+EXPECTED_ALEMBIC_HEAD = "0011_early_exit_strategy"
 
 _preflight_lock = threading.Lock()
 _last_preflight: dict[str, Any] | None = None
