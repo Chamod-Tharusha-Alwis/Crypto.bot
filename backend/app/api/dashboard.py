@@ -847,8 +847,15 @@ def build_dashboard_router(
 
     @router.get("/account/summary")
     def get_live_account_summary(db: Session = Depends(db_dep)) -> dict[str, object]:
-        """Live Binance Demo USD-M Futures & Spot wallet balances + risk gauges (demo-only)."""
+        """Live Binance Demo USD-M Futures & Spot wallet balances + real open risk gauges (demo-only)."""
         return fetch_live_account_summary(db)
+
+    @router.get("/account/reconcile-income")
+    def get_demo_income_reconciliation(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Reconcile PostgreSQL demo PnL/fees/funding against Binance Demo /fapi/v1/income history."""
+        from app.api.live_market import fetch_demo_income_reconciliation
+
+        return fetch_demo_income_reconciliation(db)
 
     @router.get("/market/symbols")
     def get_live_market_symbols(

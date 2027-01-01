@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { type ProfitReportResponse, type TradeItem, fetchProfitReport } from "../api";
+import {
+  type IncomeReconciliationResponse,
+  type ProfitReportResponse,
+  type TradeItem,
+  fetchIncomeReconciliation,
+  fetchProfitReport,
+} from "../api";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { LivePositionsTable } from "../components/LivePositionsTable";
 import { PerformanceTab } from "../components/PerformanceTab";
@@ -15,6 +21,13 @@ export function HistoryPage() {
   const [coinFilter, setCoinFilter] = useState<string>("");
   const [botFilter, setBotFilter] = useState<string>("");
   const [report, setReport] = useState<ProfitReportResponse | null>(null);
+  const [incomeRecon, setIncomeRecon] = useState<IncomeReconciliationResponse | null>(null);
+
+  useEffect(() => {
+    fetchIncomeReconciliation()
+      .then((res) => setIncomeRecon(res))
+      .catch(() => null);
+  }, [overview?.summary.closed_trades]);
 
   useEffect(() => {
     fetchProfitReport({
@@ -279,6 +292,47 @@ export function HistoryPage() {
             <span className="muted">Max Drawdown: {fmtPct(s?.max_drawdown_pct ?? 0)}</span>
           </div>
         </div>
+
+        {incomeRecon && (
+          <div
+            className="muted tabular"
+            style={{
+              marginTop: 10,
+              padding: "8px 10px",
+              borderRadius: 6,
+              border: "1px solid var(--border)",
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 12,
+              alignItems: "center",
+              justifyContent: "space-between",
+            }}
+          >
+            <div>
+              <strong>Binance Demo Income Reconciliation:</strong>{" "}
+              DB Net {fmtUsd(incomeRecon.db_net_pnl_usdt, true)} (fees {fmtUsd(incomeRecon.db_fees_usdt)},{" "}
+              {incomeRecon.db_closed_count} closed) vs Exchange Net{" "}
+              {incomeRecon.exchange_income_available
+                ? `${fmtUsd(incomeRecon.exchange_net_pnl_usdt, true)} (fees ${fmtUsd(incomeRecon.exchange_fees_usdt)}, funding ${fmtUsd(incomeRecon.exchange_funding_usdt, true)})`
+                : "Unavailable"}
+            </div>
+            <span
+              className={`pill ${
+                !incomeRecon.exchange_income_available
+                  ? "warn"
+                  : incomeRecon.reconciled
+                  ? "ok"
+                  : "danger"
+              }`}
+            >
+              {!incomeRecon.exchange_income_available
+                ? "EXCHANGE OFFLINE"
+                : incomeRecon.reconciled
+                ? "RECONCILED"
+                : `DIFF ${fmtUsd(incomeRecon.net_pnl_diff_usdt, true)}`}
+            </span>
+          </div>
+        )}
       </section>
 
       <section className="panel">

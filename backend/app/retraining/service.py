@@ -131,9 +131,12 @@ def retrain_and_maybe_promote(
     random_state: int = 42,
     holdout_evaluator: Callable[[lgb.Booster, pd.DataFrame, BacktestConfig, pd.DataFrame | None], dict[str, object]]
     | None = None,
+    force: bool = False,
 ) -> ModelVersion:
     """Train a candidate LightGBM model, compare against active champion on strictly unseen holdout,
-    and promote ONLY if it wins on unseen data."""
+    and promote ONLY if it wins on unseen data. Skips duplicate training when candle data has not changed."""
+    import hashlib
+
     sym = symbol.upper().strip()
     tf = timeframe.lower().strip()
     root = artifacts_root or get_settings().model_artifacts_dir
@@ -144,6 +147,28 @@ def retrain_and_maybe_promote(
             f"Insufficient closed candles for ({sym}, {market_type}, {tf}): "
             f"got {len(candles_df)}, need >= 260."
         )
+
+    last_close_iso = pd.Timestamp(candles_df["close_time"].iloc[-1]).isoformat()
+    fp_raw = f"{sym}|{market_type}|{tf}|{horizon}|{len(candles_df)}|{last_close_iso}"
+    data_fingerprint = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:24]
+
+    if not force and holdout_evaluator is None:
+        latest_existing = session.scalar(
+            select(ModelVersion)
+            .where(
+                ModelVersion.symbol == sym,
+                ModelVersion.market_type == market_type,
+                ModelVersion.timeframe == tf,
+            )
+            .order_by(ModelVersion.created_at.desc(), ModelVersion.id.desc())
+            .limit(1)
+        )
+        if (
+            latest_existing is not None
+            and isinstance(latest_existing.metrics_json, dict)
+            and latest_existing.metrics_json.get("data_fingerprint") == data_fingerprint
+        ):
+            return latest_existing
 
     funding_df = (
         load_funding_rates_df(session, sym) if market_type == MARKET_TYPE_FUTURES else None
@@ -204,6 +229,7 @@ def retrain_and_maybe_promote(
         "total_trades": holdout_trades,
         "strict_train_cutoff_enforced": True,
         "final_fit_cutoff_utc": train_cutoff_dt.isoformat(),
+        "data_fingerprint": data_fingerprint,
         "timeframe": tf,
     }
 
@@ -220,6 +246,7 @@ def retrain_and_maybe_promote(
         "non_overlapping_verified": True,
         "strict_train_cutoff_enforced": True,
         "final_fit_cutoff_utc": train_cutoff_dt.isoformat(),
+        "data_fingerprint": data_fingerprint,
         "timeframe": tf,
         "holdout_return_pct": float(raw_holdout.get("total_return_pct", 0.0) or 0.0),
         "holdout_sharpe": holdout_sharpe,

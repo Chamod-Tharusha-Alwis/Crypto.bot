@@ -520,6 +520,7 @@ def train_universal_cross_coin_model(
     min_bars_per_coin: int = 200,
     artifacts_dir: Path | None = None,
     target_symbol: str = ALL_MARKET_AI_SYMBOL,
+    force: bool = False,
 ) -> ModelVersion:
     """Train ONE universal cross-coin LightGBM model with purged walk-forward validation.
 
@@ -549,6 +550,44 @@ def train_universal_cross_coin_model(
             f"Need at least 1 USDT-M futures symbol with >= {min_bars_per_coin} closed {timeframe} candles. "
             "Run 'Backfill Historical Data' first."
         )
+
+    # Data fingerprint dedup: skip retraining when closed candle dataset has NOT changed!
+    import hashlib
+
+    fp_row = session.execute(
+        select(func.count(Candle.open_time).label("cnt"), func.max(Candle.close_time).label("mx"))
+        .where(
+            Candle.market_type == MARKET_TYPE_FUTURES,
+            Candle.timeframe == timeframe,
+            Candle.symbol.in_(symbols),
+        )
+    ).one()
+    fp_raw = f"{target_symbol}|{timeframe}|{horizon}|{','.join(sorted(symbols))}|{int(fp_row.cnt or 0)}|{fp_row.mx.isoformat() if fp_row.mx else ''}"
+    data_fingerprint = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:24]
+
+    if not force:
+        latest_existing = session.scalar(
+            select(ModelVersion)
+            .where(
+                ModelVersion.symbol == target_symbol,
+                ModelVersion.market_type == MARKET_TYPE_FUTURES,
+                ModelVersion.timeframe == timeframe,
+            )
+            .order_by(ModelVersion.created_at.desc(), ModelVersion.id.desc())
+            .limit(1)
+        )
+        if (
+            latest_existing is not None
+            and isinstance(latest_existing.metrics_json, dict)
+            and latest_existing.metrics_json.get("data_fingerprint") == data_fingerprint
+        ):
+            record_system_log(
+                session,
+                "INFO",
+                "retraining",
+                f"Skipped retraining {target_symbol}/{timeframe}: candle data unchanged (fp={data_fingerprint}); reusing {latest_existing.version_tag}.",
+            )
+            return latest_existing
 
     raw_btc_df = load_candles_df(session, "BTCUSDT", MARKET_TYPE_FUTURES, timeframe)
     btc_df: pd.DataFrame | None = None
@@ -778,6 +817,7 @@ def train_universal_cross_coin_model(
         "coins_trained": len(panels),
         "symbols_trained": sorted(panel["symbol"].unique().tolist()),
         "feature_cols": feature_cols,
+        "data_fingerprint": data_fingerprint,
         "timeframe": timeframe,
         "horizon_bars": horizon,
         "horizon_hours": round((horizon * bar_sec) / 3600.0, 2),

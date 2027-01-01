@@ -139,17 +139,40 @@ export function OverviewPage() {
                 />
               </div>
             </div>
-            <div className="gauge-item">
+            <div className="gauge-item" title={account?.open_risk_explanation || ""}>
               <div className="gauge-head">
                 <span>Open Risk / Daily Loss</span>
-                <strong>{openRiskPct.toFixed(2)}% / {dailyLossPct.toFixed(2)}%</strong>
+                <strong>
+                  {fmtUsd(account?.actual_open_risk_usdt ?? 0)} ({openRiskPct.toFixed(2)}% wallet) /{" "}
+                  {dailyLossPct.toFixed(2)}%
+                </strong>
               </div>
               <div className="gauge-track">
                 <div
-                  className={`gauge-fill ${Math.max(openRiskPct, dailyLossPct) >= 2.2 ? "warn" : ""}`}
-                  style={{ width: `${Math.min(100, (Math.max(openRiskPct, dailyLossPct) / 3) * 100)}%` }}
+                  className={`gauge-fill ${
+                    Math.max((account?.actual_open_risk_pct_budget ?? 0) * 100, dailyLossPct) >= 2.2
+                      ? "warn"
+                      : ""
+                  }`}
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      (Math.max((account?.actual_open_risk_pct_budget ?? openRiskPct / 100) * 100, dailyLossPct) /
+                        3) *
+                        100
+                    )}%`,
+                  }}
                 />
               </div>
+              {account?.simulated_capital_usdt != null && (
+                <div className="kpi-sub-row" style={{ marginTop: 2 }}>
+                  <span>
+                    Budget ({fmtUsd(account.simulated_capital_usdt)}):{" "}
+                    {((account.actual_open_risk_pct_budget ?? 0) * 100).toFixed(2)}% /{" "}
+                    {((account.max_total_open_risk_pct ?? 0.03) * 100).toFixed(0)}%
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </div>

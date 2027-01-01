@@ -132,16 +132,26 @@ export function LivePositionsTable({
 
                 <td>
                   <div>
-                    <strong>{pos.strategy_name || "unassigned"}</strong>
+                    <strong>{pos.strategy_name || "legacy"}</strong>
+                    {pos.timeframe && <span className="lev-sub" style={{ marginLeft: 4 }}>({pos.timeframe})</span>}
                     {pos.model_confidence != null ? (
-                      <span
-                        className="lev-sub"
-                        title="Model output score — NOT a historical win probability"
-                      >
-                        Model conf: {(pos.model_confidence * 100).toFixed(1)}% (not win prob)
-                      </span>
+                      pos.score_source === "ml_model" ? (
+                        <span
+                          className="lev-sub"
+                          title="Trained ML model output score — NOT a historical win probability"
+                        >
+                          Model conf: {(pos.model_confidence * 100).toFixed(1)}% (not win prob)
+                        </span>
+                      ) : (
+                        <span
+                          className="lev-sub"
+                          title="Rule-based fallback score — no validated ML model active"
+                        >
+                          Rule score: {(pos.model_confidence * 100).toFixed(1)}% (no ML model)
+                        </span>
+                      )
                     ) : (
-                      <span className="lev-sub">Model conf: —</span>
+                      <span className="lev-sub">Rule score: —</span>
                     )}
                   </div>
                   <span className="lev-sub">Hist win rate: {winDisplay}</span>

@@ -285,6 +285,11 @@ export interface AccountSummary {
   open_positions_count: number;
   max_open_trades: number;
   total_open_risk_pct: number;
+  actual_open_risk_usdt?: number;
+  actual_open_risk_pct_wallet?: number;
+  actual_open_risk_pct_budget?: number;
+  simulated_capital_usdt?: number;
+  open_risk_explanation?: string;
   max_total_open_risk_pct: number;
   daily_loss_used_pct: number;
   max_daily_loss_pct: number;
@@ -334,6 +339,8 @@ export interface LivePosition {
   exchange_orders_checked?: boolean;
   strategy_name?: string | null;
   strategy_version?: string | null;
+  timeframe?: string | null;
+  score_source?: "ml_model" | "rule_score";
   model_confidence?: number | null;
   entry_reason?: string | null;
   historical_win_rate?: number | null;
@@ -1416,4 +1423,25 @@ export function triggerAdminGlobalKillSwitch(
     method: "POST",
     body: JSON.stringify({ reason }),
   });
+}
+
+export interface IncomeReconciliationResponse {
+  exchange_income_available: boolean;
+  exchange_error: string | null;
+  db_closed_count: number;
+  db_win_rate: number;
+  db_net_pnl_usdt: number;
+  db_fees_usdt: number;
+  db_funding_usdt: number;
+  exchange_realized_pnl_usdt: number;
+  exchange_fees_usdt: number;
+  exchange_funding_usdt: number;
+  exchange_net_pnl_usdt: number;
+  exchange_pnl_events: number;
+  net_pnl_diff_usdt: number;
+  reconciled: boolean;
+}
+
+export function fetchIncomeReconciliation(): Promise<IncomeReconciliationResponse> {
+  return apiRequest("/api/account/reconcile-income");
 }

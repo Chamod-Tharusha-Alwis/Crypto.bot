@@ -374,6 +374,10 @@ def reconcile_positions_after_restart(
                 stop_order_id=stop.order_id if stop else None,
                 status="open",
                 reason="reconciled_imported_on_restart",
+                strategy_name="legacy",
+                strategy_version="legacy",
+                timeframe="1h",
+                entry_reason="Imported from Binance Demo on restart",
             )
             session.add(tr)
             session.flush()

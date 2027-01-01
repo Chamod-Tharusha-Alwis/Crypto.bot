@@ -608,6 +608,10 @@ class RuntimeSupervisor:
                 side=side,
                 confidence=confidence,
                 model_version_id=active_model.id if active_model else None,
+                strategy_name="lgbm_model" if (active_model is not None and Path(active_model.artifact_path).exists()) else "mtf_experimental_fallback",
+                strategy_version=active_model.version_tag if active_model is not None else "heuristic_v1",
+                timeframe=timeframe,
+                entry_reason=f"Supervisor {bot.execution_mode} ({side}, score={confidence:.2f})",
             ),
             account=AccountState(
                 equity=effective_equity,

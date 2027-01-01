@@ -270,10 +270,34 @@ def fetch_live_account_summary(
     db_open_keys = {(normalize_exchange_symbol(t.symbol), t.market_type) for t in open_trades}
     reconciled_keys = db_open_keys | exchange_open_keys
     open_positions_count = len(reconciled_keys)
-    exchange_only_count = len(exchange_open_keys - db_open_keys)
-    total_open_risk_pct = (
-        sum(float(t.risk_pct or 0.01) for t in open_trades) + exchange_only_count * 0.01
-    )
+
+    # Real open risk computed strictly from ACTUAL qty * |entry - stop_loss| + roundtrip fee buffer!
+    from app.db.models import TradingSettings
+
+    ts_row = session.scalar(select(TradingSettings).limit(1))
+    sim_cap = float(ts_row.simulated_capital_usdt) if (ts_row is not None and ts_row.simulated_capital_usdt) else 100.0
+    live_wallet_usdt = float(futures_metrics["wallet_balance_usdt"] or 0.0)
+    actual_open_risk_usdt = 0.0
+    for tr in open_trades:
+        if tr.entry_price > 0 and tr.qty > 0 and tr.stop_loss and tr.stop_loss > 0:
+            sl_dist_usd = abs(float(tr.entry_price) - float(tr.stop_loss)) * float(tr.qty)
+            rt_fee_usd = float(tr.entry_price) * float(tr.qty) * (ESTIMATED_TAKER_FEE_PER_SIDE * 2.0)
+            actual_open_risk_usdt += sl_dist_usd + rt_fee_usd
+
+    actual_open_risk_pct_budget = (actual_open_risk_usdt / sim_cap) if sim_cap > 0 else 0.0
+    actual_open_risk_pct_wallet = (actual_open_risk_usdt / live_wallet_usdt) if live_wallet_usdt > 0 else actual_open_risk_pct_budget
+
+    # Show real wallet risk % when live wallet exists, alongside simulated budget % + plain explanation
+    total_open_risk_pct = actual_open_risk_pct_wallet if live_wallet_usdt > 0 else actual_open_risk_pct_budget
+    if live_wallet_usdt > 0 and abs(live_wallet_usdt - sim_cap) > 1.0:
+        open_risk_explanation = (
+            f"Real SL risk is ${actual_open_risk_usdt:.2f} = {actual_open_risk_pct_wallet:.2%} of live demo wallet "
+            f"(${live_wallet_usdt:,.2f}) and {actual_open_risk_pct_budget:.2%} of simulated trading budget (${sim_cap:,.2f})."
+        )
+    else:
+        open_risk_explanation = (
+            f"Real SL risk is ${actual_open_risk_usdt:.2f} ({total_open_risk_pct:.2%}) computed from qty × |entry - SL| + fees."
+        )
 
     return {
         **futures_metrics,
@@ -284,6 +308,11 @@ def fetch_live_account_summary(
         "open_positions_count": open_positions_count,
         "max_open_trades": MAX_OPEN_TRADES,
         "total_open_risk_pct": round(total_open_risk_pct, 6),
+        "actual_open_risk_usdt": round(actual_open_risk_usdt, 4),
+        "actual_open_risk_pct_wallet": round(actual_open_risk_pct_wallet, 6),
+        "actual_open_risk_pct_budget": round(actual_open_risk_pct_budget, 6),
+        "simulated_capital_usdt": round(sim_cap, 2),
+        "open_risk_explanation": open_risk_explanation,
         "max_total_open_risk_pct": MAX_TOTAL_OPEN_RISK_PCT,
         "daily_loss_used_pct": round(daily_loss_used_pct, 6),
         "max_daily_loss_pct": MAX_DAILY_LOSS_PCT,
@@ -293,6 +322,79 @@ def fetch_live_account_summary(
         "degraded": degraded,
         "degraded_reason": "; ".join(degraded_reasons) if degraded_reasons else None,
         "fetched_at_utc": now.isoformat(),
+    }
+
+
+def fetch_demo_income_reconciliation(
+    session: Session,
+    futures_exchange: Any | None = None,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Reconcile PostgreSQL closed demo trades against Binance Demo Futures /fapi/v1/income history
+    (REALIZED_PNL, COMMISSION, FUNDING_FEE) for one consistent source of truth across all pages."""
+    assert_paper_demo_mode(get_settings().trading_mode)
+    settings = get_settings()
+
+    closed_trades = list(
+        session.scalars(
+            select(Trade)
+            .where(Trade.account_env == ACCOUNT_ENV_DEMO, Trade.status == "closed")
+            .order_by(Trade.closed_at.asc())
+        ).all()
+    )
+    db_realized = sum(float(t.pnl or 0.0) for t in closed_trades)
+    db_fees = sum(float(t.fee or 0.0) for t in closed_trades)
+    db_funding = sum(float(t.funding_paid or 0.0) for t in closed_trades)
+    db_wins = sum(1 for t in closed_trades if float(t.pnl or 0.0) > 0)
+    db_win_rate = (db_wins / len(closed_trades)) if closed_trades else 0.0
+
+    ex_available = False
+    ex_realized = 0.0
+    ex_commission = 0.0
+    ex_funding = 0.0
+    ex_records = 0
+    ex_error: str | None = None
+
+    if futures_exchange is not None or (
+        settings.binance_demo_api_key and settings.binance_demo_api_secret
+    ):
+        try:
+            ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
+            if hasattr(ex, "fapiPrivateGetIncome"):
+                rows = ex.fapiPrivateGetIncome({"limit": max(1, min(int(limit), 1000))}) or []
+                ex_available = True
+                for r in rows if isinstance(rows, list) else []:
+                    if not isinstance(r, dict):
+                        continue
+                    itype = str(r.get("incomeType") or "").upper()
+                    val = _safe_float(r.get("income"), 0.0)
+                    if itype == "REALIZED_PNL":
+                        ex_realized += val
+                        ex_records += 1
+                    elif itype == "COMMISSION":
+                        ex_commission += val  # negative on Binance
+                    elif itype == "FUNDING_FEE":
+                        ex_funding += val
+        except Exception as exc:
+            ex_error = redact_text(str(exc))
+
+    ex_net = ex_realized + ex_commission + ex_funding
+    pnl_diff = (ex_net - db_realized) if ex_available else 0.0
+    return {
+        "exchange_income_available": ex_available,
+        "exchange_error": ex_error,
+        "db_closed_count": len(closed_trades),
+        "db_win_rate": round(db_win_rate, 4),
+        "db_net_pnl_usdt": round(db_realized, 4),
+        "db_fees_usdt": round(db_fees, 4),
+        "db_funding_usdt": round(db_funding, 4),
+        "exchange_realized_pnl_usdt": round(ex_realized, 4),
+        "exchange_fees_usdt": round(abs(ex_commission), 4),
+        "exchange_funding_usdt": round(ex_funding, 4),
+        "exchange_net_pnl_usdt": round(ex_net, 4),
+        "exchange_pnl_events": ex_records,
+        "net_pnl_diff_usdt": round(pnl_diff, 4),
+        "reconciled": bool(ex_available and abs(pnl_diff) <= 0.50),
     }
 
 
@@ -1311,6 +1413,15 @@ def fetch_live_positions(
                 "historical_win_rate_display": f"not enough data (n=0/{MIN_WIN_RATE_SAMPLE_SIZE})",
             }
 
+        eff_strat_name = (t.strategy_name or "").strip() or "legacy"
+        if eff_strat_name.lower() == "unassigned":
+            eff_strat_name = "legacy"
+        is_ml_backed = bool(
+            t.model_version_id is not None
+            and eff_strat_name.lower() in ("lgbm_universal", "lgbm_model", "lightgbm")
+        )
+        score_source = "ml_model" if is_ml_backed else "rule_score"
+
         results.append(
             {
                 "id": t.id,
@@ -1348,10 +1459,12 @@ def fetch_live_positions(
                 "exactly_one_sl_and_tp": bool(ex_ord.get("exactly_one_sl_and_tp", False)),
                 "extra_orders_count": int(ex_ord.get("extra_orders_count", 0)),
                 "exchange_orders_checked": orders_checked,
-                "strategy_name": t.strategy_name or "unassigned",
-                "strategy_version": t.strategy_version,
+                "strategy_name": eff_strat_name,
+                "strategy_version": t.strategy_version or "legacy",
+                "timeframe": t.timeframe or "1h",
+                "score_source": score_source,
                 "model_confidence": round(float(t.confidence), 4) if t.confidence is not None else None,
-                "entry_reason": t.entry_reason,
+                "entry_reason": t.entry_reason or t.reason or "legacy_trade",
                 **wr_info,
                 "opened_at": t.opened_at.isoformat() if t.opened_at else None,
                 "source": source,
@@ -1452,8 +1565,10 @@ def fetch_live_positions(
                 "exactly_one_sl_and_tp": bool(ex_ord.get("exactly_one_sl_and_tp", False)),
                 "extra_orders_count": int(ex_ord.get("extra_orders_count", 0)),
                 "exchange_orders_checked": orders_checked,
-                "strategy_name": "exchange_only",
-                "strategy_version": None,
+                "strategy_name": "legacy",
+                "strategy_version": "legacy",
+                "timeframe": "1h",
+                "score_source": "rule_score",
                 "model_confidence": None,
                 "entry_reason": "Opened directly on exchange or before DB sync",
                 **wr_info,
@@ -1756,6 +1871,11 @@ def open_test_demo_trade(
         margin_mode="isolated",
         risk_pct=round(risk_dollars / ref_equity, 6),
         risk_amount=round(risk_dollars, 4),
+        strategy_name="test_demo_trade",
+        strategy_version="1.0.0",
+        timeframe="1h",
+        confidence=None,
+        entry_reason="Manual operator Test Demo Trade (1x isolated)",
     )
 
     settings = get_settings()
@@ -1791,6 +1911,10 @@ def open_test_demo_trade(
             liquidation_price=liq_price,
             status="open",
             reason="test_demo_trade_paper_only",
+            strategy_name="test_demo_trade",
+            strategy_version="1.0.0",
+            timeframe="1h",
+            entry_reason="Manual operator Test Demo Trade (paper 1x)",
         )
         session.add(trade)
         session.commit()
