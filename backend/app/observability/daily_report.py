@@ -24,7 +24,7 @@ from app.db.models import (
     SystemLog,
     Trade,
 )
-from app.observability.alerts import RESEND_EMAILS_URL, dispatch_alert
+from app.observability.alerts import RESEND_EMAILS_URL, dispatch_alert, send_resend_email
 from app.observability.logging import record_system_log, redact_text
 
 COLOMBO_TZ = ZoneInfo("Asia/Colombo")
@@ -320,35 +320,18 @@ def send_daily_summary_email(
         f"PnL: ${data['net_pnl_after_fees']:.2f} | Trades: {data['trade_count_24h']}"
     )
 
-    delivered = False
-    delivery_error: str | None = None
-
-    if settings.resend_api_key and settings.alert_email_to:
-        owns_client = http_client is None
-        client = http_client or httpx.Client(timeout=15.0)
-        try:
-            resp = client.post(
-                RESEND_EMAILS_URL,
-                headers={
-                    "Authorization": f"Bearer {settings.resend_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "from": settings.alert_email_from,
-                    "to": [settings.alert_email_to.strip()],
-                    "subject": subject,
-                    "text": body_text,
-                },
-            )
-            resp.raise_for_status()
-            delivered = True
-        except Exception as exc:
-            delivery_error = redact_text(str(exc))
-        finally:
-            if owns_client:
-                client.close()
-    else:
-        delivery_error = "RESEND_API_KEY or ALERT_EMAIL_TO not configured."
+    delivered, delivery_error, _status_code = send_resend_email(
+        api_key=settings.resend_api_key,
+        sender=settings.alert_email_from,
+        recipient=settings.alert_email_to,
+        subject=subject,
+        text_body=body_text,
+        severity="INFO",
+        dedup_key=f"daily_summary:{date_label}",
+        http_client=http_client,
+        session=session,
+        now_utc=now_utc,
+    )
 
     alert = Alert(
         severity="INFO",

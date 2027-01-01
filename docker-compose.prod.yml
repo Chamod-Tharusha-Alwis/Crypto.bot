@@ -39,6 +39,7 @@ services:
         required: true
     environment:
       TRADING_MODE: paper_demo
+      EMAIL_ALERTS_ENABLED: ${EMAIL_ALERTS_ENABLED:-true}
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-trader}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-trading_bot}
       CORS_ALLOW_ORIGINS: https://${DOMAIN:-trade.chamodtharusha.com.lk}
       ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-chamodtharusha13@gmail.com}

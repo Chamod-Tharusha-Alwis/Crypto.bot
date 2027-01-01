@@ -58,6 +58,8 @@ jobs:
           ADMIN_PASSWORD: ci_admin_password_123
           MT5_BRIDGE_TOKEN: ci_mt5_bridge_token_123
           DISABLE_STARTUP_RECONCILE: "1"
+          EMAIL_ALERTS_ENABLED: "false"
+          DISABLE_EMAIL_DELIVERY: "1"
           # GitHub-hosted runners are in a Binance-restricted region (HTTP 451); live network tests run locally/on server.
           SKIP_LIVE_BINANCE: "1"
         run: |

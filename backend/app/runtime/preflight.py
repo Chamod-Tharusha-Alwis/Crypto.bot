@@ -11,7 +11,7 @@ while ALWAYS continuing to manage open positions and their exchange stop-loss / 
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import shutil
@@ -445,23 +445,77 @@ def run_system_preflight(
                 critical=False,
             )
 
-    # 12. Email alerts (Resend)
-    if settings.resend_api_key and settings.alert_email_to:
-        _add(
-            "email",
-            "Email Alerts (Resend)",
-            "OK",
-            f"Configured for {settings.alert_email_to}.",
-            "None",
-            critical=False,
+    # 12. Email alerts (Resend) — inspect configuration, enable flag, AND recent Resend failures (e.g. 429 quota)
+    from app.db.models import Alert
+    from app.observability.alerts import get_resend_health_status
+
+    resend_health = get_resend_health_status(now_utc=now)
+    # Also inspect recent DB Alert rows (last 24h) so Resend 429/errors survive container restarts
+    recent_alert_cutoff = now - timedelta(hours=24)
+    latest_email_alert = session.scalar(
+        select(Alert)
+        .where(
+            Alert.created_at >= recent_alert_cutoff,
+            Alert.delivery_error.is_not(None),
         )
-    else:
+        .order_by(Alert.created_at.desc(), Alert.id.desc())
+        .limit(1)
+    )
+    latest_ok_alert = session.scalar(
+        select(Alert)
+        .where(
+            Alert.created_at >= recent_alert_cutoff,
+            Alert.delivered.is_(True),
+        )
+        .order_by(Alert.created_at.desc(), Alert.id.desc())
+        .limit(1)
+    )
+    db_resend_failing = False
+    db_resend_err = ""
+    if latest_email_alert is not None and latest_email_alert.delivery_error:
+        err_l = latest_email_alert.delivery_error.lower()
+        if "resend" in err_l or "429" in err_l or "daily_quota_exceeded" in err_l:
+            if latest_ok_alert is None or (
+                latest_email_alert.created_at >= latest_ok_alert.created_at
+            ):
+                db_resend_failing = True
+                db_resend_err = latest_email_alert.delivery_error
+
+    if not (settings.resend_api_key and settings.alert_email_to):
         _add(
             "email",
             "Email Alerts (Resend)",
             "Warning",
             "RESEND_API_KEY or ALERT_EMAIL_TO not configured.",
             "Set RESEND_API_KEY and ALERT_EMAIL_TO in server .env for daily & kill-switch emails.",
+            critical=False,
+        )
+    elif resend_health["failing"] or resend_health["quota_exceeded_today"] or db_resend_failing:
+        err_detail = resend_health["last_failure_error"] or db_resend_err or "Resend delivery error"
+        _add(
+            "email",
+            "Email Alerts (Resend)",
+            "Warning",
+            f"Resend email delivery failing ({err_detail}). Today: {resend_health['sent_today_total']}/{resend_health['daily_budget']}.",
+            "Wait for Resend daily quota reset or check RESEND_API_KEY / Resend dashboard; non-critical alerts are rate-limited automatically.",
+            critical=False,
+        )
+    elif not settings.email_alerts_enabled:
+        _add(
+            "email",
+            "Email Alerts (Resend)",
+            "Warning",
+            f"Configured for {settings.alert_email_to}, but EMAIL_ALERTS_ENABLED=false (safe local/dev default).",
+            "Set EMAIL_ALERTS_ENABLED=true in production docker-compose.prod.yml / .env to send live emails.",
+            critical=False,
+        )
+    else:
+        _add(
+            "email",
+            "Email Alerts (Resend)",
+            "OK",
+            f"Active for {settings.alert_email_to} ({resend_health['sent_today_total']}/{resend_health['daily_budget']} sent today).",
+            "None",
             critical=False,
         )
 

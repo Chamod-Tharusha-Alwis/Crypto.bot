@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     )
 
     # Alerts: Resend HTTPS API + optional webhook
+    # Disabled by default in local dev & tests so test runs NEVER burn real Resend quota!
+    # Production docker-compose.prod.yml explicitly enables EMAIL_ALERTS_ENABLED=true.
+    email_alerts_enabled: bool = Field(default=False, alias="EMAIL_ALERTS_ENABLED")
     resend_api_key: str = Field(default="", alias="RESEND_API_KEY")
     alert_email_to: str = Field(default="", alias="ALERT_EMAIL_TO")
     alert_email_from: str = Field(

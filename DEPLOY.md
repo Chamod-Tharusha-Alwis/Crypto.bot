@@ -33,7 +33,8 @@ rm -rf /tmp/secrets_export
 
 ```bash
 cd ~/aegisquant
-set -a; source .env; set +a
+POSTGRES_USER=$(grep -E '^POSTGRES_USER=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
+POSTGRES_DB=$(grep -E '^POSTGRES_DB=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
 mkdir -p ~/backups
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 docker compose -f docker-compose.prod.yml exec -T postgres \
@@ -67,7 +68,6 @@ chmod +x ~/aegisquant/deploy/health_watchdog.sh
 
 ```bash
 cd ~/aegisquant
-set -a; source .env; set +a
 
 # 1. Pull latest main
 git fetch origin
@@ -119,7 +119,8 @@ docker compose -f docker-compose.prod.yml logs backend --tail 80
 
 ```bash
 cd ~/aegisquant
-set -a; source .env; set +a
+POSTGRES_USER=$(grep -E '^POSTGRES_USER=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
+POSTGRES_DB=$(grep -E '^POSTGRES_DB=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
 LATEST=$(ls -t ~/backups/aegisquant_*.dump | head -1)
 sha256sum -c "${LATEST}.sha256"
 
@@ -141,7 +142,8 @@ This procedure takes a pre-rollback safety dump, verifies checksums, restores in
 
 ```bash
 cd ~/aegisquant
-set -a; source .env; set +a
+POSTGRES_USER=$(grep -E '^POSTGRES_USER=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
+POSTGRES_DB=$(grep -E '^POSTGRES_DB=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
 
 TARGET_COMMIT="d264b5b"   # Replace with known-good commit SHA
 TARGET_DUMP=$(ls -t ~/backups/aegisquant_*.dump | head -1)

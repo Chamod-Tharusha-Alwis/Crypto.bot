@@ -10,10 +10,26 @@ from alembic.config import Config
 import pytest
 from sqlalchemy import text
 
+from app.config import get_settings
 from app.db.base import Base
 from app.db.session import build_engine
+from app.observability.alerts import reset_alert_rate_limiter
 from app.runtime.preflight import set_last_preflight_report
 from app.runtime.sl_watchdog import set_last_sl_watchdog_report
+
+
+@pytest.fixture(autouse=True)
+def _block_real_email_in_all_tests(monkeypatch: pytest.MonkeyPatch):
+    """Hard safeguard: tests NEVER send real emails via Resend even when .env has RESEND_API_KEY."""
+    monkeypatch.setenv("EMAIL_ALERTS_ENABLED", "false")
+    monkeypatch.setenv("DISABLE_EMAIL_DELIVERY", "1")
+    get_settings.cache_clear()
+    reset_alert_rate_limiter()
+    try:
+        yield
+    finally:
+        reset_alert_rate_limiter()
+        get_settings.cache_clear()
 
 
 def pytest_configure(config):

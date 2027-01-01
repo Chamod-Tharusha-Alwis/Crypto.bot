@@ -1370,12 +1370,13 @@ def build_dashboard_router(
                 "Test alert triggered from the DEMO-ONLY Algorithmic Trading Platform dashboard. "
                 "Real-money execution is permanently disabled."
             ),
+            bypass_rate_limit=True,
         )
         record_system_log(
             db,
-            "INFO",
+            "INFO" if alert.delivered else "WARNING",
             "alerts",
-            f"Test alert dispatched (delivered={alert.delivered})",
+            f"Test alert result (delivered={alert.delivered}, error={alert.delivery_error or 'none'})",
         )
         return {
             "id": alert.id,
