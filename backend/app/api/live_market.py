@@ -272,8 +272,6 @@ def fetch_live_account_summary(
     open_positions_count = len(reconciled_keys)
 
     # Real open risk computed strictly from ACTUAL qty * |entry - stop_loss| + roundtrip fee buffer!
-    from app.db.models import TradingSettings
-
     ts_row = session.scalar(select(TradingSettings).limit(1))
     sim_cap = float(ts_row.simulated_capital_usdt) if (ts_row is not None and ts_row.simulated_capital_usdt) else 100.0
     live_wallet_usdt = float(futures_metrics["wallet_balance_usdt"] or 0.0)

@@ -19,7 +19,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/history", label: "History", shortLabel: "History", icon: "☰" },
   { to: "/models", label: "Models & Strategies", shortLabel: "Models", icon: "❖" },
   { to: "/signals", label: "Signals", shortLabel: "Signals", icon: "⚡" },
-  { to: "/health", label: "System Health", shortLabel: "Health", icon: "✚" },
+  { to: "/system-health", label: "System Health", shortLabel: "Health", icon: "✚" },
   { to: "/settings", label: "Settings", shortLabel: "Settings", icon: "⚒" },
 ];
 
@@ -88,7 +88,7 @@ export function Layout({ children }: { children: ReactNode }) {
                 {item.icon}
               </span>
               <span>{item.label}</span>
-              {item.to === "/health" && healthIssue && (
+              {item.to === "/system-health" && healthIssue && (
                 <span className="status-dot warn" title="System issue detected" aria-label="Warning" />
               )}
             </NavLink>
@@ -129,7 +129,7 @@ export function Layout({ children }: { children: ReactNode }) {
             <button
               type="button"
               className={`health-chip ${healthIssue ? "warn" : "ok"}`}
-              onClick={() => navigate("/health")}
+              onClick={() => navigate("/system-health")}
               title={healthIssue ? "System Health attention required" : "System Health OK"}
             >
               <span className={`status-dot ${healthIssue ? "warn" : "ok"}`} aria-hidden="true" />

@@ -107,7 +107,7 @@ function AppRoutes() {
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/models" element={<ModelsPage />} />
           <Route path="/signals" element={<SignalsPage />} />
-          <Route path="/health" element={<SystemHealthPage />} />
+          <Route path="/system-health" element={<SystemHealthPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

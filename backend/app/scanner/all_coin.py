@@ -581,6 +581,32 @@ def train_universal_cross_coin_model(
             and isinstance(latest_existing.metrics_json, dict)
             and latest_existing.metrics_json.get("data_fingerprint") == data_fingerprint
         ):
+            # Even when skipping retraining on unchanged candles, still demote any invalid active legacy model!
+            prev_active = session.scalar(
+                select(ModelVersion).where(
+                    ModelVersion.symbol == target_symbol,
+                    ModelVersion.market_type == MARKET_TYPE_FUTURES,
+                    ModelVersion.status == "active",
+                )
+            )
+            if prev_active is not None:
+                pv_ok, pv_reasons = is_model_valid_for_active(
+                    prev_active.metrics_json or {},
+                    val_start=prev_active.val_start,
+                    val_end=prev_active.val_end,
+                    expected_timeframe=timeframe,
+                    model_timeframe=prev_active.timeframe,
+                )
+                if not pv_ok:
+                    prev_active.status = "invalid"
+                    prev_active.approved_for_auto = False
+                    prev_active.decision_reason = f"Demoted invalid active model: {'; '.join(pv_reasons)}"
+                    bot_st = session.get(BotState, (target_symbol, MARKET_TYPE_FUTURES))
+                    if bot_st is not None and bot_st.active_model_id == prev_active.id:
+                        bot_st.active_model_id = None
+                        if bot_st.execution_mode == EXECUTION_MODE_AUTO_DEMO:
+                            bot_st.execution_mode = EXECUTION_MODE_SIGNAL_ONLY
+                    session.commit()
             record_system_log(
                 session,
                 "INFO",

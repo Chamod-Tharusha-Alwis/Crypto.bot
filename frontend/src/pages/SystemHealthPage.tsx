@@ -75,7 +75,9 @@ export function SystemHealthPage() {
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">12-Point Preflight Health Check</h2>
+            <h2 className="panel-title">
+              {preflight ? `${preflight.checks.length}-Point Preflight Health Check` : "Preflight Health Check"}
+            </h2>
             <span className="muted">
               {preflight
                 ? `Overall: ${preflight.overall_status} · ${preflight.ok_count} OK, ${preflight.warning_count} Warn, ${preflight.failed_count} Failed · Checked ${fmtUtc(preflight.checked_at_utc)}`

@@ -189,7 +189,7 @@ export function OverviewPage() {
           </div>
           <div className="kpi-sub-row">
             <span>Real Mode: OFF</span>
-            <button type="button" className="btn-ghost btn-sm" onClick={() => navigate("/health")}>
+            <button type="button" className="btn-ghost btn-sm" onClick={() => navigate("/system-health")}>
               System Health →
             </button>
           </div>

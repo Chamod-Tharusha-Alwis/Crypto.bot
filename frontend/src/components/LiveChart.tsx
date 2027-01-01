@@ -955,7 +955,7 @@ export function LiveChart({
           </div>
 
           <div className="live-price-readout tabular">
-            <span className="live-price-val" style={{ color: "#e9d5ff" }}>
+            <span className="live-price-val">
               ${formatPrice(lastPrice)}
             </span>
             <span className={`live-price-chg ${priceChangePct >= 0 ? "pos" : "neg"}`}>
@@ -1018,7 +1018,7 @@ export function LiveChart({
             : hasMoreHistory
             ? `${loadedCount.toLocaleString()} bars (scroll left for more)`
             : `Full history (${loadedCount.toLocaleString()} bars)`}{" "}
-          · <strong style={{ color: "#c084fc" }}>MARKET</strong>
+          · <strong style={{ color: "var(--primary)" }}>MARKET</strong>
           {activePosForSymbol
             ? ` · Entry / SL / ${activePosForSymbol.take_profit ? "TP / " : ""}Liq`
             : ""}

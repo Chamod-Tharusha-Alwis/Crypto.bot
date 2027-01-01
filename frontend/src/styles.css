@@ -746,7 +746,13 @@ textarea:focus {
   border-radius: 5px;
 }
 
-.seg-btn.active {
+.seg-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.seg-btn.active,
+.seg-btn.active:hover:not(:disabled) {
   background: var(--bg-card);
   color: var(--text-strong);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
@@ -1167,7 +1173,13 @@ tr.clickable-row {
   gap: 5px;
 }
 
-.quick-pill.active {
+.quick-pill:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.quick-pill.active,
+.quick-pill.active:hover:not(:disabled) {
   background: var(--primary-bg);
   border-color: var(--primary);
   color: var(--primary);
@@ -1292,9 +1304,17 @@ tr.clickable-row {
   white-space: normal;
 }
 
-.preset-card.selected {
+.preset-card:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-strong);
+}
+
+.preset-card.selected,
+.preset-card.selected:hover:not(:disabled) {
   border-color: var(--primary);
   background: var(--primary-bg);
+  color: var(--text-strong);
 }
 
 .preset-top {
