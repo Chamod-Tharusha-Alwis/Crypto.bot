@@ -283,21 +283,22 @@ def fetch_demo_exchange_snapshots_safe(
                     margin_mode=mm,
                 )
             )
-        open_orders = exchange.fetch_open_orders()
-        for o in open_orders:
-            otype = str(o.get("type") or (o.get("info") or {}).get("type") or "").upper()
-            stop_px = float(o.get("stopPrice") or (o.get("info") or {}).get("stopPrice") or 0.0)
-            if "STOP" in otype and stop_px > 0:
-                sym = normalize_exchange_symbol(o.get("symbol") or (o.get("info") or {}).get("symbol"))
-                if sym:
-                    stops.append(
-                        ExchangeStopOrderSnapshot(
-                            order_id=str(o.get("id") or ""),
-                            symbol=sym,
-                            stop_price=stop_px,
-                            qty=float(o.get("amount") or 0.0),
-                        )
+        # Fetch BOTH standard open orders AND Binance Algo/Conditional open orders (fixes BANANAUSDT false alarm!)
+        from app.api.live_market import _fetch_all_demo_open_order_snapshots
+
+        all_open_snaps, _ = _fetch_all_demo_open_order_snapshots(exchange)
+        for o in all_open_snaps:
+            otype = o.order_type.upper()
+            stop_px = o.stop_price if o.stop_price > 0 else o.price
+            if "STOP" in otype and "TAKE_PROFIT" not in otype and stop_px > 0 and o.symbol:
+                stops.append(
+                    ExchangeStopOrderSnapshot(
+                        order_id=o.order_id,
+                        symbol=o.symbol,
+                        stop_price=stop_px,
+                        qty=o.qty,
                     )
+                )
     return positions, stops
 
 
@@ -331,8 +332,20 @@ class RuntimeSupervisor:
                 place_stop_fn=place_stop_fn,
                 close_position_fn=close_position_fn,
             )
-            # Also audit live exchange SL/TP 1:1 count and cancel ONLY confirmed orphans when keys exist
+            # Also run SL watchdog (restore once / fail-close if missing) + audit 1 SL / 1 TP & clean confirmed orphans
             if exchange_positions is None and market_type == MARKET_TYPE_FUTURES:
+                try:
+                    from app.runtime.sl_watchdog import verify_and_protect_open_positions
+
+                    wd_res = verify_and_protect_open_positions(session)
+                    for sym_r in wd_res.get("restored_symbols") or []:
+                        if sym_r not in report.stops_reattached:
+                            report.stops_reattached.append(sym_r)
+                    for sym_c in wd_res.get("closed_reduce_only_symbols") or []:
+                        if sym_c not in report.fail_closed_positions:
+                            report.fail_closed_positions.append(sym_c)
+                except Exception:
+                    pass
                 try:
                     from app.api.live_market import audit_demo_exchange_orders
 

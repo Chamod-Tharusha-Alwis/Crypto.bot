@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -18,6 +19,7 @@ from app.db.session import get_session_factory
 from app.observability.daily_report import send_daily_summary_email
 from app.observability.logging import record_system_log, redact_text
 from app.retraining.service import retrain_and_maybe_promote
+from app.runtime.sl_watchdog import SL_WATCHDOG_WORKER_NAME, verify_and_protect_open_positions
 from app.runtime.supervisor import (
     AUTO_30M_WORKER_NAME,
     DAILY_RETRAIN_WORKER_NAME,
@@ -39,6 +41,13 @@ DEFAULT_RETRAIN_TARGETS: tuple[tuple[str, str, str], ...] = (
 _ACTIVE_SCHEDULER: BackgroundScheduler | None = None
 
 _JOB_METADATA: tuple[dict[str, Any], ...] = (
+    {
+        "id": "sl_protection_watchdog_1m",
+        "heartbeat_key": SL_WATCHDOG_WORKER_NAME,
+        "label": "Every-Minute Stop-Loss Protection Watchdog",
+        "schedule": "Every 1 minute",
+        "trigger": lambda: IntervalTrigger(minutes=1, timezone="UTC"),
+    },
     {
         "id": "auto_run_30m_cycle",
         "heartbeat_key": AUTO_30M_WORKER_NAME,
@@ -411,14 +420,40 @@ def run_daily_retraining_job() -> dict[str, object]:
             return {"status": "error", "error": err}
 
 
+def run_sl_watchdog_1m_job() -> dict[str, object]:
+    """Every-minute SL watchdog: verify every open demo position has a live exchange SL (restore once or fail-close)."""
+    with get_session_factory()() as session:
+        try:
+            res = verify_and_protect_open_positions(session=session)
+            unprot = res.get("unprotected_positions") or []
+            err_msg = "; ".join(f"{u['symbol']}: {u['reason']}" for u in unprot) if unprot else None
+            update_heartbeat(
+                session,
+                SL_WATCHDOG_WORKER_NAME,
+                status="failed" if unprot else "running",
+                last_decision="UNPROTECTED" if unprot else f"OK ({res.get('open_positions', 0)} open)",
+                last_error=err_msg,
+            )
+            return res
+        except Exception as exc:
+            err = redact_text(str(exc))
+            update_heartbeat(session, SL_WATCHDOG_WORKER_NAME, status="degraded", last_error=err)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"SL watchdog job failed: {err}")
+            return {"checked": False, "error": err}
+
+
 def create_weekly_scheduler(
     job_func: Callable[[], object] = run_weekly_retraining_cycle,
     daily_email_func: Callable[[], object] = run_daily_summary_job,
     hourly_trading_func: Callable[[], object] = run_hourly_demo_trading_job,
     auto_30m_func: Callable[[], object] = run_30m_auto_trading_job,
     daily_retrain_func: Callable[[], object] = run_daily_retraining_job,
+    sl_watchdog_func: Callable[[], object] = run_sl_watchdog_1m_job,
 ) -> BackgroundScheduler:
     """Create BackgroundScheduler with:
+    0. Every-minute Stop-Loss Protection Watchdog
     1. 30-minute UTC Auto Run (:01 and :31 UTC after 30m candle close)
     2. Hourly UTC trading/collection/safety scan at minute 1
     3. Daily 00:15 UTC multi-bot model retraining (replace only if better on same unseen period)
@@ -426,6 +461,13 @@ def create_weekly_scheduler(
     5. Weekly Sunday 01:00 UTC single-symbol model retraining
     """
     scheduler = BackgroundScheduler(timezone="UTC")
+    scheduler.add_job(
+        sl_watchdog_func,
+        trigger=IntervalTrigger(minutes=1, timezone="UTC"),
+        id="sl_protection_watchdog_1m",
+        replace_existing=True,
+        max_instances=1,
+    )
     scheduler.add_job(
         auto_30m_func,
         trigger=CronTrigger(minute="1,31", timezone="UTC"),

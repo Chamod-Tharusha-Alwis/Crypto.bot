@@ -465,6 +465,53 @@ def run_system_preflight(
             critical=False,
         )
 
+    # 13. Stop-Loss Protection (CRITICAL: System Health MUST turn Failed if ANY open position is unprotected!)
+    from app.db.models import Trade
+    from app.runtime.sl_watchdog import get_last_sl_watchdog_report
+
+    wd_rep = get_last_sl_watchdog_report()
+    unprotected_list: list[str] = []
+    if wd_rep and wd_rep.get("unprotected_positions"):
+        for u in wd_rep["unprotected_positions"]:
+            unprotected_list.append(f"{u.get('symbol')}: {u.get('reason')}")
+    # Also check open DB demo futures trades that lack an exchange stop_order_id or valid stop_loss
+    db_open_unprotected = session.scalars(
+        select(Trade).where(
+            Trade.account_env == "demo",
+            Trade.status == "open",
+        )
+    ).all()
+    for tr in db_open_unprotected:
+        if tr.stop_loss is None or float(tr.stop_loss) <= 0:
+            unprotected_list.append(f"{tr.symbol} (#{tr.id}): missing stop_loss price")
+        elif tr.market_type == MARKET_TYPE_FUTURES and not tr.stop_order_id:
+            unprotected_list.append(f"{tr.symbol} (#{tr.id}): no verified exchange stop_order_id")
+
+    if unprotected_list:
+        _add(
+            "stop_loss_protection",
+            "Stop-Loss Protection",
+            "Failed",
+            f"UNPROTECTED POSITION(S): {'; '.join(unprotected_list[:4])}",
+            "Immediately restore exchange stop-loss or close the unprotected position on Trade.",
+            critical=True,
+        )
+    else:
+        open_cnt = len(db_open_unprotected)
+        wd_note = (
+            f" (watchdog checked {wd_rep['checked_at_utc']})"
+            if (wd_rep and wd_rep.get("checked"))
+            else ""
+        )
+        _add(
+            "stop_loss_protection",
+            "Stop-Loss Protection",
+            "OK",
+            f"All {open_cnt} open demo position(s) have verified stop-loss protection{wd_note}.",
+            "None",
+            critical=True,
+        )
+
     failed_critical = [c for c in checks if c["status"] == "Failed" and c["critical"]]
     warnings_count = sum(1 for c in checks if c["status"] == "Warning")
     failed_count = sum(1 for c in checks if c["status"] == "Failed")

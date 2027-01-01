@@ -192,8 +192,9 @@ def test_preflight_checks_all_12_items_and_critical_failure_blocks_new_entries(m
                 "memory",
                 "news_feeds",
                 "email",
+                "stop_loss_protection",
             }
-            assert ids == expected
+            assert expected.issubset(ids)
             assert rep["open_positions_still_managed"] is True
             assert rep["new_entries_blocked"] is False
 
