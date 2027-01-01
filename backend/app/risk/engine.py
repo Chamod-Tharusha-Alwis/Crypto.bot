@@ -57,6 +57,10 @@ class OrderIntent:
     confidence: float
     model_version_id: int | None = None
     owner_bot_symbol: str | None = None
+    strategy_name: str | None = None
+    strategy_version: str | None = None
+    timeframe: str | None = None
+    entry_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,11 @@ class RiskDecision:
     risk_amount: float = 0.0
     kill_switch_tripped: bool = False
     model_version_id: int | None = None
+    strategy_name: str | None = None
+    strategy_version: str | None = None
+    timeframe: str | None = None
+    confidence: float | None = None
+    entry_reason: str | None = None
 
 
 def _floor_to_step(value: float, step: float) -> float:
@@ -495,4 +504,9 @@ class RiskEngine:
             risk_amount=actual_risk,
             kill_switch_tripped=False,
             model_version_id=intent.model_version_id,
+            strategy_name=intent.strategy_name,
+            strategy_version=intent.strategy_version,
+            timeframe=intent.timeframe,
+            confidence=intent.confidence,
+            entry_reason=intent.entry_reason,
         )

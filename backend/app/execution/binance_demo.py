@@ -409,6 +409,11 @@ class BinanceDemoExecutor:
             status="open",
             reason="risk_approved_demo_entry",
             model_version_id=decision.model_version_id,
+            strategy_name=decision.strategy_name,
+            strategy_version=decision.strategy_version,
+            timeframe=decision.timeframe,
+            confidence=decision.confidence,
+            entry_reason=decision.entry_reason,
         )
         session.add(trade)
         session.commit()

@@ -48,6 +48,11 @@ export interface TradeItem {
   status: string;
   reason: string | null;
   model_version_id: number | null;
+  strategy_name?: string | null;
+  strategy_version?: string | null;
+  timeframe?: string | null;
+  confidence?: number | null;
+  entry_reason?: string | null;
   opened_at: string | null;
   closed_at: string | null;
 }
@@ -1124,4 +1129,58 @@ export function fetchBotPerformance(
     qs.set("bot_id", params.bot_id);
   }
   return apiRequest(`/api/performance/bots?${qs.toString()}`, { signal });
+}
+
+export interface StrategyMetaItem {
+  name: string;
+  version: string;
+  category: string;
+  description: string;
+}
+
+export interface StrategyLabRow extends StrategyMetaItem {
+  variants_tried: number;
+  wf_return_pct: number;
+  wf_raw_sharpe: number;
+  wf_deflated_sharpe: number;
+  wf_max_drawdown_pct: number;
+  wf_trades: number;
+  oos_passed: boolean;
+  oos_reasons: string[];
+  locked_holdout_evaluated: boolean;
+  locked_holdout_return_pct: number | null;
+  locked_holdout_passed: boolean;
+  auto_trade_eligible: boolean;
+}
+
+export interface StrategyLabResponse {
+  status: string;
+  display: string;
+  execution_mode: string;
+  symbol: string;
+  market_type: string;
+  timeframe: string;
+  data_source: string;
+  variants_tried: number;
+  purge_bars: number;
+  locked_holdout_bars: number;
+  winner: StrategyLabRow | null;
+  strategies: StrategyLabRow[];
+}
+
+export function fetchStrategies(): Promise<{ count: number; strategies: StrategyMetaItem[] }> {
+  return apiRequest("/api/strategies");
+}
+
+export function runStrategyLabEval(
+  symbol = "BTCUSDT",
+  timeframe = "30m",
+  useRealHistory = true
+): Promise<StrategyLabResponse> {
+  const qs = new URLSearchParams({
+    symbol,
+    timeframe,
+    use_real_public_history: String(useRealHistory),
+  });
+  return apiRequest(`/api/strategies/evaluate?${qs.toString()}`, { method: "POST" });
 }

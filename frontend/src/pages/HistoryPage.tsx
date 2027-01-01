@@ -137,10 +137,32 @@ export function HistoryPage() {
       },
     },
     {
+      key: "strategy",
+      header: "Strategy / Entry",
+      sortValue: (t) => t.strategy_name ?? "",
+      render: (t) =>
+        t.strategy_name ? (
+          <div>
+            <strong>{t.strategy_name}</strong>
+            <span className="lev-sub">
+              {t.strategy_version ? `v${t.strategy_version}` : ""}
+              {t.timeframe ? ` · ${t.timeframe}` : ""}
+              {t.confidence != null ? ` · ${(t.confidence * 100).toFixed(0)}%` : ""}
+            </span>
+          </div>
+        ) : (
+          <span className="muted">—</span>
+        ),
+    },
+    {
       key: "reason",
       header: "Exit Reason",
       sortValue: (t) => t.reason ?? "",
-      render: (t) => <span className="reason-cell">{t.reason || "—"}</span>,
+      render: (t) => (
+        <span className="reason-cell" title={t.entry_reason ?? t.reason ?? ""}>
+          {t.reason || "—"}
+        </span>
+      ),
     },
     {
       key: "closed_at",

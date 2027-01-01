@@ -642,6 +642,11 @@ def build_dashboard_router(
                     "status": t.status,
                     "reason": t.reason,
                     "model_version_id": t.model_version_id,
+                    "strategy_name": t.strategy_name,
+                    "strategy_version": t.strategy_version,
+                    "timeframe": t.timeframe,
+                    "confidence": t.confidence,
+                    "entry_reason": t.entry_reason,
                     "opened_at": t.opened_at.isoformat() if t.opened_at else None,
                     "closed_at": t.closed_at.isoformat() if t.closed_at else None,
                 }
@@ -1532,5 +1537,98 @@ def build_dashboard_router(
             "version_tag": mv.version_tag,
             "status": mv.status,
         }
+
+    @router.get("/strategies")
+    def list_strategies() -> dict[str, object]:
+        """List all one-file auto-discovered trading strategies."""
+        from app.strategies.base import discover_strategies
+
+        strats = discover_strategies()
+        return {
+            "count": len(strats),
+            "strategies": [s.metadata() for s in strats.values()],
+        }
+
+    @router.post("/strategies/evaluate")
+    def evaluate_strategy_lab(
+        symbol: str = Query(default="BTCUSDT"),
+        market_type: str = Query(default=MARKET_TYPE_FUTURES),
+        timeframe: str = Query(default="30m"),
+        use_real_public_history: bool = Query(default=True),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Run Strategy Lab across all registered strategies using real public Binance history
+        (read-only) with walk-forward purge gap, multiple-testing deflated Sharpe, locked final
+        holdout (used once), and honest 'No valid strategy' fallback."""
+        import pandas as pd
+
+        from app.backtest.engine import BacktestConfig
+        from app.collector.real_market_history import fetch_real_public_market_klines
+        from app.strategies.lab import run_strategy_lab
+
+        sym = symbol.upper().strip()
+        candles_df: pd.DataFrame | None = None
+        data_source = "db_closed_candles"
+        if use_real_public_history:
+            try:
+                recs = fetch_real_public_market_klines(
+                    sym, market_type=market_type, timeframe=timeframe, limit=1000
+                )
+                if len(recs) >= 180:
+                    candles_df = pd.DataFrame(
+                        [
+                            {
+                                "open_time": r.open_time,
+                                "close_time": r.close_time,
+                                "open": r.open,
+                                "high": r.high,
+                                "low": r.low,
+                                "close": r.close,
+                                "volume": r.volume,
+                            }
+                            for r in recs
+                        ]
+                    )
+                    data_source = "binance_real_public_history"
+            except Exception:
+                candles_df = None
+
+        if candles_df is None or len(candles_df) < 180:
+            rows = db.scalars(
+                select(Candle)
+                .where(
+                    Candle.symbol == sym,
+                    Candle.market_type == market_type,
+                    Candle.timeframe == timeframe,
+                )
+                .order_by(Candle.open_time.asc())
+            ).all()
+            if len(rows) < 180:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Need >= 180 closed {timeframe} candles for {sym}; got {len(rows)}.",
+                )
+            candles_df = pd.DataFrame(
+                [
+                    {
+                        "open_time": r.open_time,
+                        "close_time": r.close_time,
+                        "open": r.open,
+                        "high": r.high,
+                        "low": r.low,
+                        "close": r.close,
+                        "volume": r.volume,
+                    }
+                    for r in rows
+                ]
+            )
+
+        cfg = BacktestConfig(symbol=sym, market_type=market_type, leverage=2)
+        report = run_strategy_lab(candles_df, config=cfg)
+        report["symbol"] = sym
+        report["market_type"] = market_type
+        report["timeframe"] = timeframe
+        report["data_source"] = data_source
+        return report
 
     return router
