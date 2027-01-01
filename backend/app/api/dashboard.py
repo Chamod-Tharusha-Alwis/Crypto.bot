@@ -243,6 +243,7 @@ def build_dashboard_router(
     def dashboard_overview(
         symbol: str | None = Query(default=None),
         market_type: str | None = Query(default=None),
+        current_user: Any = Depends(auth_dep),
         db: Session = Depends(db_dep),
     ) -> dict[str, object]:
         settings = get_settings()
@@ -276,6 +277,8 @@ def build_dashboard_router(
         )
 
         trade_stmt = select(Trade).order_by(Trade.opened_at.desc()).limit(100)
+        if getattr(current_user, "role", "admin") != "admin" and getattr(current_user, "id", None) is not None:
+            trade_stmt = trade_stmt.where(Trade.owner_user_id == int(current_user.id))
         eq_stmt = select(EquitySnapshot).order_by(EquitySnapshot.timestamp.asc()).limit(500)
         model_stmt = select(ModelVersion).order_by(ModelVersion.created_at.desc()).limit(50)
         dq_stmt = select(DataQualityLog).order_by(DataQualityLog.checked_at.desc()).limit(30)
@@ -930,6 +933,7 @@ def build_dashboard_router(
         strategy: str | None = Query(default=None),
         coin: str | None = Query(default=None),
         direction: str | None = Query(default="all"),
+        current_user: Any = Depends(auth_dep),
         db: Session = Depends(db_dep),
     ) -> dict[str, object]:
         """Detailed profit report (TP/SL/Early Exit/Manual Close breakdown + equity curve)."""
@@ -944,6 +948,8 @@ def build_dashboard_router(
                 strategy=strategy,
                 coin=coin,
                 direction=direction,
+                owner_user_id=getattr(current_user, "id", None),
+                is_admin=(getattr(current_user, "role", "admin") == "admin"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -958,6 +964,7 @@ def build_dashboard_router(
         strategy: str | None = Query(default=None),
         coin: str | None = Query(default=None),
         direction: str | None = Query(default="all"),
+        current_user: Any = Depends(auth_dep),
         db: Session = Depends(db_dep),
     ) -> Response:
         """Export filtered profit report trades as CSV."""
@@ -972,6 +979,8 @@ def build_dashboard_router(
                 strategy=strategy,
                 coin=coin,
                 direction=direction,
+                owner_user_id=getattr(current_user, "id", None),
+                is_admin=(getattr(current_user, "role", "admin") == "admin"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -1669,7 +1678,9 @@ def build_dashboard_router(
 
     @router.post("/signals/parse-and-track")
     def api_parse_and_track_signal(
-        body: ParseSignalRequest, db: Session = Depends(db_dep)
+        body: ParseSignalRequest,
+        current_user: Any = Depends(auth_dep),
+        db: Session = Depends(db_dep),
     ) -> dict[str, object]:
         from app.db.models import SignalProvider
         from app.signals.service import ingest_and_paper_track_signal
@@ -1680,19 +1691,23 @@ def build_dashboard_router(
             source=body.source,
             reference_price=body.reference_price,
             is_liquid_coin=body.is_liquid_coin,
+            owner_user_id=getattr(current_user, "id", None),
         )
         prov = db.get(SignalProvider, sig.provider_id)
         return _serialize_signal(sig, prov.name if prov else body.source)
 
     @router.get("/signals")
     def api_list_signals(
-        limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(db_dep)
+        limit: int = Query(default=100, ge=1, le=500),
+        current_user: Any = Depends(auth_dep),
+        db: Session = Depends(db_dep),
     ) -> dict[str, object]:
         from app.db.models import ExternalSignal, SignalProvider
 
-        rows = db.scalars(
-            select(ExternalSignal).order_by(ExternalSignal.created_at.desc()).limit(limit)
-        ).all()
+        stmt = select(ExternalSignal).order_by(ExternalSignal.created_at.desc()).limit(limit)
+        if getattr(current_user, "role", "admin") != "admin" and getattr(current_user, "id", None) is not None:
+            stmt = stmt.where(ExternalSignal.owner_user_id == int(current_user.id))
+        rows = db.scalars(stmt).all()
         provs = {p.id: p.name for p in db.scalars(select(SignalProvider)).all()}
         return {
             "count": len(rows),
@@ -1732,10 +1747,22 @@ def build_dashboard_router(
 
     @router.post("/signals/{signal_id}/close-paper")
     def api_close_paper_signal(
-        signal_id: int, body: ClosePaperSignalRequest, db: Session = Depends(db_dep)
+        signal_id: int,
+        body: ClosePaperSignalRequest,
+        current_user: Any = Depends(auth_dep),
+        db: Session = Depends(db_dep),
     ) -> dict[str, object]:
-        from app.db.models import SignalProvider
+        from app.db.models import ExternalSignal, SignalProvider
         from app.signals.service import close_paper_signal
+
+        target = db.get(ExternalSignal, signal_id)
+        if target is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Signal not found.")
+        if (
+            getattr(current_user, "role", "admin") != "admin"
+            and target.owner_user_id != getattr(current_user, "id", None)
+        ):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this signal.")
 
         try:
             sig = close_paper_signal(db, signal_id, exit_price=body.exit_price)

@@ -217,6 +217,7 @@ def ingest_and_paper_track_signal(
     reference_price: float | None = None,
     is_liquid_coin: bool = True,
     channel_id: str | None = None,
+    owner_user_id: int | None = None,
 ) -> ExternalSignal:
     """Parse, safety-check, strategy-score, and paper-track an external signal."""
     parsed = parse_signal_text(raw_text, source=source)
@@ -248,6 +249,7 @@ def ingest_and_paper_track_signal(
 
     sig = ExternalSignal(
         provider_id=prov.id,
+        owner_user_id=owner_user_id,
         raw_text=str(raw_text or "")[:2000],
         symbol=parsed.symbol,
         direction=parsed.direction,

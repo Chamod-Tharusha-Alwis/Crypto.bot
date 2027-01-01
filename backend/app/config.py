@@ -83,6 +83,7 @@ class Settings(BaseSettings):
 
     # Auth & CORS
     jwt_secret_key: str = Field(default="dev-only-override-in-env", alias="JWT_SECRET_KEY")
+    credentials_master_key: str = Field(default="", alias="CREDENTIALS_MASTER_KEY")
     admin_username: str = Field(default="admin", alias="ADMIN_USERNAME")
     admin_password: str = Field(default="", alias="ADMIN_PASSWORD")
     cors_allow_origins: str = Field(

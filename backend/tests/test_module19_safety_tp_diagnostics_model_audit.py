@@ -540,7 +540,7 @@ def test_model_integrity_audit_cleans_demo_spikes_and_blocks_inflated_approval(
         assert m["execution_lag_verified"] is True
         assert m["non_overlapping_verified"] is True
         assert m["purge_gap_bars"] == 9  # horizon + 1 strictly prevents validation bar leakage
-        assert m["max_concurrent_slots"] == 5
+        assert m["max_concurrent_slots"] == 10  # upgraded from 5 -> 10 in Phase 4 portfolio rules
         assert m["bad_demo_bars_dropped"] >= 2  # caught injected spikes on BTC & SOL
         assert "integrity_audit" in m
         # Short ~6-day OOS window with <30 trades MUST NOT be auto-approved!

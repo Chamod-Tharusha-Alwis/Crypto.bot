@@ -47,6 +47,8 @@ def get_profit_report(
     direction: str | None = None,
     now_utc: datetime | None = None,
     mark_prices_override: dict[str, float] | None = None,
+    owner_user_id: int | None = None,
+    is_admin: bool = True,
 ) -> dict[str, Any]:
     """Generate a unified profit report whose numbers agree 1:1 with Overview & History."""
     now = _ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
@@ -74,6 +76,8 @@ def get_profit_report(
         )
         .order_by(Trade.opened_at.asc())
     )
+    if not is_admin and owner_user_id is not None:
+        stmt = stmt.where(Trade.owner_user_id == owner_user_id)
     all_trades = list(session.scalars(stmt).all())
 
     coin_u = coin.strip().upper() if coin and coin.strip() else None

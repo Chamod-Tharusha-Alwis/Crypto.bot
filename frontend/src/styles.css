@@ -285,6 +285,28 @@ body {
   flex-wrap: wrap;
 }
 
+@media (max-width: 640px) {
+  .topbar {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    gap: 6px;
+  }
+
+  .topbar-left {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .page-heading {
+    font-size: 15px;
+  }
+
+  .topbar-right {
+    width: 100%;
+    gap: 5px;
+  }
+}
+
 .safety-chip,
 .health-chip {
   display: inline-flex;
@@ -706,6 +728,8 @@ textarea:focus {
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   background: var(--bg-subtle);
   border: 1px solid var(--border);
   border-radius: 7px;

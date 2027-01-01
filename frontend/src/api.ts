@@ -1259,3 +1259,104 @@ export function toggleProviderAutoTrade(
     body: JSON.stringify({ enabled }),
   });
 }
+
+export interface UserProfileMe {
+  id: number;
+  username: string;
+  email: string | null;
+  role: string;
+  email_verified: boolean;
+  is_approved: boolean;
+  totp_enabled: boolean;
+  kill_switch_triggered: boolean;
+  kill_switch_reason: string | null;
+}
+
+export interface DemoKeysStatus {
+  connected: boolean;
+  exchange_name: string;
+  key_last4: string | null;
+  verified_no_withdrawals?: boolean;
+  updated_at?: string | null;
+}
+
+export interface AuditLogItem {
+  id: number;
+  user_id: number | null;
+  username: string | null;
+  action: string;
+  resource: string;
+  detail: string | null;
+  ip_address: string | null;
+  created_at: string | null;
+}
+
+export interface AdminUserItem {
+  id: number;
+  username: string;
+  email: string | null;
+  role: string;
+  email_verified: boolean;
+  is_approved: boolean;
+  is_active: boolean;
+  totp_enabled: boolean;
+  kill_switch_triggered: boolean;
+  created_at: string | null;
+}
+
+export function fetchMyProfile(): Promise<UserProfileMe> {
+  return apiRequest("/api/auth/me");
+}
+
+export function fetchDemoKeysStatus(): Promise<DemoKeysStatus> {
+  return apiRequest("/api/account/demo-keys");
+}
+
+export function saveUserDemoKeys(apiKey: string, apiSecret: string): Promise<DemoKeysStatus> {
+  return apiRequest("/api/account/demo-keys", {
+    method: "PUT",
+    body: JSON.stringify({ exchange_name: "binance_demo", api_key: apiKey, api_secret: apiSecret }),
+  });
+}
+
+export function deleteUserDemoKeys(): Promise<{ connected: boolean; deleted: boolean }> {
+  return apiRequest("/api/account/demo-keys", { method: "DELETE" });
+}
+
+export function setup2fa(): Promise<{ secret: string; otpauth_uri: string; totp_enabled: boolean }> {
+  return apiRequest("/api/auth/2fa/setup", { method: "POST" });
+}
+
+export function enable2fa(code: string): Promise<{ totp_enabled: boolean }> {
+  return apiRequest("/api/auth/2fa/enable", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+}
+
+export function fetchAuditLogs(): Promise<{ count: number; logs: AuditLogItem[] }> {
+  return apiRequest("/api/audit-logs");
+}
+
+export function fetchAdminUsers(): Promise<{ count: number; users: AdminUserItem[] }> {
+  return apiRequest("/api/admin/users");
+}
+
+export function approveAdminUser(
+  userId: number,
+  approved: boolean
+): Promise<{ id: number; username: string; is_approved: boolean }> {
+  return apiRequest(`/api/admin/users/${userId}/approve`, {
+    method: "POST",
+    body: JSON.stringify({ approved }),
+  });
+}
+
+export function triggerAdminGlobalKillSwitch(
+  reason: string
+): Promise<{ global_kill_switch_triggered: boolean; bots_halted: number; users_halted: number }> {
+  return apiRequest("/api/admin/global-kill-switch", {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  });
+}
