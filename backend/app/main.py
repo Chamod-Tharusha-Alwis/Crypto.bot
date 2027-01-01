@@ -53,6 +53,14 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
                 )
         except Exception:
             pass
+        # Run startup system health preflight (blocks new entries if critical check fails)
+        try:
+            from app.runtime.preflight import run_system_preflight
+
+            with get_session_factory()() as session:
+                run_system_preflight(session, notify_on_critical=True)
+        except Exception:
+            pass
 
     scheduler = None
     if os.environ.get("DISABLE_SCHEDULER") != "1":

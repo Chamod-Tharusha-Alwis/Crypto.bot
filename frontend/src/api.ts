@@ -923,6 +923,105 @@ export interface RealAccountStatus {
   required_confirm_phrase: string;
 }
 
+export interface ProfitReportResponse {
+  account_env: string;
+  range: string;
+  from_utc: string;
+  to_utc: string;
+  summary: {
+    net_profit_usdt: number;
+    gross_profit_usdt: number;
+    unrealized_pnl_usdt: number;
+    total_fees_usdt: number;
+    total_funding_usdt: number;
+    closed_trades: number;
+    open_trades: number;
+    wins: number;
+    losses: number;
+    win_rate: number;
+    avg_win_usdt: number;
+    avg_loss_usdt: number;
+    profit_factor: number;
+    max_drawdown_pct: number;
+  };
+  breakdown: {
+    take_profit_hits: { count: number; total_gained_usdt: number };
+    stop_loss_hits: { count: number; total_lost_usdt: number };
+    early_exits: { count: number; net_pnl_usdt: number };
+    manual_closes: { count: number; net_pnl_usdt: number };
+    other_closes: { count: number; net_pnl_usdt: number };
+  };
+  equity_curve: Array<{
+    timestamp: string;
+    equity: number;
+    cumulative_pnl_usdt: number;
+    drawdown_pct: number;
+  }>;
+  trades: Array<{
+    id: number;
+    symbol: string;
+    market_type: string;
+    side: string;
+    leverage: number;
+    qty: number;
+    entry_price: number;
+    exit_price: number | null;
+    fee: number;
+    funding_paid: number;
+    pnl: number;
+    exit_bucket: string;
+    reason: string | null;
+    strategy_name: string | null;
+    opened_at: string | null;
+    closed_at: string | null;
+  }>;
+}
+
+export interface PreflightCheckItem {
+  id: string;
+  name: string;
+  status: "OK" | "Warning" | "Failed";
+  critical: boolean;
+  detail: string;
+  fix: string;
+  checked_at_utc: string;
+}
+
+export interface PreflightReportResponse {
+  overall_status: "OK" | "Warning" | "Failed";
+  new_entries_blocked: boolean;
+  open_positions_still_managed: boolean;
+  ok_count: number;
+  warning_count: number;
+  failed_count: number;
+  critical_failures: string[];
+  checked_at_utc: string;
+  checks: PreflightCheckItem[];
+}
+
+export function fetchProfitReport(params: {
+  range?: string;
+  bot?: string;
+  strategy?: string;
+  coin?: string;
+  direction?: string;
+}): Promise<ProfitReportResponse> {
+  const sp = new URLSearchParams();
+  if (params.range) sp.set("range", params.range);
+  if (params.bot) sp.set("bot", params.bot);
+  if (params.strategy) sp.set("strategy", params.strategy);
+  if (params.coin) sp.set("coin", params.coin);
+  if (params.direction && params.direction !== "all") sp.set("direction", params.direction);
+  return apiRequest<ProfitReportResponse>(`/api/reports/profit?${sp.toString()}`);
+}
+
+export function fetchPreflightReport(runAlert = false): Promise<PreflightReportResponse> {
+  return apiRequest<PreflightReportResponse>(
+    runAlert ? "/api/health/preflight/run" : "/api/health/preflight",
+    runAlert ? { method: "POST" } : {}
+  );
+}
+
 export function fetchRealAccountStatus(): Promise<RealAccountStatus> {
   return apiRequest("/api/real-account/status");
 }

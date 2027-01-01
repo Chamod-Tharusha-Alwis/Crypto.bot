@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -40,6 +40,8 @@ from app.api.live_market import (
     open_test_demo_trade,
 )
 from app.api.performance import get_bot_performance, get_model_performance
+from app.api.reports import get_profit_report, render_profit_report_csv
+from app.runtime.preflight import run_system_preflight
 from app.execution.binance_demo import StopLossPlacementFailedError
 from app.observability.alerts import dispatch_alert
 from app.observability.daily_report import send_daily_summary_email
@@ -896,6 +898,78 @@ def build_dashboard_router(
             )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.get("/reports/profit")
+    def api_profit_report(
+        range_key: str = Query(default="30d", alias="range"),
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        account_env: str = Query(default="demo"),
+        bot: str | None = Query(default=None),
+        strategy: str | None = Query(default=None),
+        coin: str | None = Query(default=None),
+        direction: str | None = Query(default="all"),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Detailed profit report (TP/SL/Early Exit/Manual Close breakdown + equity curve)."""
+        try:
+            return get_profit_report(
+                db,
+                range_key=range_key,
+                from_str=from_date,
+                to_str=to_date,
+                account_env=account_env,
+                bot_id=bot,
+                strategy=strategy,
+                coin=coin,
+                direction=direction,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @router.get("/reports/profit/csv")
+    def api_profit_report_csv(
+        range_key: str = Query(default="30d", alias="range"),
+        from_date: str | None = Query(default=None, alias="from"),
+        to_date: str | None = Query(default=None, alias="to"),
+        account_env: str = Query(default="demo"),
+        bot: str | None = Query(default=None),
+        strategy: str | None = Query(default=None),
+        coin: str | None = Query(default=None),
+        direction: str | None = Query(default="all"),
+        db: Session = Depends(db_dep),
+    ) -> Response:
+        """Export filtered profit report trades as CSV."""
+        try:
+            rep = get_profit_report(
+                db,
+                range_key=range_key,
+                from_str=from_date,
+                to_str=to_date,
+                account_env=account_env,
+                bot_id=bot,
+                strategy=strategy,
+                coin=coin,
+                direction=direction,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        csv_body = render_profit_report_csv(rep)
+        return Response(
+            content=csv_body,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="aegisquant_profit_report.csv"'},
+        )
+
+    @router.get("/health/preflight")
+    def api_health_preflight(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Run all 12 system health preflight checks on demand."""
+        return run_system_preflight(db, notify_on_critical=False)
+
+    @router.post("/health/preflight/run")
+    def api_health_preflight_run(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Run all 12 preflight checks and send critical alert if any critical check fails."""
+        return run_system_preflight(db, notify_on_critical=True)
 
     @router.get("/positions/live")
     def get_live_positions(db: Session = Depends(db_dep)) -> dict[str, object]:

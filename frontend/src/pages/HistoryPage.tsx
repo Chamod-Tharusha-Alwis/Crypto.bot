@@ -1,25 +1,42 @@
-import { useMemo, useState } from "react";
-import { type TradeItem } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import { type ProfitReportResponse, type TradeItem, fetchProfitReport } from "../api";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { PerformanceTab } from "../components/PerformanceTab";
 import { useAppData } from "../context/AppDataContext";
-import { fmtPrice, fmtUsd, fmtUtc } from "../utils/format";
+import { fmtPct, fmtPrice, fmtUsd, fmtUtc } from "../utils/format";
 
 export function HistoryPage() {
   const { overview, loading } = useAppData();
+  const [range, setRange] = useState<string>("30d");
   const [sideFilter, setSideFilter] = useState<string>("all");
+  const [coinFilter, setCoinFilter] = useState<string>("");
+  const [botFilter, setBotFilter] = useState<string>("");
+  const [report, setReport] = useState<ProfitReportResponse | null>(null);
+
+  useEffect(() => {
+    fetchProfitReport({
+      range,
+      direction: sideFilter,
+      coin: coinFilter.trim() || undefined,
+      bot: botFilter || undefined,
+    })
+      .then((r) => setReport(r))
+      .catch(() => null);
+  }, [range, sideFilter, coinFilter, botFilter, overview?.summary.closed_trades]);
 
   const closedTrades = useMemo(
     () =>
       (overview?.trades ?? []).filter((t) => {
         if (t.status !== "closed") return false;
         if (sideFilter !== "all" && t.side !== sideFilter) return false;
+        if (coinFilter.trim() && !t.symbol.includes(coinFilter.trim().toUpperCase())) return false;
         return true;
       }),
-    [overview?.trades, sideFilter]
+    [overview?.trades, sideFilter, coinFilter]
   );
 
   function exportCsv() {
+    const rows = report?.trades ?? [];
     const header = [
       "id",
       "symbol",
@@ -32,25 +49,27 @@ export function HistoryPage() {
       "fee",
       "funding_paid",
       "pnl",
+      "exit_bucket",
       "reason",
       "opened_at",
       "closed_at",
     ];
     const lines = [
       header.join(","),
-      ...closedTrades.map((t) =>
+      ...rows.map((t) =>
         [
           t.id,
           t.symbol,
           t.market_type,
           t.side,
-          t.selected_leverage ?? t.leverage,
+          t.leverage,
           t.qty,
           t.entry_price,
           t.exit_price ?? "",
           t.fee,
           t.funding_paid,
-          t.pnl ?? 0,
+          t.pnl,
+          t.exit_bucket,
           JSON.stringify(t.reason ?? ""),
           t.opened_at ?? "",
           t.closed_at ?? "",
@@ -61,7 +80,7 @@ export function HistoryPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `aegisquant_trades_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `aegisquant_profit_report_${range}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   }
@@ -131,22 +150,97 @@ export function HistoryPage() {
     },
   ];
 
+  const s = report?.summary;
+  const b = report?.breakdown;
+
   return (
     <>
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Closed Trades ({closedTrades.length})</h2>
-            <span className="muted">Net PnL after fees and funding · matches Overview &amp; Reports</span>
+            <h2 className="panel-title">Profit Report Breakdown</h2>
+            <span className="muted">Filter by date, bot, coin, and direction · matches Overview 1:1</span>
           </div>
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            disabled={closedTrades.length === 0}
-            onClick={exportCsv}
-          >
-            Export CSV
-          </button>
+          <div className="bot-controls-row">
+            <div className="segmented">
+              {["1d", "7d", "30d", "90d", "all"].map((rk) => (
+                <button
+                  key={rk}
+                  type="button"
+                  className={range === rk ? "seg-btn active" : "seg-btn"}
+                  onClick={() => setRange(rk)}
+                >
+                  {rk.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <select aria-label="Filter by bot" value={botFilter} onChange={(e) => setBotFilter(e.target.value)}>
+              <option value="">All Bots</option>
+              {(overview?.bots ?? []).map((bot) => (
+                <option key={`${bot.symbol}:${bot.market_type}`} value={`${bot.symbol}:${bot.market_type}`}>
+                  {bot.symbol} ({bot.market_type})
+                </option>
+              ))}
+            </select>
+            <input
+              placeholder="Coin (e.g. BTCUSDT)"
+              value={coinFilter}
+              onChange={(e) => setCoinFilter(e.target.value)}
+              style={{ width: 130 }}
+            />
+            <button type="button" className="btn-ghost btn-sm" onClick={exportCsv}>
+              Export CSV
+            </button>
+          </div>
+        </div>
+
+        <div className="perf-kpi-grid tabular">
+          <div className="perf-kpi-card">
+            <span className="muted">Net Profit (After Costs)</span>
+            <span className={`perf-kpi-val ${(s?.net_profit_usdt ?? 0) >= 0 ? "pos" : "neg"}`}>
+              {fmtUsd(s?.net_profit_usdt ?? 0, true)}
+            </span>
+            <span className="muted">
+              Unrealized: {fmtUsd(s?.unrealized_pnl_usdt ?? 0, true)} · Fees {fmtUsd(s?.total_fees_usdt ?? 0)}
+            </span>
+          </div>
+          <div className="perf-kpi-card">
+            <span className="muted">Take-Profit Hits</span>
+            <span className="perf-kpi-val pos">
+              {b?.take_profit_hits.count ?? 0} ({fmtUsd(b?.take_profit_hits.total_gained_usdt ?? 0, true)})
+            </span>
+            <span className="muted">Avg Win: {fmtUsd(s?.avg_win_usdt ?? 0, true)}</span>
+          </div>
+          <div className="perf-kpi-card">
+            <span className="muted">Stop-Loss Hits</span>
+            <span className="perf-kpi-val neg">
+              {b?.stop_loss_hits.count ?? 0} ({fmtUsd(b?.stop_loss_hits.total_lost_usdt ?? 0, true)})
+            </span>
+            <span className="muted">Avg Loss: {fmtUsd(s?.avg_loss_usdt ?? 0, true)}</span>
+          </div>
+          <div className="perf-kpi-card">
+            <span className="muted">Early Exits / Manual</span>
+            <span className="perf-kpi-val">
+              {b?.early_exits.count ?? 0} / {b?.manual_closes.count ?? 0}
+            </span>
+            <span className="muted">
+              Early {fmtUsd(b?.early_exits.net_pnl_usdt ?? 0, true)} · Manual{" "}
+              {fmtUsd(b?.manual_closes.net_pnl_usdt ?? 0, true)}
+            </span>
+          </div>
+          <div className="perf-kpi-card">
+            <span className="muted">Win Rate / PF / Max DD</span>
+            <span className="perf-kpi-val">
+              {fmtPct(s?.win_rate ?? 0, false, 1)} · PF {(s?.profit_factor ?? 0).toFixed(2)}
+            </span>
+            <span className="muted">Max Drawdown: {fmtPct(s?.max_drawdown_pct ?? 0)}</span>
+          </div>
+        </div>
+      </section>
+
+      <section className="panel">
+        <div className="panel-header">
+          <h2 className="panel-title">Closed Trades ({closedTrades.length})</h2>
         </div>
 
         <DataTable
@@ -161,7 +255,7 @@ export function HistoryPage() {
           defaultSortKey="id"
           defaultSortDir="desc"
           pageSize={15}
-          emptyMessage="No closed trades yet."
+          emptyMessage="No closed trades in filter."
           filters={[
             {
               label: "Direction",

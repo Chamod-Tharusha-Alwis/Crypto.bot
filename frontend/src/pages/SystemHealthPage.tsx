@@ -1,5 +1,8 @@
+import { useCallback, useEffect, useState } from "react";
 import {
   type CandleCountItem,
+  type PreflightReportResponse,
+  fetchPreflightReport,
   runSafetyFilterScan,
   sendTestAlert,
 } from "../api";
@@ -8,53 +11,35 @@ import { useAppData } from "../context/AppDataContext";
 import { fmtUtc } from "../utils/format";
 
 export function SystemHealthPage() {
-  const { overview, account, loading, busy, setBusy, setError, setNotice, refreshAll } = useAppData();
+  const { overview, loading, busy, setBusy, setError, setNotice, refreshAll } = useAppData();
+  const [preflight, setPreflight] = useState<PreflightReportResponse | null>(null);
+  const [pfLoading, setPfLoading] = useState(true);
+
+  const loadPreflight = useCallback(async (withAlert = false) => {
+    setPfLoading(true);
+    try {
+      const rep = await fetchPreflightReport(withAlert);
+      setPreflight(rep);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Preflight check failed");
+    } finally {
+      setPfLoading(false);
+    }
+  }, [setError]);
+
+  useEffect(() => {
+    void loadPreflight(false);
+  }, [loadPreflight]);
 
   if (loading && !overview) {
     return <div className="state-box">Loading system health...</div>;
   }
 
-  const safety = overview?.latest_safety_decision;
   const schedJobs = overview?.scheduler_jobs ?? [];
   const heartbeats = overview?.heartbeats ?? overview?.runtime_heartbeats ?? [];
   const candles = overview?.candle_counts ?? [];
   const logs = overview?.logs ?? [];
   const alerts = overview?.alerts ?? [];
-
-  const validModels = (overview?.models ?? []).filter((m) => m.status === "active" && m.valid_for_active).length;
-
-  const checks = [
-    {
-      name: "Exchange API (Demo)",
-      status: account?.degraded ? "Warning" : "OK",
-      detail: account?.degraded ? account.degraded_reason || "Degraded" : "Connected to Binance Demo",
-    },
-    {
-      name: "Market Safety Filter",
-      status: safety?.decision === "PAUSE" ? "Failed" : safety?.decision === "REDUCE" ? "Warning" : "OK",
-      detail: safety?.reasons?.[0] || "Not scanned yet",
-    },
-    {
-      name: "24/7 Scheduler",
-      status: schedJobs.some((j) => Boolean(j.last_error)) ? "Warning" : "OK",
-      detail: `${schedJobs.length} scheduled jobs active`,
-    },
-    {
-      name: "Valid Active Models",
-      status: validModels > 0 ? "OK" : "Warning",
-      detail: validModels > 0 ? `${validModels} valid active model(s)` : "No valid model (signal-only)",
-    },
-    {
-      name: "Email Alerts (Resend)",
-      status: overview?.alert_email_configured ? "OK" : "Warning",
-      detail: overview?.alert_email_configured ? `Configured (${overview.alert_email_to})` : "Not configured",
-    },
-    {
-      name: "Stored Market Candles",
-      status: candles.length > 0 ? "OK" : "Warning",
-      detail: `${candles.length} symbol/timeframe series stored`,
-    },
-  ];
 
   async function runQuick(fn: () => Promise<string>) {
     setBusy(true);
@@ -64,6 +49,7 @@ export function SystemHealthPage() {
       const msg = await fn();
       setNotice(msg);
       await refreshAll(false);
+      await loadPreflight(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Health action failed");
     } finally {
@@ -89,10 +75,22 @@ export function SystemHealthPage() {
       <section className="panel">
         <div className="panel-header">
           <div>
-            <h2 className="panel-title">Preflight &amp; System Checks</h2>
-            <span className="muted">Critical failures block new entries while keeping open SL/TP managed</span>
+            <h2 className="panel-title">12-Point Preflight Health Check</h2>
+            <span className="muted">
+              {preflight
+                ? `Overall: ${preflight.overall_status} · ${preflight.ok_count} OK, ${preflight.warning_count} Warn, ${preflight.failed_count} Failed · Checked ${fmtUtc(preflight.checked_at_utc)}`
+                : "Running preflight diagnostics..."}
+            </span>
           </div>
           <div className="bot-controls-row">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={busy || pfLoading}
+              onClick={() => void loadPreflight(true)}
+            >
+              {pfLoading ? "Checking..." : "Run Preflight Now"}
+            </button>
             <button
               type="button"
               className="btn-ghost btn-sm"
@@ -119,14 +117,21 @@ export function SystemHealthPage() {
                 })
               }
             >
-              Send Test Alert
+              Test Alert
             </button>
           </div>
         </div>
 
+        {preflight?.new_entries_blocked && (
+          <div className="error-bar" role="alert" style={{ marginBottom: 12 }}>
+            <strong>New Entries Blocked:</strong> Critical preflight failure active (
+            {preflight.critical_failures.join("; ")}). Open positions and exchange SL/TP remain managed.
+          </div>
+        )}
+
         <div className="health-grid">
-          {checks.map((c) => (
-            <div key={c.name} className="health-card">
+          {(preflight?.checks ?? []).map((c) => (
+            <div key={c.id} className="health-card">
               <div className="health-card-top">
                 <strong>{c.name}</strong>
                 <span
@@ -138,6 +143,11 @@ export function SystemHealthPage() {
                 </span>
               </div>
               <div className="muted wrap-anywhere">{c.detail}</div>
+              {c.status !== "OK" && c.fix && c.fix !== "None" && (
+                <div style={{ fontSize: 11.5 }}>
+                  <strong>Fix:</strong> {c.fix}
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -209,12 +219,12 @@ export function SystemHealthPage() {
 
       <section className="panel">
         <div className="panel-header">
-          <h2 className="panel-title">Recent Alerts ({alerts.length}) &amp; Error Logs ({logs.length})</h2>
+          <h2 className="panel-title">Alerts ({alerts.length}) &amp; Error Logs ({logs.length})</h2>
         </div>
         <div className="info-grid">
           <div className="info-box">
             <h4>Recent Alerts</h4>
-            {alerts.slice(0, 8).map((a) => (
+            {alerts.slice(0, 10).map((a) => (
               <div key={a.id} style={{ marginBottom: 6 }}>
                 <span className={`pill ${a.severity === "CRITICAL" ? "danger" : "info"}`}>
                   {a.severity}
@@ -230,7 +240,7 @@ export function SystemHealthPage() {
 
           <div className="info-box">
             <h4>System Logs &amp; Workers ({heartbeats.length})</h4>
-            {logs.slice(0, 8).map((l) => (
+            {logs.slice(0, 10).map((l) => (
               <div key={l.id} style={{ marginBottom: 6 }}>
                 <span className={`pill ${l.level === "ERROR" || l.level === "CRITICAL" ? "danger" : "idle"}`}>
                   {l.level}
@@ -241,7 +251,7 @@ export function SystemHealthPage() {
                 </div>
               </div>
             ))}
-            {logs.length === 0 && <div className="muted">No system logs recorded.</div>}
+            {logs.length === 0 && <div className="muted">No logs recorded.</div>}
           </div>
         </div>
       </section>

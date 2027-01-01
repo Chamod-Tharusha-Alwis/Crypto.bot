@@ -1441,6 +1441,10 @@ def run_all_market_ai_scan(
             auto_model_approved = False
     can_auto_execute = experimental_demo_allowed or auto_model_approved
 
+    from app.runtime.preflight import is_new_entries_blocked_by_preflight
+
+    preflight_blocked, preflight_block_reasons = is_new_entries_blocked_by_preflight()
+
     for item in scored_rows:
         sym = item["symbol"]
         direction = item["direction"]
@@ -1464,6 +1468,12 @@ def run_all_market_ai_scan(
             reason = (
                 f"Paused by Market Safety Filter (0x leverage, entries blocked): "
                 f"{'; '.join(safety_decision.reasons)}"
+            )
+        elif preflight_blocked:
+            action = "blocked_by_preflight_failure"
+            reason = (
+                f"Blocked by critical System Health preflight failure (open SL/TP still managed): "
+                f"{'; '.join(preflight_block_reasons)}"
             )
         elif coin_blocked:
             action = "skipped_by_trading_settings"
