@@ -185,6 +185,9 @@ export function OverviewPage() {
               </span>
             </div>
             <div className="bot-controls-row">
+              {primaryBot.execution_mode === "experimental_demo_auto" && (
+                <span className="pill warn">EXPERIMENTAL (RULE FALLBACK)</span>
+              )}
               <span
                 className={`pill ${
                   primaryBot.kill_switch_triggered ? "danger" : primaryBot.running ? "ok" : "idle"

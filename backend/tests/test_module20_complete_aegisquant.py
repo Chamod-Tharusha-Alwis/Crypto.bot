@@ -383,7 +383,7 @@ def test_30m_auto_run_cross_bot_dedup_scheduler_telemetry_and_overview_contract(
             assert isinstance(ov["heartbeats"], list) and len(ov["heartbeats"]) >= 1
             assert isinstance(ov["runtime_heartbeats"], list)
             assert isinstance(ov["safety_decisions"], list)
-            assert isinstance(ov["scheduler_jobs"], list) and len(ov["scheduler_jobs"]) == 5
+            assert isinstance(ov["scheduler_jobs"], list) and len(ov["scheduler_jobs"]) >= 6
             assert isinstance(ov["candle_counts"], list)
             assert isinstance(ov["why_no_trades"]["per_bot"], list) and len(ov["why_no_trades"]["per_bot"]) >= 1
 

@@ -17,6 +17,7 @@ export interface BotItem {
   active_model_timeframe?: string | null;
   expected_timeframe?: string;
   active_model_approved: boolean;
+  candle_count?: number;
   day_start_equity: number | null;
   updated_at: string | null;
 }
@@ -803,11 +804,15 @@ export function setBotLeverage(
 export function setBotExecutionMode(
   symbol: string,
   marketType: string,
-  executionMode: "signal_only" | "experimental_demo_auto" | "auto_demo"
+  executionMode: "signal_only" | "experimental_demo_auto" | "auto_demo",
+  confirmExperimental = false
 ): Promise<unknown> {
   return apiRequest(`/api/bots/${symbol}/${marketType}/execution-mode`, {
     method: "POST",
-    body: JSON.stringify({ execution_mode: executionMode }),
+    body: JSON.stringify({
+      execution_mode: executionMode,
+      confirm_experimental: confirmExperimental,
+    }),
   });
 }
 

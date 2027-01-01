@@ -244,6 +244,10 @@ class BotState(Base):
             "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
             name="ck_bot_state_market_rules",
         ),
+        CheckConstraint(
+            "(kill_switch_triggered = false) OR (running = false)",
+            name="ck_bot_state_kill_switch_stopped",
+        ),
     )
 
     symbol: Mapped[str] = mapped_column(String(20), primary_key=True)

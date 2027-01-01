@@ -105,6 +105,24 @@ def test_dashboard_overview_controls_leverage_and_rollback(
                 drawdown_pct=0.010392,
             )
         )
+        from datetime import timedelta
+        from app.db.models import Candle
+
+        session.add(
+            Candle(
+                symbol="BTCUSDT",
+                market_type=MARKET_TYPE_FUTURES,
+                timeframe="1h",
+                open_time=now - timedelta(hours=2),
+                close_time=now - timedelta(hours=1),
+                open=50000.0,
+                high=50200.0,
+                low=49900.0,
+                close=50100.0,
+                volume=100.0,
+                source="binance_demo_futures",
+            )
+        )
         session.commit()
 
     try:

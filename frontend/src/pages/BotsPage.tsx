@@ -76,13 +76,23 @@ export function BotsPage() {
                   {bot.market_type} · {bot.margin_mode} · {bot.expected_timeframe || "1h"}
                 </div>
               </div>
-              <span
-                className={`pill ${
-                  bot.kill_switch_triggered ? "danger" : bot.running ? "ok" : "idle"
-                }`}
-              >
-                {bot.kill_switch_triggered ? "KILL SWITCH" : bot.running ? "RUNNING" : "STOPPED"}
-              </span>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                {bot.execution_mode === "experimental_demo_auto" && (
+                  <span
+                    className="pill warn"
+                    title="Experimental Demo Auto trades using rule-based MTF fallback without a valid ML model"
+                  >
+                    EXPERIMENTAL (RULE FALLBACK)
+                  </span>
+                )}
+                <span
+                  className={`pill ${
+                    bot.kill_switch_triggered ? "danger" : bot.running ? "ok" : "idle"
+                  }`}
+                >
+                  {bot.kill_switch_triggered ? "KILL SWITCH" : bot.running ? "RUNNING" : "STOPPED"}
+                </span>
+              </div>
             </div>
 
             <div className="bot-meta">
@@ -128,10 +138,22 @@ export function BotsPage() {
               <button
                 type="button"
                 className="btn-emerald btn-sm"
-                disabled={busy || bot.running || bot.kill_switch_triggered}
+                disabled={
+                  busy ||
+                  bot.running ||
+                  bot.kill_switch_triggered ||
+                  (bot.candle_count != null && bot.candle_count <= 0)
+                }
+                title={
+                  bot.kill_switch_triggered
+                    ? "Kill Switch active — reset first"
+                    : bot.candle_count != null && bot.candle_count <= 0
+                    ? `Cannot start: 0 candles stored for ${bot.symbol}`
+                    : `Start ${bot.symbol}`
+                }
                 onClick={() => void act(() => startBot(bot.symbol, bot.market_type), `Started ${bot.symbol}`)}
               >
-                Start
+                {bot.candle_count != null && bot.candle_count <= 0 ? "No Data (0)" : "Start"}
               </button>
               <button
                 type="button"
@@ -146,17 +168,27 @@ export function BotsPage() {
                 aria-label={`Execution mode for ${bot.symbol}`}
                 value={bot.execution_mode}
                 disabled={busy}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextMode = e.target.value as
+                    | "signal_only"
+                    | "experimental_demo_auto"
+                    | "auto_demo";
+                  let confirmed = false;
+                  if (nextMode === "experimental_demo_auto") {
+                    const ok = window.confirm(
+                      `CONFIRM EXPERIMENTAL DEMO AUTO on ${bot.symbol} (${bot.market_type})?\n\n` +
+                        `• No valid ML model is active — this bot will place DEMO orders using rule-based MTF fallback.\n` +
+                        `• Default is Signal-Only. Real mode stays OFF.\n\n` +
+                        `Enable Experimental Demo Auto for ${bot.symbol}?`
+                    );
+                    if (!ok) return;
+                    confirmed = true;
+                  }
                   void act(
-                    () =>
-                      setBotExecutionMode(
-                        bot.symbol,
-                        bot.market_type,
-                        e.target.value as "signal_only" | "experimental_demo_auto" | "auto_demo"
-                      ),
-                    `Updated mode for ${bot.symbol}`
-                  )
-                }
+                    () => setBotExecutionMode(bot.symbol, bot.market_type, nextMode, confirmed),
+                    `Updated mode for ${bot.symbol} to ${nextMode}`
+                  );
+                }}
               >
                 <option value="signal_only">Signal-Only</option>
                 <option value="experimental_demo_auto">Experimental Demo</option>

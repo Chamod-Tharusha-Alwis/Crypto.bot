@@ -140,6 +140,7 @@ class RunAiScanRequest(BaseModel):
 
 class ExecutionModeUpdateRequest(BaseModel):
     execution_mode: str = Field(pattern="^(signal_only|experimental_demo_auto|auto_demo)$")
+    confirm_experimental: bool = False
 
 
 class RealAccountEnableRequest(BaseModel):
@@ -639,6 +640,11 @@ def build_dashboard_router(
                         and bot_validity_map.get((b.symbol, b.market_type), (False, []))[0]
                         if b.active_model_id in model_map
                         else False
+                    ),
+                    "candle_count": (
+                        sum(cnt for (_sk, mt_k), cnt in candle_count_map.items() if mt_k == MARKET_TYPE_FUTURES)
+                        if b.symbol in (ALL_MARKET_AI_SYMBOL, SCANNER_BOT_SYMBOL)
+                        else candle_count_map.get((b.symbol.upper(), b.market_type), 0)
                     ),
                     "day_start_equity": b.day_start_equity,
                     "updated_at": b.updated_at.isoformat() if b.updated_at else None,
@@ -1426,12 +1432,26 @@ def build_dashboard_router(
         except SafetyViolationError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
+        if (
+            body.execution_mode == "experimental_demo_auto"
+            and state.execution_mode != "experimental_demo_auto"
+            and not body.confirm_experimental
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Enabling Experimental Demo Auto on {state.symbol}/{state.market_type} requires "
+                    "explicit per-bot confirmation (confirm_experimental=true). "
+                    "Default mode is signal_only."
+                ),
+            )
+
         state.execution_mode = body.execution_mode
         state.updated_at = datetime.now(timezone.utc)
         db.commit()
         record_system_log(
             db,
-            "WARNING" if body.execution_mode == EXECUTION_MODE_AUTO_DEMO else "INFO",
+            "WARNING" if body.execution_mode in (EXECUTION_MODE_AUTO_DEMO, "experimental_demo_auto") else "INFO",
             "dashboard",
             f"Execution mode for {state.symbol}/{state.market_type} set to {state.execution_mode}",
         )
@@ -1454,6 +1474,40 @@ def build_dashboard_router(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Cannot start bot while kill switch is active: {state.kill_switch_reason}",
             )
+
+        # Block starting any bot with 0 candles (e.g. XAUUSD without MT5 data)!
+        if state.symbol in (ALL_MARKET_AI_SYMBOL, SCANNER_BOT_SYMBOL):
+            candle_cnt = int(
+                db.scalar(
+                    select(func.count(Candle.open_time)).where(
+                        Candle.market_type == MARKET_TYPE_FUTURES
+                    )
+                )
+                or 0
+            )
+        else:
+            candle_cnt = int(
+                db.scalar(
+                    select(func.count(Candle.open_time)).where(
+                        Candle.symbol == state.symbol,
+                        Candle.market_type == state.market_type,
+                    )
+                )
+                or 0
+            )
+        if candle_cnt <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Cannot start {state.symbol}/{state.market_type}: 0 closed candles stored. "
+                    + (
+                        "Connect MT5 Demo EA to upload XAUUSD data first."
+                        if state.market_type == MARKET_TYPE_MT5_DEMO
+                        else "Run Backfill Data first."
+                    )
+                ),
+            )
+
         state.running = True
         state.updated_at = datetime.now(timezone.utc)
         db.commit()
@@ -1462,6 +1516,7 @@ def build_dashboard_router(
             "market_type": state.market_type,
             "execution_mode": state.execution_mode,
             "running": True,
+            "candle_count": candle_cnt,
         }
 
     @router.post("/bots/{symbol}/{market_type}/stop")
