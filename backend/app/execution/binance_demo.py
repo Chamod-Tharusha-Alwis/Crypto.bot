@@ -150,11 +150,32 @@ class BinanceDemoExecutor:
         if has_open_position:
             return
 
-        # One-way position mode (hedged=False); Binance raises harmless error if already one-way.
+        # One-way position mode (hedged=False):
+        # Binance raises -4059 if already one-way, or -4067 ("Position side cannot be changed
+        # if there exists open orders") when another open order exists on the account even if
+        # the account is ALREADY in one-way mode. Verify one-way mode instead of failing!
         try:
             self.exchange.set_position_mode(False, ccxt_sym)
         except Exception as exc:
-            if "No need to change position side" not in str(exc) and "-4059" not in str(exc):
+            err_txt = str(exc)
+            if "No need to change position side" in err_txt or "-4059" in err_txt:
+                pass
+            elif "-4067" in err_txt or "Position side cannot be changed" in err_txt:
+                is_hedged = False
+                try:
+                    if hasattr(self.exchange, "fapiPrivateGetPositionSideDual"):
+                        mode_info = self.exchange.fapiPrivateGetPositionSideDual() or {}
+                        is_hedged = bool(mode_info.get("dualSidePosition", False))
+                    elif hasattr(self.exchange, "fetch_position_mode"):
+                        mode_info = self.exchange.fetch_position_mode(ccxt_sym) or {}
+                        is_hedged = bool(mode_info.get("hedged", False))
+                except Exception:
+                    is_hedged = False
+                if is_hedged:
+                    raise SafetyViolationError(
+                        "Binance Futures account is in HEDGE mode and has open orders blocking switch to one-way mode (-4067)."
+                    ) from exc
+            else:
                 raise
 
         try:

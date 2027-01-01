@@ -23,6 +23,11 @@ from app.db.models import (
     TradingSettings,
 )
 from app.safety import ACCOUNT_ENV_DEMO, ACCOUNT_ENV_REAL
+from app.scanner.all_coin import (
+    ALL_MARKET_AI_SYMBOL,
+    ALL_MARKET_AI_TIMEFRAME,
+    is_model_valid_for_active,
+)
 
 VALID_ACCOUNT_ENVS: frozenset[str] = frozenset({ACCOUNT_ENV_DEMO, ACCOUNT_ENV_REAL})
 
@@ -235,17 +240,40 @@ def get_model_performance(
     total_live_closed = 0
     total_live_pnl = 0.0
 
+    effective_statuses: list[tuple[str, bool, bool]] = []
     for mv in models_in_window:
         metrics = mv.metrics_json or {}
         base = mv.baseline_comparison_json or {}
 
+        expected_tf = (
+            ALL_MARKET_AI_TIMEFRAME
+            if (mv.symbol or "").upper().strip() == ALL_MARKET_AI_SYMBOL
+            else None
+        )
+        m_valid, m_invalid_reasons = is_model_valid_for_active(
+            metrics,
+            val_start=mv.val_start,
+            val_end=mv.val_end,
+            expected_timeframe=expected_tf,
+            model_timeframe=mv.timeframe,
+        )
+        eff_status = "invalid" if (mv.status == "active" and not m_valid) else mv.status
+        eff_approved = bool(mv.approved_for_auto and m_valid)
+        effective_statuses.append((eff_status, eff_approved, m_valid))
+
         oos_ret = _safe_float(
             metrics.get("total_return_pct", metrics.get("net_return_pct", 0.0))
         )
-        oos_sharpe = _safe_float(metrics.get("sharpe", 0.0))
+        oos_sharpe = _safe_float(
+            metrics.get("sharpe", metrics.get("annualized_sharpe", 0.0))
+        )
         oos_pf = _safe_float(metrics.get("profit_factor", 0.0))
         oos_dd = _safe_float(metrics.get("max_drawdown_pct", 0.0))
-        oos_trades = int(_safe_float(metrics.get("total_trades", metrics.get("trades", 0))))
+        oos_trades = int(
+            _safe_float(
+                metrics.get("oos_trades", metrics.get("total_trades", metrics.get("trades", 0)))
+            )
+        )
 
         bh_ret = _extract_baseline_return(base, "buy_and_hold")
         ma_ret = _extract_baseline_return(base, "ma_crossover")
@@ -254,7 +282,8 @@ def get_model_performance(
 
         oos_returns.append(oos_ret)
         oos_sharpes.append(oos_sharpe)
-        if best_oos_return is None or oos_ret > best_oos_return:
+        # Only valid (audit-clean, positive-OOS) models may claim "best_model_tag"!
+        if m_valid and (best_oos_return is None or oos_ret > best_oos_return):
             best_oos_return = oos_ret
             best_model_tag = mv.version_tag
 
@@ -276,8 +305,10 @@ def get_model_performance(
                 "market_type": mv.market_type,
                 "timeframe": mv.timeframe,
                 "version_tag": mv.version_tag,
-                "status": mv.status,
-                "approved_for_auto": bool(mv.approved_for_auto),
+                "status": eff_status,
+                "approved_for_auto": eff_approved,
+                "valid_for_active": m_valid,
+                "invalid_reasons": m_invalid_reasons,
                 "decision_reason": mv.decision_reason,
                 "created_at": _ensure_utc(mv.created_at).isoformat() if mv.created_at else None,
                 "promoted_at": _ensure_utc(mv.promoted_at).isoformat() if mv.promoted_at else None,
@@ -301,8 +332,8 @@ def get_model_performance(
             {
                 "version_tag": mv.version_tag,
                 "symbol": mv.symbol,
-                "status": mv.status,
-                "approved_for_auto": bool(mv.approved_for_auto),
+                "status": eff_status,
+                "approved_for_auto": eff_approved,
                 "created_at": _ensure_utc(mv.created_at).isoformat() if mv.created_at else None,
                 "model_return_pct": round(oos_ret, 6),
                 "buy_and_hold_pct": round(bh_ret, 6) if bh_ret is not None else 0.0,
@@ -320,15 +351,15 @@ def get_model_performance(
                     "event": "promoted",
                     "version_tag": mv.version_tag,
                     "symbol": mv.symbol,
-                    "approved_for_auto": bool(mv.approved_for_auto),
-                    "detail": mv.decision_reason or f"Promoted {mv.version_tag} ({mv.status})",
+                    "approved_for_auto": eff_approved,
+                    "detail": mv.decision_reason or f"Promoted {mv.version_tag} ({eff_status})",
                 }
             )
         elif c_at is not None and start_dt <= c_at <= end_dt:
             evt = (
                 "rolled_back"
-                if mv.status == "rolled_back"
-                else ("rejected" if mv.status == "rejected" else "evaluated")
+                if eff_status == "rolled_back"
+                else ("rejected" if eff_status in ("rejected", "invalid") else "evaluated")
             )
             timeline.append(
                 {
@@ -336,8 +367,8 @@ def get_model_performance(
                     "event": evt,
                     "version_tag": mv.version_tag,
                     "symbol": mv.symbol,
-                    "approved_for_auto": bool(mv.approved_for_auto),
-                    "detail": mv.decision_reason or f"Model {mv.version_tag} status={mv.status}",
+                    "approved_for_auto": eff_approved,
+                    "detail": mv.decision_reason or f"Model {mv.version_tag} status={eff_status}",
                 }
             )
 
@@ -356,14 +387,14 @@ def get_model_performance(
     timeline.sort(key=lambda x: x["timestamp"], reverse=True)
     oos_vs_baseline.reverse()  # chronological order for charting
 
-    active_count = sum(1 for m in models_in_window if m.status == "active")
-    approved_count = sum(1 for m in models_in_window if m.approved_for_auto)
+    active_count = sum(1 for st, _app, ok in effective_statuses if st == "active" and ok)
+    approved_count = sum(1 for _st, app, ok in effective_statuses if app and ok)
     promoted_count = sum(
         1
         for m in models_in_window
         if m.promoted_at is not None and start_dt <= _ensure_utc(m.promoted_at) <= end_dt
     )
-    rejected_count = sum(1 for m in models_in_window if m.status == "rejected")
+    rejected_count = sum(1 for st, _app, _ok in effective_statuses if st in ("rejected", "invalid"))
     rolled_back_count = max(
         sum(1 for m in models_in_window if m.status == "rolled_back"),
         len(rollback_alerts),

@@ -36,6 +36,11 @@ from app.execution.binance_demo import StopLossPlacementFailedError, _ccxt_symbo
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
 from app.risk.engine import RiskDecision
+from app.scanner.all_coin import (
+    ALL_MARKET_AI_SYMBOL,
+    ALL_MARKET_AI_TIMEFRAME,
+    is_model_valid_for_active,
+)
 from app.safety import (
     ACCOUNT_ENV_DEMO,
     ACCOUNT_ENV_REAL,
@@ -86,7 +91,6 @@ def compute_demo_track_record(session: Session, min_trades: int = 20) -> dict[st
             .where(
                 Trade.account_env == ACCOUNT_ENV_DEMO,
                 Trade.status == "closed",
-                Trade.pnl.is_not(None),
                 Trade.closed_at.is_not(None),
             )
             .order_by(Trade.opened_at.asc())
@@ -176,21 +180,44 @@ def evaluate_real_account_eligibility(
         except SafetyViolationError as exc:
             keys_reason = str(exc)
 
-    # Gate 2: Active approved model
-    approved_model = session.scalar(
-        select(ModelVersion)
-        .where(
-            ModelVersion.status == "active",
-            ModelVersion.approved_for_auto.is_(True),
+    # Gate 2: Active approved model MUST ALSO pass strict validity & integrity audit!
+    candidate_models = list(
+        session.scalars(
+            select(ModelVersion)
+            .where(
+                ModelVersion.status == "active",
+                ModelVersion.approved_for_auto.is_(True),
+            )
+            .order_by(ModelVersion.promoted_at.desc())
+        ).all()
+    )
+    approved_model: ModelVersion | None = None
+    invalid_active_notes: list[str] = []
+    for cm in candidate_models:
+        expected_tf = (
+            ALL_MARKET_AI_TIMEFRAME
+            if (cm.symbol or "").upper().strip() == ALL_MARKET_AI_SYMBOL
+            else None
         )
-        .order_by(ModelVersion.promoted_at.desc())
-    )
+        ok_m, m_reasons = is_model_valid_for_active(
+            cm.metrics_json,
+            val_start=cm.val_start,
+            val_end=cm.val_end,
+            expected_timeframe=expected_tf,
+            model_timeframe=cm.timeframe,
+        )
+        if ok_m:
+            approved_model = cm
+            break
+        invalid_active_notes.append(f"{cm.version_tag}: {'; '.join(m_reasons[:2])}")
+
     model_ok = approved_model is not None
-    model_reason = (
-        f"Approved active model: {approved_model.version_tag} ({approved_model.symbol})"
-        if approved_model
-        else "No active model with approved_for_auto=True."
-    )
+    if approved_model is not None:
+        model_reason = f"Approved valid active model: {approved_model.version_tag} ({approved_model.symbol})"
+    elif invalid_active_notes:
+        model_reason = f"No valid approved model (rejected invalid active: {'; '.join(invalid_active_notes[:2])})."
+    else:
+        model_reason = "No active model with approved_for_auto=True."
 
     # Gate 3: >= 3 months (90 days) profitable demo results after all costs
     demo_track = compute_demo_track_record(session)

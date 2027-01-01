@@ -1,12 +1,15 @@
-"""Module 8: Argon2 password hashing and JWT Bearer authentication."""
+"""Module 8: Argon2 password hashing, sliding-window login rate limiting, and JWT Bearer auth."""
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+import threading
+import time
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from pydantic import BaseModel, Field
@@ -21,6 +24,57 @@ _hasher = PasswordHasher()
 _bearer = HTTPBearer(auto_error=False)
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_HOURS = 12
+
+LOGIN_RATE_LIMIT_MAX_FAILURES = 5
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_login_failures: dict[str, deque[float]] = defaultdict(deque)
+_login_rate_lock = threading.Lock()
+
+
+def reset_login_rate_limiter() -> None:
+    """Clear in-memory failed login counters (used by tests)."""
+    with _login_rate_lock:
+        _login_failures.clear()
+
+
+def _client_rate_key(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        first_ip = fwd.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _check_login_rate_limit(key: str, now_mono: float | None = None) -> int | None:
+    """Return Retry-After seconds if key is currently rate-limited, else None."""
+    now = time.monotonic() if now_mono is None else now_mono
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    with _login_rate_lock:
+        bucket = _login_failures[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= LOGIN_RATE_LIMIT_MAX_FAILURES:
+            retry_after = max(1, int(LOGIN_RATE_LIMIT_WINDOW_SECONDS - (now - bucket[0])) + 1)
+            return retry_after
+    return None
+
+
+def _record_login_failure(key: str, now_mono: float | None = None) -> None:
+    now = time.monotonic() if now_mono is None else now_mono
+    cutoff = now - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+    with _login_rate_lock:
+        bucket = _login_failures[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        bucket.append(now)
+
+
+def _clear_login_failures(key: str) -> None:
+    with _login_rate_lock:
+        _login_failures.pop(key, None)
 
 
 class LoginRequest(BaseModel):
@@ -106,14 +160,24 @@ def build_auth_router(db_dep=get_db) -> APIRouter:
     router = APIRouter(prefix="/api/auth", tags=["auth"])
 
     @router.post("/login")
-    def login(body: LoginRequest, db: Session = Depends(db_dep)) -> dict[str, str]:
+    def login(body: LoginRequest, request: Request, db: Session = Depends(db_dep)) -> dict[str, str]:
+        rate_key = _client_rate_key(request)
+        retry_after = _check_login_rate_limit(rate_key)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many failed login attempts. Try again in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
         ensure_admin_user(db)
         user = db.scalar(select(User).where(User.username == body.username))
         if user is None or not verify_password(user.password_hash, body.password):
+            _record_login_failure(rate_key)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid username or password.",
             )
+        _clear_login_failures(rate_key)
         token = create_access_token(user.username, user.role)
         return {
             "access_token": token,

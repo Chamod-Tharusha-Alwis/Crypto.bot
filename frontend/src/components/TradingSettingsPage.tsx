@@ -91,28 +91,55 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
   // Live preview whenever draft or sample preview parameters change
   useEffect(() => {
     if (!draft) return;
+    const ctrl = new AbortController();
+    let cancelled = false;
     const handle = window.setTimeout(async () => {
       try {
-        const res = await previewTradingSettings({
-          settings: {
-            ...draft,
-            coin_whitelist: parseCoinList(whitelistText),
-            coin_blacklist: parseCoinList(blacklistText),
+        const cleanSettings: TradingSettingsData = {
+          preset_name: draft.preset_name,
+          simulated_capital_usdt: draft.simulated_capital_usdt ?? 100,
+          min_leverage: draft.min_leverage,
+          max_leverage: draft.max_leverage,
+          risk_per_trade_pct: draft.risk_per_trade_pct,
+          daily_loss_limit_pct: draft.daily_loss_limit_pct,
+          max_total_open_risk_pct: draft.max_total_open_risk_pct,
+          max_open_trades: draft.max_open_trades,
+          allowed_direction: draft.allowed_direction,
+          coin_whitelist: parseCoinList(whitelistText),
+          coin_blacklist: parseCoinList(blacklistText),
+          min_ai_confidence: draft.min_ai_confidence,
+          min_expected_net_return_pct: draft.min_expected_net_return_pct,
+          sl_atr_multiplier: draft.sl_atr_multiplier,
+          tp_rr_ratio: draft.tp_rr_ratio,
+          max_hold_bars: draft.max_hold_bars,
+        };
+        const res = await previewTradingSettings(
+          {
+            settings: cleanSettings,
+            symbol: prevSymbol.trim().toUpperCase() || "BTCUSDT",
+            side: prevSide,
+            entry_price: Number(prevPrice) || 65000,
+            atr_pct: Math.max(0.001, (Number(prevAtrPct) || 1.2) / 100),
+            account_equity: Math.max(100, Number(prevEquity) || 10000),
+            safety_filter_decision: prevSafety,
           },
-          symbol: prevSymbol.trim().toUpperCase() || "BTCUSDT",
-          side: prevSide,
-          entry_price: Number(prevPrice) || 65000,
-          atr_pct: Math.max(0.001, (Number(prevAtrPct) || 1.2) / 100),
-          account_equity: Math.max(100, Number(prevEquity) || 10000),
-          safety_filter_decision: prevSafety,
-        });
-        setPreview(res);
-        setPreviewErr(null);
+          ctrl.signal
+        );
+        if (!cancelled) {
+          setPreview(res);
+          setPreviewErr(null);
+        }
       } catch (e) {
-        setPreviewErr(e instanceof Error ? e.message : "Invalid settings draft");
+        if (!cancelled && !(e instanceof DOMException && e.name === "AbortError")) {
+          setPreviewErr(e instanceof Error ? e.message : "Invalid settings draft");
+        }
       }
     }, 180);
-    return () => window.clearTimeout(handle);
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      window.clearTimeout(handle);
+    };
   }, [draft, whitelistText, blacklistText, prevSymbol, prevSide, prevPrice, prevAtrPct, prevEquity, prevSafety]);
 
   function applyPreset(p: TradingPresetItem) {
@@ -279,8 +306,13 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
           </div>
 
           {(() => {
+            const previewMatchesDraft = Boolean(
+              preview &&
+                preview.min_leverage === draft.min_leverage &&
+                preview.max_leverage === draft.max_leverage
+            );
             const levWarnings: string[] = [];
-            if (preview?.warnings && preview.warnings.length > 0) {
+            if (previewMatchesDraft && preview?.warnings && preview.warnings.length > 0) {
               levWarnings.push(...preview.warnings);
             } else {
               if (draft.min_leverage > 5) {
@@ -298,8 +330,9 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               }
             }
             const exceedsCurrentCap = Boolean(
-              preview?.min_leverage_exceeds_safety_cap ||
-                (preview && draft.min_leverage > preview.safe_leverage)
+              previewMatchesDraft &&
+                (preview?.min_leverage_exceeds_safety_cap ||
+                  (preview && draft.min_leverage > preview.safe_leverage))
             );
             if (levWarnings.length === 0 && !exceedsCurrentCap) return null;
             return (
@@ -498,7 +531,10 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               disabled={busy}
               onClick={() => {
                 if (saved) {
-                  setDraft(saved);
+                  setPreview(null);
+                  setPreviewErr(null);
+                  setDraft({ ...saved });
+                  setPrevEquity(saved.simulated_capital_usdt ?? 100);
                   setWhitelistText(saved.coin_whitelist.join(", "));
                   setBlacklistText(saved.coin_blacklist.join(", "));
                   setNotice("Draft reset to saved values.");

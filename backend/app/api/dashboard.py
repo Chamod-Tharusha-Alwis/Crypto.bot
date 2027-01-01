@@ -232,7 +232,19 @@ def build_dashboard_router(
         for sym, mtype, lev in DEFAULT_BOTS:
             get_or_create_bot_state(db, sym, mtype, leverage=lev)
 
-        bots = list(db.scalars(select(BotState).order_by(BotState.symbol, BotState.market_type)).all())
+        core_bot_keys = {(sym, mtype) for sym, mtype, _ in DEFAULT_BOTS}
+        all_bots = list(
+            db.scalars(select(BotState).order_by(BotState.symbol, BotState.market_type)).all()
+        )
+        # Filter out transient per-coin RiskEngine rows so Tab 1 shows the 5 core bots
+        # (plus any explicitly running or kill-switched bot so no active hazard is ever hidden).
+        bots = [
+            b
+            for b in all_bots
+            if (b.symbol, b.market_type) in core_bot_keys
+            or b.running
+            or b.kill_switch_triggered
+        ]
         model_map = {m.id: m for m in db.scalars(select(ModelVersion)).all()}
 
         trade_stmt = select(Trade).order_by(Trade.opened_at.desc()).limit(100)
@@ -285,11 +297,23 @@ def build_dashboard_router(
         ).all()
         hourly_hb = next((h for h in heartbeats if h.worker_name == HOURLY_WORKER_NAME), None)
 
-        closed_trades = [t for t in trades if t.status == "closed" and t.pnl is not None]
+        closed_trades = [t for t in trades if t.status == "closed"]
         realized_pnl = sum(float(t.pnl or 0.0) for t in closed_trades)
         wins = sum(1 for t in closed_trades if (t.pnl or 0.0) > 0)
         win_rate = (wins / len(closed_trades)) if closed_trades else 0.0
         max_dd = max((float(e.drawdown_pct) for e in equity_snaps), default=0.0)
+        if closed_trades:
+            ts_row = get_or_create_trading_settings(db)
+            start_cap = float(getattr(ts_row, "simulated_capital_usdt", 100.0) or 100.0)
+            eq_val = start_cap
+            peak_val = start_cap
+            cum_pnl = 0.0
+            for tr in sorted(closed_trades, key=lambda t: t.closed_at or t.opened_at or datetime.now(timezone.utc)):
+                cum_pnl += float(tr.pnl or 0.0)
+                eq_val = start_cap + cum_pnl
+                peak_val = max(peak_val, eq_val)
+                if peak_val > 0:
+                    max_dd = max(max_dd, (peak_val - eq_val) / peak_val)
         total_fees = sum(float(t.fee or 0.0) for t in trades)
         total_funding = sum(float(t.funding_paid or 0.0) for t in trades)
 

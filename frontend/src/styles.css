@@ -25,6 +25,12 @@
   box-sizing: border-box;
 }
 
+html,
+body {
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -829,20 +835,20 @@ tr.clickable-row {
 /* Workspace Tabs */
 .tabs-bar {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   border-bottom: 1px solid var(--border);
   padding-bottom: 8px;
   margin-bottom: 14px;
-  overflow-x: auto;
 }
 
 .tab-btn {
   background: transparent;
   border: 1px solid transparent;
   color: var(--muted);
-  padding: 7px 13px;
+  padding: 6px 10px;
   border-radius: 7px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -1339,4 +1345,111 @@ tr.clickable-row {
 .bar-val {
   text-align: right;
   font-weight: 600;
+}
+
+/* Mobile & Narrow Viewport Responsiveness (prevents horizontal overflow & sticky ribbon overlap) */
+.settings-form,
+.preview-panel,
+.chart-panel,
+.workspace,
+.terminal-header,
+.demo-ribbon {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.settings-form input,
+.settings-form select,
+.preview-panel input,
+.preview-panel select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 768px) {
+  .demo-ribbon {
+    position: static;
+    top: auto;
+    padding: 6px 10px;
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .terminal-header {
+    position: static;
+    top: auto;
+    padding: 10px;
+    gap: 10px;
+  }
+
+  .brand-block {
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 8px;
+  }
+
+  .header-actions {
+    width: 100%;
+    gap: 6px;
+  }
+
+  .header-actions button,
+  .safety-badge-btn {
+    white-space: normal;
+    text-align: center;
+    font-size: 11.5px;
+    padding: 6px 8px;
+  }
+
+  .workspace {
+    padding: 10px 10px 28px;
+    gap: 10px;
+  }
+
+  .panel {
+    padding: 10px 11px;
+  }
+
+  .chart-panel {
+    padding: 10px;
+  }
+
+  .chart-toolbar,
+  .chart-symbol-group,
+  .chart-controls {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .symbol-dropdown {
+    width: min(300px, calc(100vw - 28px));
+  }
+
+  .chart-canvas {
+    height: 320px;
+  }
+
+  .bot-grid,
+  .info-grid,
+  .preview-metrics-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .tabs-bar {
+    gap: 4px;
+  }
+
+  .tab-btn {
+    padding: 5px 8px;
+    font-size: 11px;
+    white-space: normal;
+    text-align: left;
+  }
+
+  .safety-drawer {
+    margin: 0 10px 10px;
+    padding: 10px;
+  }
 }

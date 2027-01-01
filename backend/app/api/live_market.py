@@ -20,7 +20,7 @@ from app.collector.binance_public import (
 )
 from app.collector.service import load_candles_df
 from app.config import get_settings
-from app.db.models import BotState, EquitySnapshot, ScannerSignal, Trade
+from app.db.models import BotState, EquitySnapshot, ScannerSignal, Trade, TradingSettings
 from app.execution.binance_demo import (
     BinanceDemoExecutor,
     _ccxt_symbol,
@@ -188,6 +188,24 @@ def fetch_live_account_summary(
         ).all()
     )
     max_drawdown_pct = max((float(e.drawdown_pct) for e in eq_snaps), default=0.0)
+    # Match Tab 4 (performance.py) drawdown when EquitySnapshot table is empty/sparse:
+    # compute realized equity curve drawdown from closed demo trades using simulated capital base.
+    if closed_trades:
+        ts_row = session.get(TradingSettings, 1)
+        start_cap = float(ts_row.simulated_capital_usdt) if ts_row else 100.0
+        eq_val = start_cap
+        peak_val = start_cap
+        cum_pnl = 0.0
+        ordered_closed = sorted(
+            closed_trades,
+            key=lambda t: t.closed_at or t.opened_at or now,
+        )
+        for tr in ordered_closed:
+            cum_pnl += float(tr.pnl or 0.0)
+            eq_val = start_cap + cum_pnl
+            peak_val = max(peak_val, eq_val)
+            dd = ((peak_val - eq_val) / peak_val) if peak_val > 0 else 0.0
+            max_drawdown_pct = max(max_drawdown_pct, dd)
 
     degraded = False
     degraded_reasons: list[str] = []

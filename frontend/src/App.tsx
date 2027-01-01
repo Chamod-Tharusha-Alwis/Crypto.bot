@@ -13,6 +13,7 @@ import {
   fetchLivePositions,
   fetchMarketSymbols,
   fetchOverview,
+  getAuthToken,
   login,
   openTestDemoTrade,
   reconcilePositionsNow,
@@ -88,7 +89,7 @@ export function App() {
   const [profitRange, setProfitRange] = useState<"1d" | "7d" | "30d" | "90d" | "all">("30d");
   const [profitWindow, setProfitWindow] = useState<BotPerformanceResponse | null>(null);
 
-  const [authRequired, setAuthRequired] = useState(false);
+  const [authRequired, setAuthRequired] = useState(() => !getAuthToken());
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -103,6 +104,10 @@ export function App() {
   }, []);
 
   const loadAll = useCallback(async () => {
+    if (!getAuthToken()) {
+      setAuthRequired(true);
+      return;
+    }
     try {
       const [ov, acc, posRes, symRes] = await Promise.all([
         fetchOverview(),
@@ -126,19 +131,20 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (authRequired || !getAuthToken()) return;
     void loadAll();
     // Refresh overview & account every 20s when visible
     const ovTimer = window.setInterval(() => {
-      if (!document.hidden && !authRequired) void loadAll();
+      if (!document.hidden && getAuthToken()) void loadAll();
     }, 20_000);
     return () => window.clearInterval(ovTimer);
   }, [loadAll, authRequired]);
 
   // Fast 4s poll for live active positions & unrealized PnL (pauses when tab is hidden)
   useEffect(() => {
-    if (authRequired) return;
+    if (authRequired || !getAuthToken()) return;
     const posTimer = window.setInterval(async () => {
-      if (document.hidden) return;
+      if (document.hidden || !getAuthToken()) return;
       try {
         const res = await fetchLivePositions();
         setLivePositions(res.positions);
@@ -151,7 +157,7 @@ export function App() {
 
   // Date-filtered total bot profit after fees on KPI strip
   useEffect(() => {
-    if (authRequired || profitRange === "all") {
+    if (authRequired || !getAuthToken() || profitRange === "all") {
       setProfitWindow(null);
       return;
     }
@@ -579,6 +585,13 @@ export function App() {
             onClick={() => {
               setAuthToken(null);
               setAuthRequired(true);
+              setData(null);
+              setAccount(null);
+              setLivePositions([]);
+              setMarketSymbols([]);
+              setProfitWindow(null);
+              setError(null);
+              setNotice(null);
             }}
           >
             Logout
@@ -1558,7 +1571,7 @@ export function App() {
                 <tbody>
                   {(data?.models ?? []).map((m) => {
                     const ret = Number(m.metrics.total_return_pct ?? 0);
-                    const sharpe = Number(m.metrics.sharpe ?? 0);
+                    const sharpe = Number(m.metrics.sharpe ?? m.metrics.annualized_sharpe ?? 0);
                     const pf = Number(m.metrics.profit_factor ?? 0);
                     const dd = Number(m.metrics.max_drawdown_pct ?? 0);
                     const assess =
@@ -1845,7 +1858,11 @@ export function App() {
                           <td>{c.market_type}</td>
                           <td>{c.timeframe}</td>
                           <td>{c.count.toLocaleString()}</td>
-                          <td>{c.latest_close_time ? new Date(c.latest_close_time).toLocaleString() : "—"}</td>
+                          <td>
+                            {c.latest_close_time
+                              ? `${new Date(c.latest_close_time).toISOString().replace("T", " ").slice(0, 19)} UTC`
+                              : "—"}
+                          </td>
                         </tr>
                       ))}
                       {filteredCandles.length === 0 && (

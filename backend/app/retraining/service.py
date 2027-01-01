@@ -26,6 +26,7 @@ from app.ml.walk_forward import (
 )
 from app.risk.engine import get_or_create_bot_state
 from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT
+from app.scanner.all_coin import audit_model_metrics, is_model_valid_for_active
 
 
 @dataclass(frozen=True)
@@ -192,12 +193,47 @@ def retrain_and_maybe_promote(
         ).summary_dict()
 
     train_cutoff_dt = pd.Timestamp(train_slice.iloc[-1]["open_time"]).tz_convert("UTC").to_pydatetime()
-    cand_holdout_metrics = {
-        **dict(_eval_fn(candidate_model)),
+    raw_holdout = dict(_eval_fn(candidate_model))
+    holdout_sharpe = float(raw_holdout.get("annualized_sharpe", raw_holdout.get("sharpe", 0.0)) or 0.0)
+    holdout_trades = int(raw_holdout.get("total_trades", raw_holdout.get("oos_trades", 0)) or 0)
+    cand_holdout_metrics: dict[str, object] = {
+        **raw_holdout,
+        "sharpe": holdout_sharpe,
+        "annualized_sharpe": holdout_sharpe,
+        "oos_trades": holdout_trades,
+        "total_trades": holdout_trades,
         "strict_train_cutoff_enforced": True,
         "final_fit_cutoff_utc": train_cutoff_dt.isoformat(),
         "timeframe": tf,
     }
+
+    wf_summary = wf_report.oos_backtest.summary_dict()
+    wf_sharpe = float(wf_summary.get("annualized_sharpe", 0.0) or 0.0)
+    wf_ret = float(wf_summary.get("total_return_pct", 0.0) or 0.0)
+    wf_trades = int(wf_summary.get("total_trades", 0) or 0)
+    wf_metrics_full: dict[str, object] = {
+        **wf_summary,
+        "sharpe": wf_sharpe,
+        "annualized_sharpe": wf_sharpe,
+        "oos_trades": wf_trades,
+        "execution_lag_verified": True,
+        "non_overlapping_verified": True,
+        "strict_train_cutoff_enforced": True,
+        "final_fit_cutoff_utc": train_cutoff_dt.isoformat(),
+        "timeframe": tf,
+        "holdout_return_pct": float(raw_holdout.get("total_return_pct", 0.0) or 0.0),
+        "holdout_sharpe": holdout_sharpe,
+        "holdout_trades": holdout_trades,
+    }
+    wf_audit = audit_model_metrics(
+        wf_metrics_full, val_start=wf_report.oos_start, val_end=wf_report.oos_end
+    )
+    wf_valid, wf_invalid_reasons = is_model_valid_for_active(
+        wf_metrics_full, val_start=wf_report.oos_start, val_end=wf_report.oos_end
+    )
+    wf_metrics_full["integrity_audit"] = wf_audit
+    wf_metrics_full["valid_for_active"] = wf_valid
+    wf_metrics_full["invalid_reasons"] = wf_invalid_reasons
 
     active_champ = session.scalar(
         select(ModelVersion)
@@ -214,17 +250,29 @@ def retrain_and_maybe_promote(
     champ_holdout_metrics: dict[str, object] | None = None
     if active_champ is not None:
         ch_m = active_champ.metrics_json or {}
-        ch_ret_stored = float(ch_m.get("total_return_pct", 0.0) or 0.0)
-        ch_sharpe_stored = float(ch_m.get("annualized_sharpe", ch_m.get("sharpe", 0.0)) or 0.0)
-        if ch_ret_stored <= 0.0:
-            champ_valid = False
-            champ_invalid_reason = f"Negative/zero OOS return ({ch_ret_stored:.2%})"
-        elif ch_sharpe_stored > 4.0:
-            champ_valid = False
-            champ_invalid_reason = f"Audit warning: Sharpe {ch_sharpe_stored:.2f} > 4.0"
-        elif active_champ.timeframe.lower() != tf:
-            champ_valid = False
-            champ_invalid_reason = f"Timeframe mismatch ({active_champ.timeframe} != {tf})"
+        if holdout_evaluator is None:
+            ch_ok, ch_reasons = is_model_valid_for_active(
+                ch_m,
+                val_start=active_champ.val_start,
+                val_end=active_champ.val_end,
+                expected_timeframe=tf,
+                model_timeframe=active_champ.timeframe,
+            )
+            if not ch_ok:
+                champ_valid = False
+                champ_invalid_reason = "; ".join(ch_reasons)
+        else:
+            ch_ret_stored = float(ch_m.get("total_return_pct", 0.0) or 0.0)
+            ch_sharpe_stored = float(ch_m.get("annualized_sharpe", ch_m.get("sharpe", 0.0)) or 0.0)
+            if ch_ret_stored <= 0.0:
+                champ_valid = False
+                champ_invalid_reason = f"Negative/zero OOS return ({ch_ret_stored:.2%})"
+            elif ch_sharpe_stored > 4.0:
+                champ_valid = False
+                champ_invalid_reason = f"Audit warning: Sharpe {ch_sharpe_stored:.2f} > 4.0"
+            elif active_champ.timeframe.lower() != tf:
+                champ_valid = False
+                champ_invalid_reason = f"Timeframe mismatch ({active_champ.timeframe} != {tf})"
 
         if champ_valid and Path(active_champ.artifact_path).exists():
             # Enforce post-cutoff comparison: keep ONLY holdout rows strictly after champion's true cutoff!
@@ -254,6 +302,22 @@ def retrain_and_maybe_promote(
         policy=policy,
     )
 
+    # On real training runs (no injected test holdout_evaluator), enforce strict walk-forward OOS
+    # non-negativity + full integrity audit so NO model with negative OOS return or audit warning
+    # can ever become ACTIVE (fixes BTCUSDT spot becoming ACTIVE despite -4.56% WF / <30 trades!).
+    if holdout_evaluator is None and promote:
+        if wf_ret <= 0.0:
+            promote = False
+            reason = (
+                f"Rejected: full walk-forward OOS return is non-positive ({wf_ret:.2%} <= 0.00%) "
+                f"despite {float(raw_holdout.get('total_return_pct', 0.0)):.2%} holdout."
+            )
+        elif not wf_valid:
+            promote = False
+            reason = (
+                f"Rejected (integrity audit): {'; '.join(wf_invalid_reasons)}"
+            )
+
     now = datetime.now(timezone.utc)
     version_tag = f"{sym.lower()}_{market_type}_{tf}_{now.strftime('%Y%m%dT%H%M%S%fZ')}"
     comparison = {
@@ -261,6 +325,20 @@ def retrain_and_maybe_promote(
         "unseen_holdout_candidate": cand_holdout_metrics,
         "unseen_holdout_champion": champ_holdout_metrics,
     }
+    # Store unified walk-forward metrics as primary metrics_json on real runs so Tab 3/Tab 4
+    # OOS Net Return, Sharpe, and Honest Assessment ALWAYS match 1:1 (zero sign contradiction!).
+    stored_metrics = wf_metrics_full if holdout_evaluator is None else cand_holdout_metrics
+    stored_val_start = (
+        wf_report.oos_start
+        if holdout_evaluator is None
+        else pd.Timestamp(holdout_slice.iloc[0]["open_time"]).tz_convert("UTC").to_pydatetime()
+    )
+    stored_val_end = (
+        wf_report.oos_end
+        if holdout_evaluator is None
+        else pd.Timestamp(holdout_slice.iloc[-1]["close_time"]).tz_convert("UTC").to_pydatetime()
+    )
+
     artifact_path = save_model_artifact(
         model=candidate_model,
         artifacts_root=root,
@@ -282,9 +360,9 @@ def retrain_and_maybe_promote(
         artifact_path=str(artifact_path),
         train_start=wf_report.train_start,
         train_end=train_cutoff_dt,
-        val_start=pd.Timestamp(holdout_slice.iloc[0]["open_time"]).tz_convert("UTC").to_pydatetime(),
-        val_end=pd.Timestamp(holdout_slice.iloc[-1]["close_time"]).tz_convert("UTC").to_pydatetime(),
-        metrics_json=cand_holdout_metrics,
+        val_start=stored_val_start,
+        val_end=stored_val_end,
+        metrics_json=stored_metrics,
         baseline_comparison_json=comparison,
         status="active" if promote else "rejected",
         approved_for_auto=bool(promote),

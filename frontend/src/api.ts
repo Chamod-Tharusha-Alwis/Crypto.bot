@@ -552,7 +552,7 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
     headers["Authorization"] = `Bearer ${token}`;
   }
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
-  if (res.status === 401) {
+  if (res.status === 401 && path !== "/api/auth/login") {
     setAuthToken(null);
     throw new Error("AUTH_REQUIRED");
   }
@@ -873,18 +873,22 @@ export function updateTradingSettings(
   });
 }
 
-export function previewTradingSettings(params: {
-  settings: TradingSettingsData;
-  symbol: string;
-  side: "long" | "short";
-  entry_price: number;
-  atr_pct: number;
-  account_equity: number;
-  safety_filter_decision: "TRADE" | "REDUCE" | "PAUSE";
-}): Promise<TradingSettingsPreviewResult> {
+export function previewTradingSettings(
+  params: {
+    settings: TradingSettingsData;
+    symbol: string;
+    side: "long" | "short";
+    entry_price: number;
+    atr_pct: number;
+    account_equity: number;
+    safety_filter_decision: "TRADE" | "REDUCE" | "PAUSE";
+  },
+  signal?: AbortSignal
+): Promise<TradingSettingsPreviewResult> {
   return apiRequest("/api/settings/trading/preview", {
     method: "POST",
     body: JSON.stringify(params),
+    signal,
   });
 }
 

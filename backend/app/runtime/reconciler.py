@@ -175,9 +175,20 @@ def reconcile_positions_after_restart(
                 dispatch_alert(session, "WARNING", "stop_loss_reattached", msg)
             elif close_position_fn is not None:
                 # Fail-close unprotected position immediately on the exchange!
-                exit_px = close_position_fn(pos)
+                exit_px = float(close_position_fn(pos))
+                entry_px = float(tr.entry_price or 0.0)
+                qty_v = float(tr.qty or 0.0)
+                raw_pnl = (
+                    (exit_px - entry_px) * qty_v
+                    if tr.side == "long"
+                    else (entry_px - exit_px) * qty_v
+                )
+                net_pnl = raw_pnl - float(tr.fee or 0.0) - float(tr.funding_paid or 0.0)
+                notional = entry_px * qty_v
                 tr.status = "closed"
                 tr.exit_price = exit_px
+                tr.pnl = round(net_pnl, 6)
+                tr.pnl_pct = round(net_pnl / notional, 6) if notional > 0 else 0.0
                 tr.reason = "reconciled_fail_close_missing_sl"
                 tr.closed_at = now
                 report.fail_closed_positions.append(sym)
