@@ -21,6 +21,7 @@ import {
   buildIsoRangeBound,
   validateCustomRange,
 } from "./DateRangeBar";
+import { useTheme } from "../context/ThemeContext";
 
 interface PerformanceTabProps {
   bots: BotItem[];
@@ -67,33 +68,35 @@ function EquityDrawdownChart({
 }: {
   series: BotPerformanceResponse["equity_series"];
 }) {
+  const { resolved: themeMode } = useTheme();
   const elRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const el = elRef.current;
     if (!el || series.length === 0) return;
 
+    const isLight = themeMode === "light";
     const chart: IChartApi = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: "#0d131f" },
-        textColor: "#94a3b8",
+        background: { type: ColorType.Solid, color: isLight ? "#ffffff" : "#0d131f" },
+        textColor: isLight ? "#334155" : "#94a3b8",
         fontFamily: "Inter, ui-sans-serif, system-ui, sans-serif",
       },
       grid: {
-        vertLines: { color: "rgba(30, 41, 59, 0.5)" },
-        horzLines: { color: "rgba(30, 41, 59, 0.5)" },
+        vertLines: { color: isLight ? "rgba(148, 163, 184, 0.25)" : "rgba(30, 41, 59, 0.5)" },
+        horzLines: { color: isLight ? "rgba(148, 163, 184, 0.25)" : "rgba(30, 41, 59, 0.5)" },
       },
       rightPriceScale: {
-        borderColor: "#1e293b",
+        borderColor: isLight ? "#cbd5e1" : "#1e293b",
         scaleMargins: { top: 0.1, bottom: 0.3 },
       },
       timeScale: {
-        borderColor: "#1e293b",
+        borderColor: isLight ? "#cbd5e1" : "#1e293b",
         timeVisible: true,
         secondsVisible: false,
       },
       width: el.clientWidth,
-      height: 280,
+      height: 270,
     });
 
     const eqSeries = chart.addSeries(AreaSeries, {
@@ -138,7 +141,7 @@ function EquityDrawdownChart({
       ro.disconnect();
       chart.remove();
     };
-  }, [series]);
+  }, [series, themeMode]);
 
   if (series.length === 0) {
     return (

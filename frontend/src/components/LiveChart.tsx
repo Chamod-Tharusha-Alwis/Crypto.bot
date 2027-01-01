@@ -19,6 +19,7 @@ import {
   fetchLiveCandles,
   fetchLiveTicker,
 } from "../api";
+import { useTheme } from "../context/ThemeContext";
 import { mergeCandles, normalizeCandles, selectIncrementalCandles } from "./chartUtils";
 
 interface LiveChartProps {
@@ -78,6 +79,7 @@ export function LiveChart({
   marketSymbols,
   topPickSymbols,
 }: LiveChartProps) {
+  const { resolved: themeMode } = useTheme();
   const [timeframe, setTimeframe] = useState<"15m" | "30m" | "1h" | "4h">("30m");
   const [showEma, setShowEma] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
@@ -424,6 +426,25 @@ export function LiveChart({
       ema50SeriesRef.current = null;
     };
   }, []);
+
+  // 1b. Sync Dark / Light theme palette dynamically to the TradingView chart
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const isLight = themeMode === "light";
+    chart.applyOptions({
+      layout: {
+        background: { type: ColorType.Solid, color: isLight ? "#ffffff" : "#0d131f" },
+        textColor: isLight ? "#334155" : "#94a3b8",
+      },
+      grid: {
+        vertLines: { color: isLight ? "rgba(148, 163, 184, 0.28)" : "rgba(30, 41, 59, 0.55)" },
+        horzLines: { color: isLight ? "rgba(148, 163, 184, 0.28)" : "rgba(30, 41, 59, 0.55)" },
+      },
+      rightPriceScale: { borderColor: isLight ? "#cbd5e1" : "#1e293b" },
+      timeScale: { borderColor: isLight ? "#cbd5e1" : "#1e293b" },
+    });
+  }, [themeMode]);
 
   // 2. Toggle EMA overlay visibility
   useEffect(() => {

@@ -1,0 +1,236 @@
+import { useMemo } from "react";
+import {
+  type BotItem,
+  resetKillSwitch,
+  setBotExecutionMode,
+  setBotLeverage,
+  startBot,
+  stopBot,
+  triggerKillSwitch,
+} from "../api";
+import { useAppData } from "../context/AppDataContext";
+
+export function BotsPage() {
+  const { overview, loading, busy, setBusy, setError, setNotice, refreshAll } = useAppData();
+
+  const sortedBots = useMemo(() => {
+    const list = [...(overview?.bots ?? [])];
+    const order = (b: BotItem) => {
+      if (b.symbol === "ALL_MARKET_AI") return 0;
+      if (b.symbol === "BTCUSDT" && b.market_type === "usdtm_futures") return 1;
+      if (b.symbol === "BTCUSDT" && b.market_type === "spot") return 2;
+      if (b.symbol === "XAUUSD") return 3;
+      return 4;
+    };
+    return list.sort((a, b) => order(a) - order(b));
+  }, [overview?.bots]);
+
+  const diagByKey = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const pb of overview?.why_no_trades?.per_bot ?? []) {
+      map.set(`${pb.symbol}:${pb.market_type}`, pb.reasons ?? []);
+    }
+    return map;
+  }, [overview?.why_no_trades?.per_bot]);
+
+  const maxLev = overview?.futures_max_leverage ?? 20;
+
+  async function act(fn: () => Promise<unknown>, okMsg: string) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await fn();
+      setNotice(okMsg);
+      await refreshAll(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Bot command failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (loading && !overview) {
+    return <div className="state-box">Loading bots...</div>;
+  }
+
+  return (
+    <section className="bot-grid" aria-label="Configured Trading Bots">
+      {sortedBots.map((bot) => {
+        const isSpot = bot.market_type === "spot";
+        const isPrimary = bot.symbol === "ALL_MARKET_AI";
+        const levVal = !isSpot && bot.leverage_mode === "auto" ? "auto" : String(bot.leverage);
+        const reasons = diagByKey.get(`${bot.symbol}:${bot.market_type}`) ?? [];
+
+        return (
+          <article
+            key={`${bot.symbol}:${bot.market_type}`}
+            className={`bot-card ${isPrimary ? "primary-bot" : ""}`}
+          >
+            <div className="bot-card-top">
+              <div>
+                <h2 className="panel-title">
+                  {isPrimary ? "ALL_MARKET_AI" : bot.symbol}
+                </h2>
+                <div className="muted">
+                  {bot.market_type} · {bot.margin_mode} · {bot.expected_timeframe || "1h"}
+                </div>
+              </div>
+              <span
+                className={`pill ${
+                  bot.kill_switch_triggered ? "danger" : bot.running ? "ok" : "idle"
+                }`}
+              >
+                {bot.kill_switch_triggered ? "KILL SWITCH" : bot.running ? "RUNNING" : "STOPPED"}
+              </span>
+            </div>
+
+            <div className="bot-meta">
+              <div>
+                Model:{" "}
+                {bot.active_model_valid && bot.active_model_tag ? (
+                  <>
+                    <strong>{bot.active_model_tag}</strong>{" "}
+                    <span className={`pill ${bot.active_model_approved ? "ok" : "warn"}`}>
+                      {bot.active_model_approved ? "APPROVED" : "UNAPPROVED"}
+                    </span>
+                  </>
+                ) : (
+                  <span
+                    className="pill warn"
+                    title={(bot.active_model_invalid_reasons ?? ["No valid model"]).join(" | ")}
+                  >
+                    {bot.active_model_display || "No valid model"}
+                  </span>
+                )}
+              </div>
+              <div>
+                Leverage:{" "}
+                <strong>
+                  {isSpot
+                    ? "1x Cash"
+                    : bot.leverage_mode === "auto"
+                    ? `Auto (1x–${maxLev}x)`
+                    : `Cap ${bot.leverage}x`}
+                </strong>
+              </div>
+              {reasons.length > 0 && (
+                <div className="muted" title={reasons.join(" | ")}>
+                  {reasons[0]}
+                </div>
+              )}
+              {bot.kill_switch_reason && (
+                <div className="neg">Kill reason: {bot.kill_switch_reason}</div>
+              )}
+            </div>
+
+            <div className="bot-controls-row">
+              <button
+                type="button"
+                className="btn-emerald btn-sm"
+                disabled={busy || bot.running || bot.kill_switch_triggered}
+                onClick={() => void act(() => startBot(bot.symbol, bot.market_type), `Started ${bot.symbol}`)}
+              >
+                Start
+              </button>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={busy || !bot.running}
+                onClick={() => void act(() => stopBot(bot.symbol, bot.market_type), `Stopped ${bot.symbol}`)}
+              >
+                Stop
+              </button>
+
+              <select
+                aria-label={`Execution mode for ${bot.symbol}`}
+                value={bot.execution_mode}
+                disabled={busy}
+                onChange={(e) =>
+                  void act(
+                    () =>
+                      setBotExecutionMode(
+                        bot.symbol,
+                        bot.market_type,
+                        e.target.value as "signal_only" | "experimental_demo_auto" | "auto_demo"
+                      ),
+                    `Updated mode for ${bot.symbol}`
+                  )
+                }
+              >
+                <option value="signal_only">Signal-Only</option>
+                <option value="experimental_demo_auto">Experimental Demo</option>
+                <option value="auto_demo" disabled={!bot.active_model_approved}>
+                  Auto-Demo {!bot.active_model_approved ? "(Locked)" : ""}
+                </option>
+              </select>
+
+              {!isSpot && (
+                <select
+                  aria-label={`Leverage mode for ${bot.symbol}`}
+                  value={levVal}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    if (v === "auto") {
+                      void act(
+                        () => setBotLeverage(bot.symbol, bot.market_type, bot.leverage, "auto"),
+                        `Set Auto leverage on ${bot.symbol}`
+                      );
+                    } else {
+                      void act(
+                        () => setBotLeverage(bot.symbol, bot.market_type, Number(v), "manual"),
+                        `Set ${v}x cap on ${bot.symbol}`
+                      );
+                    }
+                  }}
+                >
+                  <option value="auto">Auto (1x–{maxLev}x)</option>
+                  {[1, 2, 3, 5, 10, 15, 20].filter((n) => n <= maxLev).map((n) => (
+                    <option key={n} value={String(n)}>
+                      Cap {n}x
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              {bot.kill_switch_triggered ? (
+                <button
+                  type="button"
+                  className="btn-warn btn-sm"
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm(`Reset Kill Switch on ${bot.symbol}/${bot.market_type}?`)) {
+                      void act(
+                        () => resetKillSwitch(bot.symbol, bot.market_type),
+                        `Reset Kill Switch on ${bot.symbol}`
+                      );
+                    }
+                  }}
+                >
+                  Reset Kill Switch
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-danger btn-sm"
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm(`Trigger Kill Switch on ${bot.symbol}/${bot.market_type}?`)) {
+                      void act(
+                        () => triggerKillSwitch(bot.symbol, bot.market_type, "manual_bot_kill"),
+                        `Triggered Kill Switch on ${bot.symbol}`
+                      );
+                    }
+                  }}
+                >
+                  Kill Switch
+                </button>
+              )}
+            </div>
+          </article>
+        );
+      })}
+    </section>
+  );
+}

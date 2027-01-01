@@ -572,6 +572,15 @@ export async function login(username: string, password: string): Promise<string>
   return data.access_token;
 }
 
+export async function logoutSession(): Promise<void> {
+  if (!getAuthToken()) return;
+  try {
+    await apiRequest("/api/auth/logout", { method: "POST" });
+  } finally {
+    setAuthToken(null);
+  }
+}
+
 export function fetchOverview(marketType?: string): Promise<DashboardOverview> {
   const q = marketType && marketType !== "all" ? `?market_type=${encodeURIComponent(marketType)}` : "";
   return apiRequest<DashboardOverview>(`/api/dashboard/overview${q}`);
