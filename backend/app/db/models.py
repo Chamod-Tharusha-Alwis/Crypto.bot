@@ -555,3 +555,54 @@ class RealAccountState(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+
+
+class SignalProvider(Base):
+    """External signal provider scorecard (paper-tracked; 100+ net-positive signals required for auto)."""
+
+    __tablename__ = "signal_providers"
+    __table_args__ = (
+        CheckConstraint(
+            "(auto_trade_enabled = false) OR (closed_signals >= 100 AND net_pnl_after_fees > 0.0)",
+            name="ck_signal_provider_auto_gate",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    channel_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    total_signals: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    closed_signals: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    wins: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    net_pnl_after_fees: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    auto_trade_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class ExternalSignal(Base):
+    """Parsed, safety-checked, strategy-scored, and paper-tracked external trading signal."""
+
+    __tablename__ = "external_signals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("signal_providers.id", ondelete="CASCADE"), nullable=False
+    )
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    direction: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    targets_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    leverage: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="accepted_paper")
+    reject_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    strategy_agreement: Mapped[str] = mapped_column(String(16), nullable=False, default="neutral")
+    strategy_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    paper_exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    paper_net_pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

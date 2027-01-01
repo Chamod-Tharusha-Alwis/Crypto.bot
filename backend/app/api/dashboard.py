@@ -112,6 +112,21 @@ class LeverageUpdateRequest(BaseModel):
     leverage_mode: str | None = Field(default=None, pattern="^(auto|manual)$")
 
 
+class ParseSignalRequest(BaseModel):
+    raw_text: str = Field(min_length=3, max_length=4000)
+    source: str = Field(default="manual_paste", max_length=120)
+    reference_price: float | None = Field(default=None, gt=0)
+    is_liquid_coin: bool = True
+
+
+class ClosePaperSignalRequest(BaseModel):
+    exit_price: float = Field(gt=0)
+
+
+class ProviderAutoTradeRequest(BaseModel):
+    enabled: bool
+
+
 class ManualCloseRequest(BaseModel):
     reason: str = Field(default="manual_dashboard_emergency_close", min_length=1, max_length=256)
 
@@ -1630,5 +1645,123 @@ def build_dashboard_router(
         report["timeframe"] = timeframe
         report["data_source"] = data_source
         return report
+
+    def _serialize_signal(s: Any, provider_name: str) -> dict[str, object]:
+        return {
+            "id": s.id,
+            "provider_id": s.provider_id,
+            "provider_name": provider_name,
+            "symbol": s.symbol,
+            "direction": s.direction,
+            "entry_price": s.entry_price,
+            "stop_loss": s.stop_loss,
+            "targets": list(s.targets_json or []),
+            "leverage": s.leverage,
+            "status": s.status,
+            "reject_reason": s.reject_reason,
+            "strategy_agreement": s.strategy_agreement,
+            "strategy_reason": s.strategy_reason,
+            "paper_exit_price": s.paper_exit_price,
+            "paper_net_pnl_pct": s.paper_net_pnl_pct,
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+            "closed_at": s.closed_at.isoformat() if s.closed_at else None,
+        }
+
+    @router.post("/signals/parse-and-track")
+    def api_parse_and_track_signal(
+        body: ParseSignalRequest, db: Session = Depends(db_dep)
+    ) -> dict[str, object]:
+        from app.db.models import SignalProvider
+        from app.signals.service import ingest_and_paper_track_signal
+
+        sig = ingest_and_paper_track_signal(
+            db,
+            raw_text=body.raw_text,
+            source=body.source,
+            reference_price=body.reference_price,
+            is_liquid_coin=body.is_liquid_coin,
+        )
+        prov = db.get(SignalProvider, sig.provider_id)
+        return _serialize_signal(sig, prov.name if prov else body.source)
+
+    @router.get("/signals")
+    def api_list_signals(
+        limit: int = Query(default=100, ge=1, le=500), db: Session = Depends(db_dep)
+    ) -> dict[str, object]:
+        from app.db.models import ExternalSignal, SignalProvider
+
+        rows = db.scalars(
+            select(ExternalSignal).order_by(ExternalSignal.created_at.desc()).limit(limit)
+        ).all()
+        provs = {p.id: p.name for p in db.scalars(select(SignalProvider)).all()}
+        return {
+            "count": len(rows),
+            "signals": [_serialize_signal(r, provs.get(r.provider_id, "unknown")) for r in rows],
+        }
+
+    @router.get("/signals/providers")
+    def api_list_signal_providers(db: Session = Depends(db_dep)) -> dict[str, object]:
+        from app.db.models import SignalProvider
+        from app.signals.service import MIN_PROVIDER_TRACKED_SIGNALS_FOR_AUTO
+
+        provs = db.scalars(
+            select(SignalProvider).order_by(SignalProvider.net_pnl_after_fees.desc())
+        ).all()
+        return {
+            "min_signals_required_for_auto": MIN_PROVIDER_TRACKED_SIGNALS_FOR_AUTO,
+            "providers": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "channel_id": p.channel_id,
+                    "total_signals": p.total_signals,
+                    "closed_signals": p.closed_signals,
+                    "wins": p.wins,
+                    "win_rate": round(p.wins / p.closed_signals, 4) if p.closed_signals > 0 else 0.0,
+                    "net_pnl_after_fees": round(float(p.net_pnl_after_fees or 0.0), 6),
+                    "auto_trade_eligible": bool(
+                        p.closed_signals >= MIN_PROVIDER_TRACKED_SIGNALS_FOR_AUTO
+                        and float(p.net_pnl_after_fees or 0.0) > 0.0
+                    ),
+                    "auto_trade_enabled": bool(p.auto_trade_enabled),
+                    "updated_at": p.updated_at.isoformat() if p.updated_at else None,
+                }
+                for p in provs
+            ],
+        }
+
+    @router.post("/signals/{signal_id}/close-paper")
+    def api_close_paper_signal(
+        signal_id: int, body: ClosePaperSignalRequest, db: Session = Depends(db_dep)
+    ) -> dict[str, object]:
+        from app.db.models import SignalProvider
+        from app.signals.service import close_paper_signal
+
+        try:
+            sig = close_paper_signal(db, signal_id, exit_price=body.exit_price)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        prov = db.get(SignalProvider, sig.provider_id)
+        return _serialize_signal(sig, prov.name if prov else "unknown")
+
+    @router.post("/signals/providers/{provider_id}/auto-trade")
+    def api_toggle_provider_auto_trade(
+        provider_id: int, body: ProviderAutoTradeRequest, db: Session = Depends(db_dep)
+    ) -> dict[str, object]:
+        from app.signals.service import set_provider_auto_trade
+
+        try:
+            prov = set_provider_auto_trade(db, provider_id, enabled=body.enabled)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except SafetyViolationError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        return {
+            "id": prov.id,
+            "name": prov.name,
+            "closed_signals": prov.closed_signals,
+            "net_pnl_after_fees": prov.net_pnl_after_fees,
+            "auto_trade_enabled": prov.auto_trade_enabled,
+        }
 
     return router

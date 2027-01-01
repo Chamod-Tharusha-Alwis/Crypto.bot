@@ -1184,3 +1184,78 @@ export function runStrategyLabEval(
   });
   return apiRequest(`/api/strategies/evaluate?${qs.toString()}`, { method: "POST" });
 }
+
+export interface ExternalSignalItem {
+  id: number;
+  provider_id: number;
+  provider_name: string;
+  symbol: string | null;
+  direction: string | null;
+  entry_price: number | null;
+  stop_loss: number | null;
+  targets: number[];
+  leverage: number | null;
+  status: string;
+  reject_reason: string | null;
+  strategy_agreement: "agree" | "disagree" | "neutral";
+  strategy_reason: string | null;
+  paper_exit_price: number | null;
+  paper_net_pnl_pct: number | null;
+  created_at: string | null;
+  closed_at: string | null;
+}
+
+export interface SignalProviderItem {
+  id: number;
+  name: string;
+  channel_id: string | null;
+  total_signals: number;
+  closed_signals: number;
+  wins: number;
+  win_rate: number;
+  net_pnl_after_fees: number;
+  auto_trade_eligible: boolean;
+  auto_trade_enabled: boolean;
+  updated_at: string | null;
+}
+
+export function parseAndTrackSignal(payload: {
+  raw_text: string;
+  source: string;
+}): Promise<ExternalSignalItem> {
+  return apiRequest("/api/signals/parse-and-track", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchExternalSignals(): Promise<{ count: number; signals: ExternalSignalItem[] }> {
+  return apiRequest("/api/signals");
+}
+
+export function fetchSignalProviders(): Promise<{
+  min_signals_required_for_auto: number;
+  providers: SignalProviderItem[];
+}> {
+  return apiRequest("/api/signals/providers");
+}
+
+export function closePaperSignalApi(
+  signalId: number,
+  exitPrice: number
+): Promise<ExternalSignalItem> {
+  return apiRequest(`/api/signals/${signalId}/close-paper`, {
+    method: "POST",
+    body: JSON.stringify({ exit_price: exitPrice }),
+  });
+}
+
+export function toggleProviderAutoTrade(
+  providerId: number,
+  enabled: boolean
+): Promise<{ id: number; name: string; auto_trade_enabled: boolean }> {
+  return apiRequest(`/api/signals/providers/${providerId}/auto-trade`, {
+    method: "POST",
+    body: JSON.stringify({ enabled }),
+  });
+}
