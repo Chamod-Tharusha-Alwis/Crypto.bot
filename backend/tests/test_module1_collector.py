@@ -243,6 +243,7 @@ def test_mql5_ea_bridge_enforces_token_demo_mode_and_closed_candles(
         get_settings.cache_clear()
 
 
+@pytest.mark.live_binance
 def test_live_binance_demo_public_fetch_into_postgres(migrated_db) -> None:
     """Real network verification against demo-fapi.binance.com and demo-api.binance.com."""
     fut_candles = fetch_binance_klines("BTCUSDT", MARKET_TYPE_FUTURES, "1h", limit=10)

@@ -220,6 +220,7 @@ def test_supervisor_hourly_cycle_enforces_signal_only_approval_pause_and_idempot
         assert hb is not None and hb.cycle_count >= 5
 
 
+@pytest.mark.live_binance
 def test_backfill_and_train_now_endpoints_and_startup_reconcile(
     migrated_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

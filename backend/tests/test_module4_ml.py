@@ -131,6 +131,7 @@ def test_walk_forward_baseline_comparison_and_artifact_separation(tmp_path: Path
     assert sig_s in (0, 1) and 0.0 <= prob_s <= 1.0
 
 
+@pytest.mark.live_binance
 def test_real_binance_demo_walk_forward_honest_report() -> None:
     """Real Binance Demo BTCUSDT perpetual 1h history walk-forward evaluation (honest report)."""
     raw_candles = fetch_binance_klines("BTCUSDT", MARKET_TYPE_FUTURES, "1h", limit=500)

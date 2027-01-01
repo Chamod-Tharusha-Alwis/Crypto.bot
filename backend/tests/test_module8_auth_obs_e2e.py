@@ -156,6 +156,7 @@ class _DemoMockExchange:
         return {"id": "demo-mkt-1001", "average": self.fill_price, "filled": amount}
 
 
+@pytest.mark.live_binance
 def test_end_to_end_demo_pipeline_on_postgres(
     migrated_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

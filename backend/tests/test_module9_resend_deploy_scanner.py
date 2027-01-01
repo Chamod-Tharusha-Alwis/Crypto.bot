@@ -410,6 +410,7 @@ def test_portfolio_walk_forward_backtest_and_signal_only_persistence(migrated_db
         assert all(r.action_taken != "ready_for_auto_demo" for r in rows)
 
 
+@pytest.mark.live_binance
 def test_real_live_binance_demo_multi_coin_universe_and_portfolio_backtest() -> None:
     """Real live demo-fapi.binance.com check: Top 30 universe filter + multi-coin OOS portfolio backtest."""
     universe = fetch_top_usdtm_perpetuals(top_n=30, min_listing_age_days=90, max_spread_bps=10.0)

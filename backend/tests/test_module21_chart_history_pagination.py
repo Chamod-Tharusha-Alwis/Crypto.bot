@@ -127,6 +127,7 @@ def test_chart_history_1000_bars_and_endtime_pagination_exhaustion_mock(migrated
         assert sorted(merged.keys()) == list(merged.keys()) or len(set(merged.keys())) == 1350
 
 
+@pytest.mark.live_binance
 @pytest.mark.parametrize("symbol", ["BTCUSDT", "APTUSDT"])
 @pytest.mark.parametrize("timeframe", ["15m", "30m", "1h", "4h"])
 def test_live_binance_demo_all_4_timeframes_1000_bars_and_pagination(

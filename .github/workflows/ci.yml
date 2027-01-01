@@ -58,6 +58,8 @@ jobs:
           ADMIN_PASSWORD: ci_admin_password_123
           MT5_BRIDGE_TOKEN: ci_mt5_bridge_token_123
           DISABLE_STARTUP_RECONCILE: "1"
+          # GitHub-hosted runners are in a Binance-restricted region (HTTP 451); live network tests run locally/on server.
+          SKIP_LIVE_BINANCE: "1"
         run: |
           alembic upgrade head
           pytest -q
@@ -72,8 +74,9 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Install & Build
+      - name: Install, Test & Build
         working-directory: frontend
         run: |
           npm install
+          npm test
           npm run build

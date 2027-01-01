@@ -103,6 +103,7 @@ def test_open_test_demo_trade_1x_isolated_sl_tp_and_fail_close(migrated_db) -> N
         assert len(session.scalars(select(Trade).where(Trade.status == "open")).all()) == 0
 
 
+@pytest.mark.live_binance
 def test_test_demo_trade_endpoint_auth_kill_switch_active_trades_and_close(
     migrated_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:

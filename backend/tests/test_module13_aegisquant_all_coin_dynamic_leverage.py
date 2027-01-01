@@ -357,6 +357,7 @@ def test_all_coin_screener_universal_model_and_daily_report_leverage(
         assert "Auto 3x (ATR 2.9%)" in txt
 
 
+@pytest.mark.live_binance
 def test_live_account_summary_candles_positions_and_manual_close_endpoints(
     migrated_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:

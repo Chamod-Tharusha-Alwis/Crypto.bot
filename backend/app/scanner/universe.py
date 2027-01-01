@@ -41,6 +41,9 @@ def filter_universe_records(
     now_utc: datetime | None = None,
 ) -> list[UniverseCoin]:
     """Filter Binance USDT-M perpetual metadata to top N liquid, mature, tight-spread symbols."""
+    for name, payload in (("exchange_symbols", exchange_symbols), ("tickers_24h", tickers_24h), ("book_tickers", book_tickers)):
+        if not isinstance(payload, list):
+            raise ValueError(f"Binance {name} expected a list, got {type(payload).__name__} (error/geo-block response?)")
     now = now_utc or datetime.now(timezone.utc)
     min_onboard_cutoff = now - timedelta(days=min_listing_age_days)
 

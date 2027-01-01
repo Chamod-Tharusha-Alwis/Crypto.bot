@@ -16,6 +16,22 @@ from app.runtime.preflight import set_last_preflight_report
 from app.runtime.sl_watchdog import set_last_sl_watchdog_report
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "live_binance: calls real demo-fapi.binance.com (geo-blocked with HTTP 451 on US CI runners)"
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    # ponytail: env flag, not auto-detect. Set SKIP_LIVE_BINANCE=1 only where Binance is unreachable (GitHub CI).
+    if os.environ.get("SKIP_LIVE_BINANCE") != "1":
+        return
+    skip = pytest.mark.skip(reason="SKIP_LIVE_BINANCE=1: Binance blocks this runner region (HTTP 451)")
+    for item in items:
+        if "live_binance" in item.keywords:
+            item.add_marker(skip)
+
+
 @pytest.fixture()
 def migrated_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Prevent FastAPI lifespan startup_reconcile from touching or importing live Binance Demo positions during isolated DB tests!
