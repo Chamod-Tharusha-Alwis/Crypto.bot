@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import hmac
 from datetime import datetime, timezone
+import threading
+import time
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -48,19 +51,47 @@ class EACommandResultPayload(BaseModel):
     error_message: str | None = None
 
 
-def verify_ea_bridge_token(x_mt5_bridge_token: str | None = Header(default=None)) -> None:
-    """Authenticate local MQL5 EA requests using constant-time comparison; never log tokens."""
+_ea_failures: dict[str, deque[float]] = defaultdict(deque)
+_ea_rate_lock = threading.Lock()
+_EA_MAX_FAILURES = 5
+_EA_WINDOW_SECONDS = 60.0
+
+
+def reset_ea_bridge_rate_limiter() -> None:
+    with _ea_rate_lock:
+        _ea_failures.clear()
+
+
+def verify_ea_bridge_token(
+    request: Request,
+    x_mt5_bridge_token: str | None = Header(default=None),
+) -> None:
+    """Authenticate local MQL5 EA requests using constant-time comparison + brute-force throttling."""
+    peer = request.client.host if (request.client and request.client.host) else "unknown"
+    now_m = time.monotonic()
+    cutoff = now_m - _EA_WINDOW_SECONDS
+    with _ea_rate_lock:
+        bucket = _ea_failures[peer]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= _EA_MAX_FAILURES:
+            retry_after = max(1, int(_EA_WINDOW_SECONDS - (now_m - bucket[0])) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many invalid MT5 EA bridge auth attempts. Retry in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     expected = get_settings().mt5_ea_bridge_token
-    if not expected or not x_mt5_bridge_token:
+    if not expected or not x_mt5_bridge_token or not hmac.compare_digest(x_mt5_bridge_token, expected):
+        with _ea_rate_lock:
+            _ea_failures[peer].append(now_m)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or unconfigured MT5 EA bridge token.",
+            detail="Invalid or missing MT5 EA bridge token.",
         )
-    if not hmac.compare_digest(x_mt5_bridge_token, expected):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid MT5 EA bridge token.",
-        )
+    with _ea_rate_lock:
+        _ea_failures.pop(peer, None)
 
 
 @router.post("/candles")

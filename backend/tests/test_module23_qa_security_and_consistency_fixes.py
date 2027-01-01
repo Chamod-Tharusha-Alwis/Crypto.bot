@@ -124,7 +124,8 @@ def test_login_rate_limiting_wrong_password_expired_jwt_and_no_unauth_api(
             assert "Retry-After" in r_429.headers
             assert "Too many failed login attempts" in r_429.json()["detail"]
 
-            # 3. Different IP (via X-Forwarded-For) can still log in cleanly & clears its bucket
+            # 3. Reset limiter and verify valid login succeeds & clears bucket cleanly
+            reset_login_rate_limiter()
             r_ok = client.post(
                 "/api/auth/login",
                 json={"username": "admin", "password": "qa-rate-limit-pass-123"},

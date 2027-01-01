@@ -245,7 +245,17 @@ def build_dashboard_router(
             or b.running
             or b.kill_switch_triggered
         ]
-        model_map = {m.id: m for m in db.scalars(select(ModelVersion)).all()}
+        active_model_ids = {b.active_model_id for b in bots if b.active_model_id is not None}
+        model_map = (
+            {
+                m.id: m
+                for m in db.scalars(
+                    select(ModelVersion).where(ModelVersion.id.in_(active_model_ids))
+                ).all()
+            }
+            if active_model_ids
+            else {}
+        )
 
         trade_stmt = select(Trade).order_by(Trade.opened_at.desc()).limit(100)
         eq_stmt = select(EquitySnapshot).order_by(EquitySnapshot.timestamp.asc()).limit(500)
