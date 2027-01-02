@@ -15,11 +15,12 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db.models import BotState, Trade, TradingSettings
+from app.db.models import BotState, EquitySnapshot, Trade, TradingSettings
 from app.risk.trading_settings import check_symbol_and_direction_allowed, serialize_trading_settings
 from app.safety import (
     ACCOUNT_ENV_DEMO,
     AGGRESSIVE_DEMO_MAX_DAILY_LOSS_PCT,
+    AGGRESSIVE_DEMO_MAX_DRAWDOWN_PCT,
     AGGRESSIVE_DEMO_MAX_LEVERAGE,
     AGGRESSIVE_DEMO_MAX_LOSS_PER_TRADE_PCT,
     AGGRESSIVE_DEMO_MAX_OPEN_TRADES,
@@ -27,6 +28,7 @@ from app.safety import (
     FUTURES_MAX_LEVERAGE,
     MARKET_TYPE_SPOT,
     MAX_DAILY_LOSS_PCT,
+    MAX_DRAWDOWN_LIMIT_PCT,
     MAX_OPEN_TRADES,
     MAX_RISK_PER_TRADE_PCT,
     MAX_TOTAL_MARGIN_FRACTION,
@@ -464,6 +466,46 @@ class RiskEngine:
                 kill_switch_tripped=True,
                 model_version_id=intent.model_version_id,
             )
+
+        # 3b. Hard Peak-to-Trough Max Drawdown Lock (cannot be overridden by model or strategy!)
+        eff_max_dd_pct = AGGRESSIVE_DEMO_MAX_DRAWDOWN_PCT if is_aggressive_demo else MAX_DRAWDOWN_LIMIT_PCT
+        peak_row = session.scalar(
+            select(EquitySnapshot)
+            .where(
+                EquitySnapshot.account_env == ACCOUNT_ENV_DEMO,
+                EquitySnapshot.market_type == state.market_type,
+            )
+            .order_by(EquitySnapshot.peak_equity.desc())
+            .limit(1)
+        )
+        peak_eq = max(float(peak_row.peak_equity) if peak_row is not None else 0.0, float(day_ref))
+        if peak_eq > 0:
+            curr_dd = (peak_eq - account.equity) / peak_eq
+            if curr_dd >= eff_max_dd_pct:
+                dd_reason = (
+                    f"max_drawdown_limit_breached: drawdown={curr_dd:.4%} "
+                    f">= {eff_max_dd_pct:.2%} (peak=${peak_eq:,.2f}, equity=${account.equity:,.2f})"
+                )
+                trigger_kill_switch(session, sym, state.market_type, dd_reason)
+                from app.observability.alerts import dispatch_alert
+
+                dispatch_alert(
+                    session,
+                    "CRITICAL",
+                    "max_drawdown_limit",
+                    f"{sym}/{state.market_type} {dd_reason}",
+                )
+                return RiskDecision(
+                    approved=False,
+                    reason=dd_reason,
+                    symbol=sym,
+                    market_type=state.market_type,
+                    side=side,
+                    leverage=state.leverage,
+                    margin_mode=state.margin_mode,
+                    kill_switch_tripped=True,
+                    model_version_id=intent.model_version_id,
+                )
 
         # 4. One-way mode: prevent duplicate pyramiding in same direction.
         if account.has_open_position and account.open_position_side == side:

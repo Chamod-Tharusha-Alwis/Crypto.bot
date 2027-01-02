@@ -129,18 +129,9 @@ def verify_and_protect_open_positions(
     for sym, pos in sorted(pos_map.items()):
         ord_info = ord_map.get(sym, {})
         has_sl = bool(ord_info.get("sl_verified_on_exchange")) and int(ord_info.get("sl_order_count", 0)) >= 1
+        has_tp = bool(ord_info.get("tp_verified_on_exchange")) and int(ord_info.get("tp_order_count", 0)) >= 1
         tr = db_open_map.get(sym)
 
-        if has_sl:
-            protected.append(sym)
-            if tr is not None:
-                if ord_info.get("stop_order_id"):
-                    tr.stop_order_id = str(ord_info["stop_order_id"])
-                if ord_info.get("stop_loss"):
-                    tr.stop_loss = float(ord_info["stop_loss"])
-            continue
-
-        # GENUINELY MISSING EXCHANGE STOP-LOSS (checked both standard & Algo orders!)
         side = str(pos["side"]).lower()
         qty = float(pos["qty"])
         entry = float(pos["entry_price"])
@@ -149,104 +140,212 @@ def verify_and_protect_open_positions(
         ccxt_sym = _ccxt_symbol(sym, MARKET_TYPE_FUTURES)
         close_side = "sell" if side == "long" else "buy"
 
-        # Pick planned SL from DB if valid on protective side of entry, else 2% fallback
-        target_sl = 0.0
-        if tr is not None and tr.stop_loss and tr.stop_loss > 0:
-            if (side == "long" and tr.stop_loss < entry) or (side == "short" and tr.stop_loss > entry):
-                target_sl = float(tr.stop_loss)
-        if target_sl <= 0:
-            target_sl = entry * (1.0 - fallback_sl_pct) if side == "long" else entry * (1.0 + fallback_sl_pct)
-        target_sl = executor._round_price(ccxt_sym, target_sl)
+        # Sync existing SL/TP order IDs into DB first
+        if tr is not None:
+            if has_sl:
+                if ord_info.get("stop_order_id"):
+                    tr.stop_order_id = str(ord_info["stop_order_id"])
+                if ord_info.get("stop_loss"):
+                    tr.stop_loss = float(ord_info["stop_loss"])
+            if has_tp:
+                if ord_info.get("tp_order_id"):
+                    tr.tp_order_id = str(ord_info["tp_order_id"])
+                if ord_info.get("take_profit"):
+                    tr.take_profit = float(ord_info["take_profit"])
 
-        price_already_passed = (side == "long" and mark <= target_sl) or (
-            side == "short" and mark >= target_sl
-        )
-
-        # Case A: Price already passed SL -> DO NOT try to restore SL (would fail -2021); close reduce-only NOW!
-        if price_already_passed:
-            closed_ok, close_err, exit_px = _close_position_reduce_only_now(
-                ex, ccxt_sym, close_side, qty, fallback_px=mark
-            )
-            if closed_ok:
-                closed_reduce_only.append(sym)
-                _mark_db_trade_closed(
-                    session, tr, exit_px, now, reason="sl_watchdog_price_past_sl_close"
-                )
-                msg = (
-                    f"CRITICAL SL WATCHDOG: {sym} ({side}) had NO stop-loss and mark (${mark:.6f}) "
-                    f"already passed SL (${target_sl:.6f}). Closed reduce-only @ ${exit_px:.6f}."
-                )
-                record_system_log(session, "CRITICAL", "sl_watchdog", msg)
-                dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
-            else:
-                reason = f"Missing SL, mark passed SL (${target_sl:.6f}), AND reduce-only close failed: {close_err}"
-                unprotected.append({"symbol": sym, "side": side, "reason": reason})
-                msg = f"CRITICAL UNPROTECTED POSITION {sym}: {reason}"
-                record_system_log(session, "CRITICAL", "sl_watchdog", msg)
-                dispatch_alert(session, "CRITICAL", "unprotected_position", msg)
-            continue
-
-        # Case B: Price has NOT passed SL -> attempt to restore SL ONCE!
-        restore_ok = False
-        restore_err = ""
-        restored_oid = ""
-        try:
-            assert_stop_before_liquidation(
-                side,
-                entry,
-                target_sl,
-                lev,
-                max_leverage_limit=AGGRESSIVE_DEMO_MAX_LEVERAGE,
-            )
-            stop_order = executor._create_conditional_exit_order(
-                ccxt_sym=ccxt_sym,
-                order_type="STOP_MARKET",
-                side=close_side,
-                amount=qty,
-                trigger_price=target_sl,
-            )
-            restored_oid = str(stop_order.get("id") or "")
-            if not restored_oid:
-                raise RuntimeError("Exchange returned empty stop order id on SL restore.")
-            restore_ok = True
-        except Exception as exc:
-            restore_err = redact_text(str(exc))
-
-        if restore_ok:
-            restored.append(sym)
+        if has_sl and has_tp:
             protected.append(sym)
-            if tr is not None:
-                tr.stop_order_id = restored_oid
-                tr.stop_loss = target_sl
-            msg = (
-                f"SL WATCHDOG RESTORED: {sym} ({side}) lacked an exchange SL; restored once "
-                f"(order={restored_oid}, stopPrice=${target_sl:.6f})."
-            )
-            record_system_log(session, "WARNING", "sl_watchdog", msg)
-            dispatch_alert(session, "WARNING", "stop_loss_restored", msg)
             continue
 
-        # Case C: Restore failed -> immediately close reduce-only!
-        closed_ok, close_err, exit_px = _close_position_reduce_only_now(
-            ex, ccxt_sym, close_side, qty, fallback_px=mark
-        )
-        if closed_ok:
-            closed_reduce_only.append(sym)
-            _mark_db_trade_closed(
-                session, tr, exit_px, now, reason="sl_watchdog_restore_failed_close"
+        # --- Step A: Ensure exchange STOP-LOSS exists (or close immediately) ---
+        sl_ok_now = has_sl
+        if not has_sl:
+            target_sl = 0.0
+            if tr is not None and tr.stop_loss and tr.stop_loss > 0:
+                if (side == "long" and tr.stop_loss < entry) or (side == "short" and tr.stop_loss > entry):
+                    target_sl = float(tr.stop_loss)
+            if target_sl <= 0:
+                target_sl = entry * (1.0 - fallback_sl_pct) if side == "long" else entry * (1.0 + fallback_sl_pct)
+            target_sl = executor._round_price(ccxt_sym, target_sl)
+
+            price_already_passed_sl = (side == "long" and mark <= target_sl) or (
+                side == "short" and mark >= target_sl
             )
-            msg = (
-                f"CRITICAL SL WATCHDOG: {sym} ({side}) SL restore failed ({restore_err}); "
-                f"position immediately closed reduce-only @ ${exit_px:.6f}."
+
+            if price_already_passed_sl:
+                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                )
+                if closed_ok:
+                    closed_reduce_only.append(sym)
+                    _mark_db_trade_closed(
+                        session, tr, exit_px, now, reason="sl_watchdog_price_past_sl_close"
+                    )
+                    msg = (
+                        f"CRITICAL SL WATCHDOG: {sym} ({side}) had NO stop-loss and mark (${mark:.6f}) "
+                        f"already passed SL (${target_sl:.6f}). Closed reduce-only @ ${exit_px:.6f}."
+                    )
+                    record_system_log(session, "CRITICAL", "sl_watchdog", msg)
+                    dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
+                else:
+                    reason = f"Missing SL, mark passed SL (${target_sl:.6f}), AND reduce-only close failed: {close_err}"
+                    unprotected.append({"symbol": sym, "side": side, "reason": reason})
+                    msg = f"CRITICAL UNPROTECTED POSITION {sym}: {reason}"
+                    record_system_log(session, "CRITICAL", "sl_watchdog", msg)
+                    dispatch_alert(session, "CRITICAL", "unprotected_position", msg)
+                continue
+
+            restore_ok = False
+            restore_err = ""
+            restored_oid = ""
+            try:
+                assert_stop_before_liquidation(
+                    side,
+                    entry,
+                    target_sl,
+                    lev,
+                    max_leverage_limit=AGGRESSIVE_DEMO_MAX_LEVERAGE,
+                )
+                stop_order = executor._create_conditional_exit_order(
+                    ccxt_sym=ccxt_sym,
+                    order_type="STOP_MARKET",
+                    side=close_side,
+                    amount=qty,
+                    trigger_price=target_sl,
+                )
+                restored_oid = str(stop_order.get("id") or "")
+                if not restored_oid:
+                    raise RuntimeError("Exchange returned empty stop order id on SL restore.")
+                restore_ok = True
+            except Exception as exc:
+                restore_err = redact_text(str(exc))
+
+            if restore_ok:
+                restored.append(sym)
+                sl_ok_now = True
+                if tr is not None:
+                    tr.stop_order_id = restored_oid
+                    tr.stop_loss = target_sl
+                msg = (
+                    f"SL WATCHDOG RESTORED: {sym} ({side}) lacked an exchange SL; restored once "
+                    f"(order={restored_oid}, stopPrice=${target_sl:.6f})."
+                )
+                record_system_log(session, "WARNING", "sl_watchdog", msg)
+                dispatch_alert(session, "WARNING", "stop_loss_restored", msg)
+            else:
+                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                )
+                if closed_ok:
+                    closed_reduce_only.append(sym)
+                    _mark_db_trade_closed(
+                        session, tr, exit_px, now, reason="sl_watchdog_restore_failed_close"
+                    )
+                    msg = (
+                        f"CRITICAL SL WATCHDOG: {sym} ({side}) SL restore failed ({restore_err}); "
+                        f"position immediately closed reduce-only @ ${exit_px:.6f}."
+                    )
+                    record_system_log(session, "CRITICAL", "sl_watchdog", msg)
+                    dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
+                else:
+                    reason = f"SL restore failed ({restore_err}) AND reduce-only close failed ({close_err})"
+                    unprotected.append({"symbol": sym, "side": side, "reason": reason})
+                    msg = f"CRITICAL UNPROTECTED POSITION {sym}: {reason}"
+                    record_system_log(session, "CRITICAL", "sl_watchdog", msg)
+                    dispatch_alert(session, "CRITICAL", "unprotected_position", msg)
+                continue
+
+        # --- Step B: Ensure exchange TAKE-PROFIT exists (Phase 3: every position has SL & TP, or closes at once) ---
+        if sl_ok_now and not has_tp:
+            sl_ref = float(tr.stop_loss) if (tr is not None and tr.stop_loss and tr.stop_loss > 0) else (
+                entry * (1.0 - fallback_sl_pct) if side == "long" else entry * (1.0 + fallback_sl_pct)
             )
-            record_system_log(session, "CRITICAL", "sl_watchdog", msg)
-            dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
-        else:
-            reason = f"SL restore failed ({restore_err}) AND reduce-only close failed ({close_err})"
-            unprotected.append({"symbol": sym, "side": side, "reason": reason})
-            msg = f"CRITICAL UNPROTECTED POSITION {sym}: {reason}"
-            record_system_log(session, "CRITICAL", "sl_watchdog", msg)
-            dispatch_alert(session, "CRITICAL", "unprotected_position", msg)
+            sl_dist = max(abs(entry - sl_ref), entry * fallback_sl_pct)
+            target_tp = 0.0
+            if tr is not None and tr.take_profit and tr.take_profit > 0:
+                if (side == "long" and tr.take_profit > entry) or (side == "short" and tr.take_profit < entry):
+                    target_tp = float(tr.take_profit)
+            if target_tp <= 0:
+                target_tp = entry + sl_dist * 2.0 if side == "long" else max(entry * 0.1, entry - sl_dist * 2.0)
+            target_tp = executor._round_price(ccxt_sym, target_tp)
+
+            price_already_passed_tp = (side == "long" and mark >= target_tp) or (
+                side == "short" and mark <= target_tp
+            )
+            if price_already_passed_tp:
+                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                )
+                if closed_ok:
+                    closed_reduce_only.append(sym)
+                    _mark_db_trade_closed(
+                        session, tr, exit_px, now, reason="tp_watchdog_price_past_tp_close"
+                    )
+                    msg = (
+                        f"TP WATCHDOG CLOSED: {sym} ({side}) lacked TP and mark (${mark:.6f}) "
+                        f"already reached target (${target_tp:.6f}); closed reduce-only @ ${exit_px:.6f}."
+                    )
+                    record_system_log(session, "WARNING", "sl_watchdog", msg)
+                    dispatch_alert(session, "WARNING", "tp_target_closed", msg)
+                else:
+                    reason = f"Missing TP, mark passed TP (${target_tp:.6f}), AND reduce-only close failed: {close_err}"
+                    unprotected.append({"symbol": sym, "side": side, "reason": reason})
+                    dispatch_alert(session, "CRITICAL", "unprotected_position", f"CRITICAL {sym}: {reason}")
+                continue
+
+            tp_restore_ok = False
+            tp_restore_err = ""
+            tp_restored_oid = ""
+            try:
+                tp_order = executor._create_conditional_exit_order(
+                    ccxt_sym=ccxt_sym,
+                    order_type="TAKE_PROFIT_MARKET",
+                    side=close_side,
+                    amount=qty,
+                    trigger_price=target_tp,
+                )
+                tp_restored_oid = str(tp_order.get("id") or "")
+                if not tp_restored_oid:
+                    raise RuntimeError("Exchange returned empty TP order id on TP restore.")
+                tp_restore_ok = True
+            except Exception as exc:
+                tp_restore_err = redact_text(str(exc))
+
+            if tp_restore_ok:
+                if sym not in restored:
+                    restored.append(sym)
+                protected.append(sym)
+                if tr is not None:
+                    tr.tp_order_id = tp_restored_oid
+                    tr.take_profit = target_tp
+                msg = (
+                    f"TP WATCHDOG RESTORED: {sym} ({side}) lacked an exchange TP; restored once "
+                    f"(order={tp_restored_oid}, triggerPrice=${target_tp:.6f})."
+                )
+                record_system_log(session, "WARNING", "sl_watchdog", msg)
+                dispatch_alert(session, "WARNING", "take_profit_restored", msg)
+            else:
+                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                )
+                if closed_ok:
+                    closed_reduce_only.append(sym)
+                    _mark_db_trade_closed(
+                        session, tr, exit_px, now, reason="tp_watchdog_restore_failed_close"
+                    )
+                    msg = (
+                        f"CRITICAL TP WATCHDOG: {sym} ({side}) TP restore failed ({tp_restore_err}); "
+                        f"position immediately closed reduce-only @ ${exit_px:.6f}."
+                    )
+                    record_system_log(session, "CRITICAL", "sl_watchdog", msg)
+                    dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
+                else:
+                    reason = f"TP restore failed ({tp_restore_err}) AND reduce-only close failed ({close_err})"
+                    unprotected.append({"symbol": sym, "side": side, "reason": reason})
+                    record_system_log(session, "CRITICAL", "sl_watchdog", f"CRITICAL {sym}: {reason}")
+                    dispatch_alert(session, "CRITICAL", "unprotected_position", f"CRITICAL {sym}: {reason}")
+        elif sl_ok_now:
+            protected.append(sym)
 
     session.commit()
 

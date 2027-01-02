@@ -625,18 +625,87 @@ class BinanceDemoExecutor:
                 f"Exchange stop-loss placement failed ({stop_exc}); position immediately closed."
             ) from stop_exc
 
-        # 4. Exchange take-profit order (exactly 1 TP alongside 1 SL; uses Algo Order fallback if needed).
-        if decision.market_type == MARKET_TYPE_FUTURES and tp_price is not None and tp_price > 0:
+        # 4. Mandatory exchange take-profit order on futures (every position MUST have exchange SL + TP,
+        #    or be closed at once via reduce-only fail-close!).
+        tp_order_id: str | None = None
+        if decision.market_type == MARKET_TYPE_FUTURES:
+            if tp_price is None or tp_price <= 0:
+                sl_dist = max(abs(filled_price - stop_price), filled_price * 0.01)
+                raw_tp = (
+                    filled_price + sl_dist * 2.0
+                    if decision.side == "long"
+                    else max(min_tick, filled_price - sl_dist * 2.0)
+                )
+                tp_price = self._round_price(ccxt_sym, raw_tp)
             try:
-                self._create_conditional_exit_order(
+                tp_order = self._create_conditional_exit_order(
                     ccxt_sym=ccxt_sym,
                     order_type="TAKE_PROFIT_MARKET",
                     side=close_order_side,
                     amount=filled_qty,
                     trigger_price=tp_price,
                 )
-            except Exception:
-                pass
+                tp_order_id = str(tp_order.get("id") or "")
+                if not tp_order_id:
+                    raise RuntimeError("Exchange returned empty TP order id.")
+            except Exception as tp_exc:
+                # TP placement failed -> fail-close reduce-only immediately and cancel the just-placed SL!
+                close_params = {"reduceOnly": True}
+                close_order = None
+                last_close_err: Exception | None = None
+                for _attempt in range(2):
+                    try:
+                        close_order = self.exchange.create_order(
+                            symbol=ccxt_sym,
+                            type="market",
+                            side=close_order_side,
+                            amount=filled_qty,
+                            params=close_params,
+                        )
+                        break
+                    except Exception as close_exc:
+                        last_close_err = close_exc
+                if close_order is None:
+                    raise StopLossPlacementFailedError(
+                        f"CRITICAL: Take-profit failed ({tp_exc}) AND fail-close failed ({last_close_err})."
+                    ) from tp_exc
+                cancel_all_symbol_exit_orders(self.exchange, ccxt_sym, decision.symbol)
+                exit_price = float(
+                    close_order.get("average") or close_order.get("price") or filled_price
+                )
+                gross_pnl = (
+                    (exit_price - filled_price) * filled_qty
+                    if decision.side == "long"
+                    else (filled_price - exit_price) * filled_qty
+                )
+                trade = Trade(
+                    symbol=decision.symbol,
+                    broker=f"binance_demo_{decision.market_type}",
+                    market_type=decision.market_type,
+                    leverage=decision.leverage,
+                    margin_mode=decision.margin_mode,
+                    broker_order_id=entry_order_id,
+                    client_order_id=client_order_id,
+                    stop_order_id=None,
+                    tp_order_id=None,
+                    side=decision.side,
+                    qty=filled_qty,
+                    entry_price=filled_price,
+                    exit_price=exit_price,
+                    stop_loss=stop_price,
+                    take_profit=tp_price,
+                    liquidation_price=liq_price,
+                    pnl=gross_pnl,
+                    status="closed",
+                    reason="fail_close_tp_order_failed",
+                    model_version_id=decision.model_version_id,
+                    closed_at=datetime.now(timezone.utc),
+                )
+                session.add(trade)
+                session.commit()
+                raise StopLossPlacementFailedError(
+                    f"Exchange take-profit placement failed ({tp_exc}); position immediately closed."
+                ) from tp_exc
 
         trade = Trade(
             symbol=decision.symbol,
@@ -651,6 +720,7 @@ class BinanceDemoExecutor:
             broker_order_id=entry_order_id,
             client_order_id=client_order_id,
             stop_order_id=stop_order_id,
+            tp_order_id=tp_order_id,
             side=decision.side,
             qty=filled_qty,
             entry_price=filled_price,
