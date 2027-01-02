@@ -311,7 +311,7 @@ export function ModelsPage() {
           <div>
             <h2 className="panel-title">Models &amp; Walk-Forward Validation ({models.length})</h2>
             <span className="muted">
-              Models with negative OOS return or any audit warning are blocked from ACTIVE
+              Strict gate: real Binance data only · &ge;90d OOS · &ge;100/60 trades · PF &ge;1.25 · Sharpe 0.8–3.5 · DD &le;15% · 1.5x cost stress · No valid model = AI Signal-Only
             </span>
           </div>
           <div className="bot-controls-row">

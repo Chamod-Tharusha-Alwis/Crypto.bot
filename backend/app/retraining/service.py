@@ -14,9 +14,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.backtest.engine import BacktestConfig, BacktestResult, run_backtest
+from app.collector.real_market_history import (
+    REAL_BINANCE_HISTORY_SOURCE,
+    ensure_real_binance_history_in_db,
+)
 from app.collector.service import load_candles_df, load_funding_rates_df
 from app.config import get_settings
-from app.db.models import ModelVersion
+from app.db.models import BotState, ModelVersion
 from app.indicators.engine import FEATURE_COLUMNS
 from app.ml.dataset import build_supervised_dataset, probabilities_to_signals
 from app.ml.walk_forward import (
@@ -24,9 +28,23 @@ from app.ml.walk_forward import (
     save_model_artifact,
     train_lightgbm_classifier,
 )
+from app.observability.logging import record_system_log
 from app.risk.engine import get_or_create_bot_state
-from app.safety import MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT
-from app.scanner.all_coin import audit_model_metrics, is_model_valid_for_active
+from app.safety import (
+    EXECUTION_MODE_AUTO_DEMO,
+    EXECUTION_MODE_SIGNAL_ONLY,
+    MARKET_TYPE_FUTURES,
+    MARKET_TYPE_SPOT,
+)
+from app.scanner.all_coin import (
+    ALL_MARKET_AI_SYMBOL,
+    ALL_MARKET_AI_TIMEFRAME,
+    STRICT_GATE_STRESS_COST_MULTIPLIER,
+    audit_model_metrics,
+    is_model_valid_for_active,
+)
+from app.scanner.service import SCANNER_BOT_SYMBOL
+from app.strategies.lab import compute_deflated_sharpe
 
 
 @dataclass(frozen=True)
@@ -117,6 +135,62 @@ def should_promote_candidate(
     )
 
 
+def demote_invalid_active_models(session: Session) -> list[dict[str, object]]:
+    """Re-evaluate EVERY active ModelVersion against the stricter approval gate.
+    Demotes any model that fails (e.g. legacy weak PF 1.01 / Sharpe 0.37 / demo data / <90d OOS),
+    clears bot.active_model_id, and switches auto_demo bots back to signal_only."""
+    active_models = list(
+        session.scalars(select(ModelVersion).where(ModelVersion.status == "active")).all()
+    )
+    demoted: list[dict[str, object]] = []
+    now = datetime.now(timezone.utc)
+    for mv in active_models:
+        sym_u = mv.symbol.upper().strip()
+        is_multi = sym_u in (ALL_MARKET_AI_SYMBOL, SCANNER_BOT_SYMBOL)
+        exp_tf = ALL_MARKET_AI_TIMEFRAME if sym_u == ALL_MARKET_AI_SYMBOL else None
+        ok, reasons = is_model_valid_for_active(
+            mv.metrics_json or {},
+            val_start=mv.val_start,
+            val_end=mv.val_end,
+            expected_timeframe=exp_tf,
+            model_timeframe=mv.timeframe,
+            multi_coin=is_multi,
+        )
+        if ok:
+            continue
+        mv.status = "invalid"
+        mv.approved_for_auto = False
+        mv.decision_reason = f"Demoted by stricter model approval gate: {'; '.join(reasons[:4])}"
+        bot = session.get(BotState, (mv.symbol, mv.market_type))
+        demoted_to_signal_only = False
+        if bot is not None and bot.active_model_id == mv.id:
+            bot.active_model_id = None
+            if bot.execution_mode == EXECUTION_MODE_AUTO_DEMO:
+                bot.execution_mode = EXECUTION_MODE_SIGNAL_ONLY
+                demoted_to_signal_only = True
+            bot.updated_at = now
+        demoted.append(
+            {
+                "id": mv.id,
+                "symbol": mv.symbol,
+                "market_type": mv.market_type,
+                "version_tag": mv.version_tag,
+                "demoted_to_signal_only": demoted_to_signal_only,
+                "reasons": reasons,
+            }
+        )
+    if demoted:
+        session.commit()
+        record_system_log(
+            session,
+            "WARNING",
+            "retraining",
+            f"Demoted {len(demoted)} active model(s) failing stricter approval gate -> AI signal-only: "
+            + ", ".join(f"{d['symbol']}/{d['version_tag']}" for d in demoted),
+        )
+    return demoted
+
+
 def retrain_and_maybe_promote(
     session: Session,
     symbol: str,
@@ -132,21 +206,65 @@ def retrain_and_maybe_promote(
     holdout_evaluator: Callable[[lgb.Booster, pd.DataFrame, BacktestConfig, pd.DataFrame | None], dict[str, object]]
     | None = None,
     force: bool = False,
+    fetch_real_history: bool = True,
+    real_history_days: int = 200,
+    http_client=None,
 ) -> ModelVersion:
     """Train a candidate LightGBM model, compare against active champion on strictly unseen holdout,
-    and promote ONLY if it wins on unseen data. Skips duplicate training when candle data has not changed."""
+    and promote ONLY if it wins on unseen data and passes the stricter real-Binance OOS gate.
+    Skips duplicate training when candle data has not changed."""
     import hashlib
+    import os
 
     sym = symbol.upper().strip()
     tf = timeframe.lower().strip()
     root = artifacts_root or get_settings().model_artifacts_dir
 
+    # Fetch real public Binance history on live training runs (never demo prices for approval!)
+    if (
+        fetch_real_history
+        and holdout_evaluator is None
+        and market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT)
+        and (http_client is not None or not os.environ.get("PYTEST_CURRENT_TEST"))
+    ):
+        try:
+            ensure_real_binance_history_in_db(
+                session=session,
+                symbols=[sym],
+                market_type=market_type,
+                timeframe=tf,
+                min_days=real_history_days,
+                client=http_client,
+            )
+        except Exception:
+            pass
+
     candles_df = load_candles_df(session, sym, market_type, tf)
+    if (
+        holdout_evaluator is None
+        and not candles_df.empty
+        and "source" in candles_df.columns
+    ):
+        real_only_df = candles_df[candles_df["source"] == REAL_BINANCE_HISTORY_SOURCE].reset_index(drop=True)
+        if len(real_only_df) >= 260:
+            candles_df = real_only_df
+
     if len(candles_df) < 260:
         raise ValueError(
             f"Insufficient closed candles for ({sym}, {market_type}, {tf}): "
             f"got {len(candles_df)}, need >= 260."
         )
+
+    observed_sources = (
+        {str(v) for v in candles_df["source"].dropna().unique().tolist()}
+        if "source" in candles_df.columns
+        else set()
+    )
+    detected_data_source = (
+        REAL_BINANCE_HISTORY_SOURCE
+        if (observed_sources and observed_sources == {REAL_BINANCE_HISTORY_SOURCE})
+        else (",".join(sorted(observed_sources)) if observed_sources else "unknown")
+    )
 
     last_close_iso = pd.Timestamp(candles_df["close_time"].iloc[-1]).isoformat()
     fp_raw = f"{sym}|{market_type}|{tf}|{horizon}|{len(candles_df)}|{last_close_iso}"
@@ -237,11 +355,46 @@ def retrain_and_maybe_promote(
     wf_sharpe = float(wf_summary.get("annualized_sharpe", 0.0) or 0.0)
     wf_ret = float(wf_summary.get("total_return_pct", 0.0) or 0.0)
     wf_trades = int(wf_summary.get("total_trades", 0) or 0)
+    wf_oos_days = max(0.0, (wf_report.oos_end - wf_report.oos_start).total_seconds() / 86400.0)
+    wf_deflated_sharpe = compute_deflated_sharpe(wf_sharpe, variants_tried=max(2, wf_report.folds))
+    wf_trade_rets = [float(t.pnl_pct) for t in wf_report.oos_backtest.trades]
+    wf_expectancy = float(np.mean(wf_trade_rets)) if wf_trade_rets else 0.0
+
+    # 1.5x cost stress test on the exact same OOS bars (fees, spread & slippage x 1.5)
+    stress_ret_pct = 0.0
+    stress_pf_val = 0.0
+    if holdout_evaluator is None and wf_trades > 0:
+        stress_cfg = BacktestConfig(
+            symbol=bt_cfg.symbol,
+            market_type=bt_cfg.market_type,
+            leverage=bt_cfg.leverage,
+            margin_mode=bt_cfg.margin_mode,
+            position_mode=bt_cfg.position_mode,
+            initial_equity=bt_cfg.initial_equity,
+            fee_rate=bt_cfg.fee_rate * STRICT_GATE_STRESS_COST_MULTIPLIER,
+            spread_bps=bt_cfg.spread_bps * STRICT_GATE_STRESS_COST_MULTIPLIER,
+            slippage_bps=bt_cfg.slippage_bps * STRICT_GATE_STRESS_COST_MULTIPLIER,
+            bars_per_year=bt_cfg.bars_per_year,
+        )
+        stress_bt = evaluate_model_on_holdout(
+            candidate_model, holdout_slice, stress_cfg, funding_df=funding_df, threshold=threshold
+        ).summary_dict()
+        stress_ret_pct = float(stress_bt.get("total_return_pct", 0.0) or 0.0)
+        stress_pf_val = float(stress_bt.get("profit_factor", 0.0) or 0.0)
+
     wf_metrics_full: dict[str, object] = {
         **wf_summary,
         "sharpe": wf_sharpe,
         "annualized_sharpe": wf_sharpe,
+        "deflated_sharpe": round(wf_deflated_sharpe, 4),
+        "expectancy_pct": round(wf_expectancy, 6),
+        "stress_1_5x_return_pct": round(stress_ret_pct, 6),
+        "stress_1_5x_profit_factor": round(stress_pf_val, 4),
+        "oos_days": round(wf_oos_days, 2),
         "oos_trades": wf_trades,
+        "data_source": detected_data_source,
+        "beats_buy_and_hold": wf_report.beats_buy_and_hold,
+        "beats_ma_crossover": wf_report.beats_sma_crossover,
         "execution_lag_verified": True,
         "non_overlapping_verified": True,
         "strict_train_cutoff_enforced": True,
@@ -253,10 +406,10 @@ def retrain_and_maybe_promote(
         "holdout_trades": holdout_trades,
     }
     wf_audit = audit_model_metrics(
-        wf_metrics_full, val_start=wf_report.oos_start, val_end=wf_report.oos_end
+        wf_metrics_full, val_start=wf_report.oos_start, val_end=wf_report.oos_end, multi_coin=False
     )
     wf_valid, wf_invalid_reasons = is_model_valid_for_active(
-        wf_metrics_full, val_start=wf_report.oos_start, val_end=wf_report.oos_end
+        wf_metrics_full, val_start=wf_report.oos_start, val_end=wf_report.oos_end, multi_coin=False
     )
     wf_metrics_full["integrity_audit"] = wf_audit
     wf_metrics_full["valid_for_active"] = wf_valid

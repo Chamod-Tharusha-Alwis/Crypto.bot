@@ -36,11 +36,15 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
     assert_paper_demo_mode(settings.trading_mode)
 
-    # Seed admin user if ADMIN_PASSWORD is provided in .env.
+    # Seed admin user if ADMIN_PASSWORD is provided in .env, and demote any active model
+    # failing the stricter real-Binance 90-day OOS gate back to AI signal-only.
     if os.environ.get("DISABLE_STARTUP_DB_SEED") != "1":
         try:
+            from app.retraining.service import demote_invalid_active_models
+
             with get_session_factory()() as session:
                 ensure_admin_user(session)
+                demote_invalid_active_models(session)
         except Exception:
             pass
 

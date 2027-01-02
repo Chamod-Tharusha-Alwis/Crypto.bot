@@ -209,13 +209,16 @@ def _evaluate_bot_model_validity(
 ) -> tuple[bool, list[str]]:
     if active_model is None:
         return (False, ["No valid model"])
-    expected_tf = _bot_expected_timeframe(bot_symbol) if bot_symbol.upper().strip() == ALL_MARKET_AI_SYMBOL else None
+    sym_u = bot_symbol.upper().strip()
+    is_multi = sym_u in (ALL_MARKET_AI_SYMBOL, SCANNER_BOT_SYMBOL)
+    expected_tf = _bot_expected_timeframe(bot_symbol) if sym_u == ALL_MARKET_AI_SYMBOL else None
     return is_model_valid_for_active(
         active_model.metrics_json,
         val_start=active_model.val_start,
         val_end=active_model.val_end,
         expected_timeframe=expected_tf,
         model_timeframe=active_model.timeframe,
+        multi_coin=is_multi,
     )
 
 

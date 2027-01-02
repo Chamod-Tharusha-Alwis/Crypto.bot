@@ -255,11 +255,21 @@ export function OverviewPage() {
                 <span className="pill ok" title="Validated walk-forward ML model is active for scoring">
                   AI MODEL ACTIVE
                 </span>
-              ) : primaryBot.execution_mode === "experimental_demo_auto" ? (
-                <span className="pill warn" title="No valid ML model — running rule-based MTF fallback">
-                  RULE FALLBACK (UNPROVEN)
-                </span>
-              ) : null}
+              ) : (
+                <>
+                  <span
+                    className="pill idle"
+                    title="No ML model passed the strict 90-day real-Binance OOS gate — AI auto-trading stays Signal-Only"
+                  >
+                    AI SIGNAL-ONLY (NO VALID MODEL)
+                  </span>
+                  {primaryBot.execution_mode === "experimental_demo_auto" && (
+                    <span className="pill warn" title="Operator enabled Experimental Demo Auto — places demo trades using rule-based MTF fallback">
+                      RULE FALLBACK (UNPROVEN)
+                    </span>
+                  )}
+                </>
+              )}
               <span
                 className={`pill ${
                   primaryBot.kill_switch_triggered ? "danger" : primaryBot.running ? "ok" : "idle"

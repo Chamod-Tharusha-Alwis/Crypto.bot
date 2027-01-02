@@ -39,7 +39,12 @@ from app.analysis.safety_filter import (
 from app.runtime.reconciler import normalize_exchange_symbol
 from app.backtest.engine import bars_per_year_for_timeframe
 from app.collector.binance_public import fetch_binance_klines
+from app.collector.real_market_history import (
+    REAL_BINANCE_HISTORY_SOURCE,
+    ensure_real_binance_history_in_db,
+)
 from app.collector.service import ingest_candles, load_candles_df, load_funding_rates_df
+from app.strategies.lab import compute_deflated_sharpe
 from app.config import get_settings
 from app.db.models import BotState, Candle, ModelVersion, ScannerSignal, Trade
 from app.execution.binance_demo import BinanceDemoExecutor, make_deterministic_client_order_id
@@ -413,49 +418,138 @@ def audit_demo_candles_quality(
     }
 
 
+# Stricter Model Approval Gate (user-approved; NEVER lower thresholds to force a pass!)
+STRICT_GATE_MIN_OOS_TRADES_MULTI_COIN: int = 100
+STRICT_GATE_MIN_OOS_TRADES_SINGLE_COIN: int = 60
+STRICT_GATE_MIN_OOS_DAYS: float = 90.0
+STRICT_GATE_MIN_PROFIT_FACTOR: float = 1.25
+STRICT_GATE_MIN_SHARPE: float = 0.80
+STRICT_GATE_MAX_SHARPE: float = 3.50
+STRICT_GATE_MAX_DRAWDOWN_PCT: float = 0.15
+STRICT_GATE_MIN_EXPECTANCY_PCT: float = 0.0010  # >= +0.10% net per trade
+STRICT_GATE_STRESS_COST_MULTIPLIER: float = 1.5
+STRICT_GATE_MIN_STRESS_PROFIT_FACTOR: float = 1.10
+DEFAULT_REAL_HISTORY_TRAINING_SYMBOLS: tuple[str, ...] = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "ADAUSDT",
+    "LINKUSDT",
+)
+
+
 def audit_model_metrics(
     metrics_json: dict[str, Any] | None,
     val_start: datetime | None = None,
     val_end: datetime | None = None,
+    multi_coin: bool | None = None,
 ) -> dict[str, Any]:
-    """Audit stored or newly trained model metrics for leakage, overlap, short-window Sharpe
-    inflation, or bad Binance Demo data artifacts."""
+    """Audit stored or newly trained model metrics against the strict production approval gate:
+    - Real public Binance market history ONLY (demo/synthetic feeds cannot pass)
+    - >= 90 calendar days out-of-sample
+    - >= 100 OOS trades (multi-coin) or >= 60 OOS trades (single-coin)
+    - Profit Factor >= 1.25 net of costs
+    - Annualized Sharpe in [0.80, 3.50] and positive deflated Sharpe
+    - OOS Max Drawdown <= 15%
+    - Positive expectancy per trade >= +0.10% net
+    - 1.5x cost stress test stays net-positive (> 0%) with PF >= 1.10
+    - Verified next-bar-open lag, non-overlapping periods, and low bad-bar ratio.
+    """
     m = metrics_json or {}
     flags: list[str] = []
 
-    sharpe = float(m.get("sharpe") or 0.0)
+    is_multi = (
+        bool(multi_coin)
+        if multi_coin is not None
+        else (int(m.get("coins_trained") or 1) > 1 or "symbols_trained" in m)
+    )
+    min_trades = (
+        STRICT_GATE_MIN_OOS_TRADES_MULTI_COIN if is_multi else STRICT_GATE_MIN_OOS_TRADES_SINGLE_COIN
+    )
+
+    sharpe = float(m.get("sharpe", m.get("annualized_sharpe", 0.0)) or 0.0)
+    deflated_sharpe = m.get("deflated_sharpe")
     total_ret = float(m.get("total_return_pct", m.get("net_return_pct", 0.0)) or 0.0)
     oos_trades = int(m.get("oos_trades", m.get("total_trades", 0)) or 0)
+    pf = float(m.get("profit_factor") or 0.0)
+    max_dd = float(m.get("max_drawdown_pct") or 0.0)
+    expectancy = m.get("expectancy_pct")
+    stress_ret = m.get("stress_1_5x_return_pct")
+    stress_pf = m.get("stress_1_5x_profit_factor")
+    data_source = str(m.get("data_source") or "unknown")
     bad_ratio = float(m.get("bad_demo_bar_ratio") or 0.0)
 
-    oos_days = 0.0
+    oos_days = float(m.get("oos_days") or 0.0)
     if val_start is not None and val_end is not None:
         vs = val_start.replace(tzinfo=timezone.utc) if val_start.tzinfo is None else val_start
         ve = val_end.replace(tzinfo=timezone.utc) if val_end.tzinfo is None else val_end
         oos_days = max(0.0, (ve - vs).total_seconds() / 86400.0)
 
-    if sharpe > 4.0:
+    if data_source != REAL_BINANCE_HISTORY_SOURCE:
         flags.append(
-            f"Unrealistic Sharpe ({sharpe:.2f} > 4.0): indicates short-window annualization inflation, "
-            "bad Binance Demo glitch spikes, overlapping periods, or label leakage."
+            f"Non-real training data (source={data_source!r}): real public Binance market history only is required."
+        )
+    if oos_days < STRICT_GATE_MIN_OOS_DAYS:
+        flags.append(
+            f"Short OOS span ({oos_days:.1f}d < {STRICT_GATE_MIN_OOS_DAYS:.0f}d): at least 90 days out-of-sample required."
         )
     if total_ret > 0.50 and oos_days < 60.0:
         flags.append(
             f"Suspicious OOS return ({total_ret:.1%}) over short {oos_days:.1f}d span (<60d): "
-            "high overfitting or demo testnet data-spike artifact risk."
+            "high overfitting or synthetic data-spike artifact risk."
         )
-    if oos_trades < 30:
+    if oos_trades < min_trades:
         flags.append(
-            f"Low OOS trade count ({oos_trades} < 30): insufficient sample size for reliable validation."
+            f"Low OOS trade count ({oos_trades} < {min_trades}): insufficient sample size for reliable validation."
+        )
+    if pf < STRICT_GATE_MIN_PROFIT_FACTOR:
+        flags.append(
+            f"Weak Profit Factor ({pf:.2f} < {STRICT_GATE_MIN_PROFIT_FACTOR:.2f} net of costs)."
+        )
+    if sharpe > STRICT_GATE_MAX_SHARPE:
+        flags.append(
+            f"Unrealistic Sharpe ({sharpe:.2f} > {STRICT_GATE_MAX_SHARPE:.1f}): indicates inflation, "
+            "bad data spikes, overlapping periods, or label leakage."
+        )
+    elif sharpe < STRICT_GATE_MIN_SHARPE:
+        flags.append(
+            f"Weak annualized Sharpe ({sharpe:.2f} < {STRICT_GATE_MIN_SHARPE:.2f})."
+        )
+    if deflated_sharpe is None or float(deflated_sharpe) <= 0.0:
+        ds_val = float(deflated_sharpe) if deflated_sharpe is not None else 0.0
+        flags.append(
+            f"Non-positive deflated Sharpe ({ds_val:.2f} <= 0.00) after multiple-testing penalty."
+        )
+    if max_dd > STRICT_GATE_MAX_DRAWDOWN_PCT:
+        flags.append(
+            f"OOS Max Drawdown ({max_dd:.2%} > {STRICT_GATE_MAX_DRAWDOWN_PCT:.0%} limit)."
+        )
+    if expectancy is None or float(expectancy) < STRICT_GATE_MIN_EXPECTANCY_PCT:
+        exp_val = float(expectancy) if expectancy is not None else 0.0
+        flags.append(
+            f"Low expectancy per trade ({exp_val:.2%} < +{STRICT_GATE_MIN_EXPECTANCY_PCT:.2%} net)."
+        )
+    if (
+        stress_ret is None
+        or stress_pf is None
+        or float(stress_ret) <= 0.0
+        or float(stress_pf) < STRICT_GATE_MIN_STRESS_PROFIT_FACTOR
+    ):
+        sr_v = float(stress_ret) if stress_ret is not None else 0.0
+        sp_v = float(stress_pf) if stress_pf is not None else 0.0
+        flags.append(
+            f"Failed 1.5x cost stress test (return={sr_v:.2%}, PF={sp_v:.2f}; need >0% and PF>={STRICT_GATE_MIN_STRESS_PROFIT_FACTOR:.2f})."
         )
     if bad_ratio > 0.02:
         flags.append(
-            f"High bad demo candle ratio ({bad_ratio:.1%} > 2%): Binance Demo feed had synthetic spikes."
+            f"High bad candle ratio ({bad_ratio:.1%} > 2%): corrupted price spikes detected."
         )
     if not m.get("execution_lag_verified") or not m.get("non_overlapping_verified"):
         flags.append(
-            "Legacy validation run (before strict next-bar-open, +1 purge bar, wall-clock non-overlap, "
-            "5-slot portfolio cap & demo-spike filter): retrain recommended."
+            "Legacy validation run (missing strict next-bar-open / non-overlapping verification): retrain required."
         )
 
     return {
@@ -463,8 +557,11 @@ def audit_model_metrics(
         "flags": flags,
         "oos_days": round(oos_days, 2),
         "sharpe": round(sharpe, 4),
+        "profit_factor": round(pf, 4),
+        "max_drawdown_pct": round(max_dd, 6),
         "total_return_pct": round(total_ret, 6),
         "oos_trades": oos_trades,
+        "data_source": data_source,
     }
 
 
@@ -474,13 +571,16 @@ def is_model_valid_for_active(
     val_end: datetime | None = None,
     expected_timeframe: str | None = None,
     model_timeframe: str | None = None,
+    multi_coin: bool | None = None,
 ) -> tuple[bool, list[str]]:
-    """Strict gate for whether a model may be ACTIVE (used for live inference or auto_demo).
+    """Strict gate for whether a model may be ACTIVE (used for live AI inference or auto_demo).
 
     A model is INVALID and MUST NOT be ACTIVE if ANY of the following hold:
     - Out-of-sample return <= 0.0 (negative or zero OOS return)
-    - Integrity audit emits ANY warning (e.g. Sharpe > 4.0, <30 OOS trades, >50% on <60d,
-      high bad-demo-bar ratio, or legacy unverified validation run)
+    - Fails ANY stricter audit gate (real Binance data only, >= 90d OOS, >= 100/60 trades,
+      PF >= 1.25, Sharpe 0.8–3.5, deflated Sharpe > 0, DD <= 15%, expectancy >= +0.10%,
+      1.5x cost stress > 0% & PF >= 1.10)
+    - Did not beat Buy-and-Hold or MA baseline when recorded
     - Timeframe mismatch vs expected live scan timeframe (e.g. 1h model on 30m auto-run)
     """
     m = metrics_json or {}
@@ -490,7 +590,12 @@ def is_model_valid_for_active(
     if total_ret <= 0.0:
         reasons.append(f"Negative or zero out-of-sample return ({total_ret:.2%} <= 0.00%).")
 
-    audit = audit_model_metrics(m, val_start=val_start, val_end=val_end)
+    if m.get("beats_buy_and_hold") is False:
+        reasons.append("Did not beat Buy-and-Hold baseline out-of-sample.")
+    if m.get("beats_ma_crossover") is False:
+        reasons.append("Did not beat MA crossover baseline out-of-sample.")
+
+    audit = audit_model_metrics(m, val_start=val_start, val_end=val_end, multi_coin=multi_coin)
     if audit["suspicious"]:
         reasons.extend(audit["flags"])
 
@@ -521,29 +626,68 @@ def train_universal_cross_coin_model(
     artifacts_dir: Path | None = None,
     target_symbol: str = ALL_MARKET_AI_SYMBOL,
     force: bool = False,
+    fetch_real_history: bool = True,
+    real_history_days: int = 200,
+    http_client: httpx.Client | None = None,
 ) -> ModelVersion:
     """Train ONE universal cross-coin LightGBM model with purged walk-forward validation.
 
-    Hard anti-leakage & hygiene invariants:
-    1. Strips bad Binance Demo candles (non-positive OHLC, >25% glitch spikes) before features/labels.
+    Hard anti-leakage, real-data & stricter approval gate invariants:
+    1. Prefers and fetches REAL public Binance market history (never synthetic Binance Demo prices);
+       models trained on non-real/demo data are strictly rejected by the approval gate.
     2. Next-bar-open execution lag: `fwd_ret = close[t+h] / open[t+1] - 1` (never same-bar close!).
     3. Strict purge gap (`train_end_i = val_start_i - horizon - 1`) so ZERO training label exit bar
        touches any validation bar.
     4. Strict wall-clock non-overlapping trade periods (`next_entry >= prev_entry + horizon*tf`)
-       capped at `MAX_OPEN_TRADES = 5` equal 20% portfolio slots.
-    5. Timeframe-accurate Sharpe annualization + `audit_model_metrics` blocking auto-approval on
-       suspicious / short-window / bad-demo-data inflation.
+       capped at `MAX_OPEN_TRADES` equal portfolio slots.
+    5. Stricter approval gate: >= 90d OOS, >= 100 trades, PF >= 1.25, Sharpe 0.8–3.5,
+       deflated Sharpe > 0, DD <= 15%, expectancy >= +0.10%, 1.5x cost stress > 0% & PF >= 1.10,
+       beats Buy-and-Hold & MA, real Binance data only.
     """
+    import os
+
     assert_paper_demo_mode(get_settings().trading_mode)
 
+    # Fetch real public Binance history when running outside pytest (or when mock http_client injected)
+    if fetch_real_history and (http_client is not None or not os.environ.get("PYTEST_CURRENT_TEST")):
+        target_fetch_syms = list(symbols) if symbols else list(DEFAULT_REAL_HISTORY_TRAINING_SYMBOLS)
+        try:
+            ensure_real_binance_history_in_db(
+                session=session,
+                symbols=target_fetch_syms,
+                market_type=MARKET_TYPE_FUTURES,
+                timeframe=timeframe,
+                min_days=real_history_days,
+                client=http_client,
+            )
+        except Exception:
+            pass
+
+    # Prefer symbols with REAL public Binance history first; fall back to stored candles only
+    # so offline tests can still run and observe honest rejection of non-real data.
+    real_only = False
     if symbols is None:
-        rows = session.execute(
+        real_rows = session.execute(
             select(Candle.symbol, func.count(Candle.open_time).label("cnt"))
-            .where(Candle.market_type == MARKET_TYPE_FUTURES, Candle.timeframe == timeframe)
+            .where(
+                Candle.market_type == MARKET_TYPE_FUTURES,
+                Candle.timeframe == timeframe,
+                Candle.source == REAL_BINANCE_HISTORY_SOURCE,
+            )
             .group_by(Candle.symbol)
             .having(func.count(Candle.open_time) >= min_bars_per_coin)
         ).all()
-        symbols = sorted(str(r.symbol) for r in rows)
+        if real_rows:
+            symbols = sorted(str(r.symbol) for r in real_rows)
+            real_only = True
+        else:
+            rows = session.execute(
+                select(Candle.symbol, func.count(Candle.open_time).label("cnt"))
+                .where(Candle.market_type == MARKET_TYPE_FUTURES, Candle.timeframe == timeframe)
+                .group_by(Candle.symbol)
+                .having(func.count(Candle.open_time) >= min_bars_per_coin)
+            ).all()
+            symbols = sorted(str(r.symbol) for r in rows)
 
     if not symbols:
         raise ValueError(
@@ -626,11 +770,16 @@ def train_universal_cross_coin_model(
     total_dropped_bars = 0
     total_spike_bars = 0
     total_outlier_labels_dropped = 0
+    observed_sources: set[str] = set()
 
     for sym in symbols:
         raw_df = load_candles_df(session, sym, MARKET_TYPE_FUTURES, timeframe)
+        if real_only and not raw_df.empty and "source" in raw_df.columns:
+            raw_df = raw_df[raw_df["source"] == REAL_BINANCE_HISTORY_SOURCE].reset_index(drop=True)
         if len(raw_df) < min_bars_per_coin:
             continue
+        if "source" in raw_df.columns:
+            observed_sources.update(str(v) for v in raw_df["source"].dropna().unique().tolist())
         clean_df, q_stats = audit_demo_candles_quality(raw_df)
         total_raw_bars += q_stats["total_bars"]
         total_dropped_bars += q_stats["dropped_bars"]
@@ -675,6 +824,7 @@ def train_universal_cross_coin_model(
     oos_records: list[dict[str, Any]] = []
     feature_cols = list(UNIVERSAL_FEATURE_COLS)
     round_trip_cost = 0.0018  # 0.04%*2 taker + ~0.04% spread + ~0.06% slip + funding buffer
+    stress_round_trip_cost = round_trip_cost * STRICT_GATE_STRESS_COST_MULTIPLIER  # 1.5x cost stress test!
 
     for f_idx in range(n_folds):
         val_start_i = min_train_ts + f_idx * step_ts
@@ -717,6 +867,7 @@ def train_universal_cross_coin_model(
             r = panel.loc[row_idx]
             signal = 1 if prob >= 0.56 else (-1 if prob <= 0.44 else 0)
             net_r = (signal * float(r["fwd_ret"]) - round_trip_cost) if signal != 0 else 0.0
+            stress_net_r = (signal * float(r["fwd_ret"]) - stress_round_trip_cost) if signal != 0 else 0.0
             bh_r = float(r["fwd_ret"])
             ma_sig = 1 if float(r["ema_20_50_spread"]) > 0 else (-1 if float(r["ema_20_50_spread"]) < 0 else 0)
             ma_r = (ma_sig * float(r["fwd_ret"]) - round_trip_cost) if ma_sig != 0 else 0.0
@@ -729,6 +880,7 @@ def train_universal_cross_coin_model(
                     "conviction": abs(float(prob) - 0.5),
                     "signal": signal,
                     "net_ret": net_r,
+                    "stress_net_ret": stress_net_r,
                     "bh_ret": bh_r,
                     "ma_ret": ma_r,
                     "fwd_ret": float(r["fwd_ret"]),
@@ -756,23 +908,32 @@ def train_universal_cross_coin_model(
     # each allocated 1/MAX_OPEN_TRADES of portfolio capital (matching real live risk constraint!)
     period_rows: list[dict[str, float]] = []
     selected_trade_rets: list[float] = []
+    selected_stress_rets: list[float] = []
     for ts, grp in oos_nonoverlap.groupby("open_time", sort=True):
         active = grp[grp["signal"] != 0].sort_values("conviction", ascending=False).head(MAX_OPEN_TRADES)
         model_r = float(active["net_ret"].sum() / MAX_OPEN_TRADES) if not active.empty else 0.0
+        stress_r = float(active["stress_net_ret"].sum() / MAX_OPEN_TRADES) if not active.empty else 0.0
         selected_trade_rets.extend(active["net_ret"].astype(float).tolist())
+        selected_stress_rets.extend(active["stress_net_ret"].astype(float).tolist())
 
         ma_active = grp[grp["ma_ret"] != 0.0].head(MAX_OPEN_TRADES)
         ma_r = float(ma_active["ma_ret"].sum() / MAX_OPEN_TRADES) if not ma_active.empty else 0.0
         bh_r = float(grp["bh_ret"].mean())
-        period_rows.append({"model_ret": model_r, "bh_ret": bh_r, "ma_ret": ma_r})
+        period_rows.append({"model_ret": model_r, "stress_ret": stress_r, "bh_ret": bh_r, "ma_ret": ma_r})
 
     per_period = pd.DataFrame(period_rows)
     trade_rets = pd.Series(selected_trade_rets, dtype=float)
+    stress_trade_rets = pd.Series(selected_stress_rets, dtype=float)
     n_trades = int(len(trade_rets))
     win_rate = float((trade_rets > 0).mean()) if n_trades > 0 else 0.0
+    expectancy_pct = float(trade_rets.mean()) if n_trades > 0 else 0.0
     gross_profit = float(trade_rets[trade_rets > 0].sum()) if n_trades > 0 else 0.0
     gross_loss = float(abs(trade_rets[trade_rets < 0].sum())) if n_trades > 0 else 0.0
     profit_factor = (gross_profit / gross_loss) if gross_loss > 1e-12 else (gross_profit if gross_profit > 0 else 0.0)
+
+    stress_gp = float(stress_trade_rets[stress_trade_rets > 0].sum()) if n_trades > 0 else 0.0
+    stress_gl = float(abs(stress_trade_rets[stress_trade_rets < 0].sum())) if n_trades > 0 else 0.0
+    stress_pf = (stress_gp / stress_gl) if stress_gl > 1e-12 else (stress_gp if stress_gp > 0 else 0.0)
 
     periods_per_year = float(bars_per_year_for_timeframe(timeframe)) / max(1, horizon)
 
@@ -790,8 +951,10 @@ def train_universal_cross_coin_model(
         }
 
     m_stats = _portfolio_stats(per_period["model_ret"])
+    stress_stats = _portfolio_stats(per_period["stress_ret"])
     bh_stats = _portfolio_stats(per_period["bh_ret"])
     ma_stats = _portfolio_stats(per_period["ma_ret"])
+    deflated_sharpe = compute_deflated_sharpe(m_stats["sharpe"], variants_tried=max(2, n_folds))
 
     # Fit final universal booster STRICTLY on data <= final_train_cutoff (before val_start - purge)
     # so the persisted artifact NEVER trains on ANY validation / comparison bar!
@@ -832,16 +995,32 @@ def train_universal_cross_coin_model(
 
     val_start_dt = pd.Timestamp(unique_times[min_train_ts]).to_pydatetime()
     val_end_dt = pd.Timestamp(unique_times[-1]).to_pydatetime()
+    oos_days_val = max(0.0, (val_end_dt - val_start_dt).total_seconds() / 86400.0)
     bad_bar_ratio = round(total_dropped_bars / total_raw_bars, 6) if total_raw_bars > 0 else 0.0
+    detected_data_source = (
+        REAL_BINANCE_HISTORY_SOURCE
+        if (observed_sources and observed_sources == {REAL_BINANCE_HISTORY_SOURCE})
+        else (",".join(sorted(observed_sources)) if observed_sources else "unknown")
+    )
+    beats_bh = m_stats["total_return_pct"] > bh_stats["total_return_pct"]
+    beats_ma = m_stats["total_return_pct"] > ma_stats["total_return_pct"]
 
     metrics_json: dict[str, Any] = {
         **m_stats,
         "profit_factor": round(profit_factor, 4),
         "win_rate": round(win_rate, 4),
+        "expectancy_pct": round(expectancy_pct, 6),
+        "deflated_sharpe": round(deflated_sharpe, 4),
+        "stress_1_5x_return_pct": round(stress_stats["total_return_pct"], 6),
+        "stress_1_5x_profit_factor": round(stress_pf, 4),
+        "oos_days": round(oos_days_val, 2),
         "oos_trades": n_trades,
         "oos_periods": int(len(per_period)),
         "coins_trained": len(panels),
         "symbols_trained": sorted(panel["symbol"].unique().tolist()),
+        "data_source": detected_data_source,
+        "beats_buy_and_hold": beats_bh,
+        "beats_ma_crossover": beats_ma,
         "feature_cols": feature_cols,
         "data_fingerprint": data_fingerprint,
         "timeframe": timeframe,
@@ -858,25 +1037,19 @@ def train_universal_cross_coin_model(
         "bad_demo_outlier_labels_dropped": total_outlier_labels_dropped,
         "bad_demo_bar_ratio": bad_bar_ratio,
     }
-    integrity_audit = audit_model_metrics(metrics_json, val_start=val_start_dt, val_end=val_end_dt)
+    integrity_audit = audit_model_metrics(
+        metrics_json, val_start=val_start_dt, val_end=val_end_dt, multi_coin=True
+    )
     metrics_json["integrity_audit"] = integrity_audit
     model_valid, model_invalid_reasons = is_model_valid_for_active(
-        metrics_json, val_start=val_start_dt, val_end=val_end_dt
+        metrics_json, val_start=val_start_dt, val_end=val_end_dt, multi_coin=True
     )
     metrics_json["valid_for_active"] = model_valid
     metrics_json["invalid_reasons"] = model_invalid_reasons
 
-    beats_bh = m_stats["total_return_pct"] > bh_stats["total_return_pct"]
-    beats_ma = m_stats["total_return_pct"] > ma_stats["total_return_pct"]
-    # Approval rules remain UNCHANGED.
-    approved = bool(
-        not integrity_audit["suspicious"]
-        and n_trades >= 30
-        and m_stats["total_return_pct"] > 0.0
-        and 0.3 < m_stats["sharpe"] <= 4.0
-        and beats_bh
-        and beats_ma
-    )
+    # Stricter approved gate: MUST pass every real-data, 90d OOS, >=100 trades, PF>=1.25,
+    # Sharpe 0.8–3.5, deflated Sharpe>0, DD<=15%, expectancy>=+0.10%, 1.5x stress & baseline check!
+    approved = bool(model_valid and not integrity_audit["suspicious"] and beats_bh and beats_ma)
 
     if approved and model_valid:
         assessment = (

@@ -85,14 +85,24 @@ export function BotsPage() {
                   >
                     AI MODEL ACTIVE
                   </span>
-                ) : bot.execution_mode === "experimental_demo_auto" ? (
-                  <span
-                    className="pill warn"
-                    title="No valid ML model — trades using rule-based MTF fallback"
-                  >
-                    RULE FALLBACK (UNPROVEN)
-                  </span>
-                ) : null}
+                ) : (
+                  <>
+                    <span
+                      className="pill idle"
+                      title="No ML model passed the strict 90-day real-Binance OOS gate — AI stays Signal-Only"
+                    >
+                      AI SIGNAL-ONLY
+                    </span>
+                    {bot.execution_mode === "experimental_demo_auto" && (
+                      <span
+                        className="pill warn"
+                        title="Operator enabled Experimental Demo Auto — places demo trades using rule-based MTF fallback"
+                      >
+                        RULE FALLBACK (UNPROVEN)
+                      </span>
+                    )}
+                  </>
+                )}
                 <span
                   className={`pill ${
                     bot.kill_switch_triggered ? "danger" : bot.running ? "ok" : "idle"
