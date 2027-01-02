@@ -670,6 +670,24 @@ def build_dashboard_router(
                     "take_profit": t.take_profit,
                     "liquidation_price": t.liquidation_price,
                     "stop_order_id": t.stop_order_id,
+                    "tp_order_id": getattr(t, "tp_order_id", None),
+                    "accounting_status": (
+                        "pending"
+                        if (
+                            t.status == "closed"
+                            and (
+                                getattr(t, "accounting_status", "reconciled") == "pending"
+                                or t.exit_price is None
+                                or t.pnl is None
+                            )
+                        )
+                        else getattr(t, "accounting_status", "reconciled")
+                    ),
+                    "realized_pnl_source": getattr(t, "realized_pnl_source", None),
+                    "unproven": any(
+                        k in ((t.strategy_name or "").lower())
+                        for k in ("experimental", "fallback", "legacy", "test_demo")
+                    ),
                     "fee": t.fee,
                     "slippage": t.slippage,
                     "funding_paid": t.funding_paid,
@@ -856,6 +874,18 @@ def build_dashboard_router(
         from app.api.live_market import fetch_demo_income_reconciliation
 
         return fetch_demo_income_reconciliation(db)
+
+    @router.post("/account/backfill-accounting")
+    def api_backfill_accounting_now(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Backfill real exit price, fees, funding & PnL from Binance Demo history for all pending/downtime trades."""
+        from app.runtime.accounting import (
+            backfill_all_pending_closed_trades,
+            reconcile_db_vs_binance_income,
+        )
+
+        bf = backfill_all_pending_closed_trades(db)
+        rec = reconcile_db_vs_binance_income(db, alert_on_mismatch=True)
+        return {"backfill": bf, "reconciliation": rec}
 
     @router.get("/market/symbols")
     def get_live_market_symbols(

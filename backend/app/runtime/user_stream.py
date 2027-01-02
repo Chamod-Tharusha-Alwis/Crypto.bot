@@ -229,6 +229,8 @@ def process_user_data_event(
                 trade.pnl = round(net, 6)
                 trade.pnl_pct = round(net / notional, 6) if notional > 0 else 0.0
                 trade.status = "closed"
+                trade.accounting_status = "reconciled"
+                trade.realized_pnl_source = "user_stream"
                 trade.reason = exit_reason
                 trade.closed_at = evt_time
                 session.commit()
@@ -354,6 +356,8 @@ def process_user_data_event(
         trade.pnl = total_net
         trade.pnl_pct = round(total_net / orig_notional, 6) if orig_notional > 0 else 0.0
         trade.status = "closed"
+        trade.accounting_status = "reconciled"
+        trade.realized_pnl_source = "user_stream"
         trade.reason = exit_reason
         trade.closed_at = evt_time
         session.commit()
@@ -410,6 +414,8 @@ def process_user_data_event(
                 # Position is now FLAT on exchange! Mark closed cleanly & cancel leftover SL/TP.
                 # Leave exit_price/pnl as None (pending backfill) if ORDER_TRADE_UPDATE hasn't filled them yet!
                 trade.status = "closed"
+                if trade.exit_price is None or trade.pnl is None:
+                    trade.accounting_status = "pending"
                 if not trade.reason or "open" in trade.reason or "entry" in trade.reason:
                     trade.reason = "closed_via_account_update_pending_backfill"
                 elif "take_profit" in trade.reason:

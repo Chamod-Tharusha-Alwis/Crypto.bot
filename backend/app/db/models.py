@@ -145,6 +145,10 @@ class Trade(Base):
             name="ck_trades_futures_rules",
         ),
         CheckConstraint("account_env IN ('demo', 'real')", name="ck_trades_account_env"),
+        CheckConstraint(
+            "accounting_status IN ('pending', 'reconciled', 'estimated')",
+            name="ck_trades_accounting_status",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -161,6 +165,9 @@ class Trade(Base):
     broker_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     stop_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    tp_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    accounting_status: Mapped[str] = mapped_column(String(24), nullable=False, default="reconciled")
+    realized_pnl_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     qty: Mapped[float] = mapped_column(Float, nullable=False)
     entry_price: Mapped[float] = mapped_column(Float, nullable=False)

@@ -44,6 +44,16 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             pass
 
+    # Record process boot & detect unexpected crashes/OOM kills vs clean deploys
+    if os.environ.get("DISABLE_STARTUP_DB_SEED") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from app.runtime.lifecycle import record_app_startup
+
+            with get_session_factory()() as session:
+                record_app_startup(session)
+        except Exception:
+            pass
+
     # Reconcile open DB trades vs demo exchange positions & active stop-losses on startup.
     if os.environ.get("DISABLE_STARTUP_RECONCILE") != "1":
         try:
@@ -83,6 +93,14 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        try:
+            if os.environ.get("DISABLE_STARTUP_DB_SEED") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+                from app.runtime.lifecycle import record_app_clean_shutdown
+
+                with get_session_factory()() as session:
+                    record_app_clean_shutdown(session)
+        except Exception:
+            pass
         try:
             from app.runtime.user_stream import stop_global_user_stream
 

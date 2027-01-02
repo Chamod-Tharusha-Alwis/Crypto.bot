@@ -327,73 +327,18 @@ def fetch_demo_income_reconciliation(
     session: Session,
     futures_exchange: Any | None = None,
     limit: int = 500,
+    alert_on_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Reconcile PostgreSQL closed demo trades against Binance Demo Futures /fapi/v1/income history
-    (REALIZED_PNL, COMMISSION, FUNDING_FEE) for one consistent source of truth across all pages."""
-    assert_paper_demo_mode(get_settings().trading_mode)
-    settings = get_settings()
+    within $0.05 tolerance (REALIZED_PNL, COMMISSION, FUNDING_FEE)."""
+    from app.runtime.accounting import reconcile_db_vs_binance_income
 
-    closed_trades = list(
-        session.scalars(
-            select(Trade)
-            .where(Trade.account_env == ACCOUNT_ENV_DEMO, Trade.status == "closed")
-            .order_by(Trade.closed_at.asc())
-        ).all()
+    return reconcile_db_vs_binance_income(
+        session=session,
+        futures_exchange=futures_exchange,
+        limit=limit,
+        alert_on_mismatch=alert_on_mismatch,
     )
-    db_realized = sum(float(t.pnl or 0.0) for t in closed_trades)
-    db_fees = sum(float(t.fee or 0.0) for t in closed_trades)
-    db_funding = sum(float(t.funding_paid or 0.0) for t in closed_trades)
-    db_wins = sum(1 for t in closed_trades if float(t.pnl or 0.0) > 0)
-    db_win_rate = (db_wins / len(closed_trades)) if closed_trades else 0.0
-
-    ex_available = False
-    ex_realized = 0.0
-    ex_commission = 0.0
-    ex_funding = 0.0
-    ex_records = 0
-    ex_error: str | None = None
-
-    if futures_exchange is not None or (
-        settings.binance_demo_api_key and settings.binance_demo_api_secret
-    ):
-        try:
-            ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
-            if hasattr(ex, "fapiPrivateGetIncome"):
-                rows = ex.fapiPrivateGetIncome({"limit": max(1, min(int(limit), 1000))}) or []
-                ex_available = True
-                for r in rows if isinstance(rows, list) else []:
-                    if not isinstance(r, dict):
-                        continue
-                    itype = str(r.get("incomeType") or "").upper()
-                    val = _safe_float(r.get("income"), 0.0)
-                    if itype == "REALIZED_PNL":
-                        ex_realized += val
-                        ex_records += 1
-                    elif itype == "COMMISSION":
-                        ex_commission += val  # negative on Binance
-                    elif itype == "FUNDING_FEE":
-                        ex_funding += val
-        except Exception as exc:
-            ex_error = redact_text(str(exc))
-
-    ex_net = ex_realized + ex_commission + ex_funding
-    pnl_diff = (ex_net - db_realized) if ex_available else 0.0
-    return {
-        "exchange_income_available": ex_available,
-        "exchange_error": ex_error,
-        "db_closed_count": len(closed_trades),
-        "db_win_rate": round(db_win_rate, 4),
-        "db_net_pnl_usdt": round(db_realized, 4),
-        "db_fees_usdt": round(db_fees, 4),
-        "db_funding_usdt": round(db_funding, 4),
-        "exchange_realized_pnl_usdt": round(ex_realized, 4),
-        "exchange_fees_usdt": round(abs(ex_commission), 4),
-        "exchange_funding_usdt": round(ex_funding, 4),
-        "exchange_net_pnl_usdt": round(ex_net, 4),
-        "exchange_pnl_events": ex_records,
-        "net_pnl_diff_usdt": round(pnl_diff, 4),
-        "reconciled": bool(ex_available and abs(pnl_diff) <= 0.50),
-    }
 
 
 def fetch_demo_mark_prices(

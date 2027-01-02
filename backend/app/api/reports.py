@@ -106,6 +106,10 @@ def get_profit_report(
 
     closed = [t for t in filtered if t.status == "closed"]
     opened = [t for t in filtered if t.status == "open"]
+    pending_closed = [
+        t for t in closed if getattr(t, "accounting_status", "reconciled") == "pending" or t.pnl is None or t.exit_price is None
+    ]
+    reconciled_closed = [t for t in closed if t not in pending_closed]
 
     mark_map: dict[str, float] = {}
     if opened:
@@ -125,12 +129,12 @@ def get_profit_report(
         raw = (mk - float(t.entry_price)) * float(t.qty) if t.side == "long" else (float(t.entry_price) - mk) * float(t.qty)
         unrealized_pnl += raw - float(t.fee or 0.0) - float(t.funding_paid or 0.0)
 
-    net_profit = sum(float(t.pnl or 0.0) for t in closed)
+    net_profit = sum(float(t.pnl) for t in reconciled_closed if t.pnl is not None)
     total_fees = sum(float(t.fee or 0.0) for t in filtered)
     total_funding = sum(float(t.funding_paid or 0.0) for t in filtered)
     gross_profit = net_profit + sum(
         float(t.fee or 0.0) + float(t.slippage or 0.0) + float(t.funding_paid or 0.0)
-        for t in closed
+        for t in reconciled_closed
     )
 
     tp_count, tp_gained = 0, 0.0
@@ -139,7 +143,7 @@ def get_profit_report(
     manual_count, manual_pnl = 0, 0.0
     other_count, other_pnl = 0, 0.0
 
-    for t in closed:
+    for t in reconciled_closed:
         p = float(t.pnl or 0.0)
         bucket = classify_exit_bucket(t.reason)
         if bucket == "tp":
@@ -158,9 +162,9 @@ def get_profit_report(
             other_count += 1
             other_pnl += p
 
-    wins = [float(t.pnl or 0.0) for t in closed if float(t.pnl or 0.0) > 0]
-    losses = [float(t.pnl or 0.0) for t in closed if float(t.pnl or 0.0) < 0]
-    win_rate = (len(wins) / len(closed)) if closed else 0.0
+    wins = [float(t.pnl or 0.0) for t in reconciled_closed if float(t.pnl or 0.0) > 0]
+    losses = [float(t.pnl or 0.0) for t in reconciled_closed if float(t.pnl or 0.0) < 0]
+    win_rate = (len(wins) / len(reconciled_closed)) if reconciled_closed else 0.0
     avg_win = (sum(wins) / len(wins)) if wins else 0.0
     avg_loss = (sum(losses) / len(losses)) if losses else 0.0
     gross_w = sum(wins)
@@ -191,6 +195,39 @@ def get_profit_report(
             }
         )
 
+    # Per-strategy net PnL breakdown (Phase 6: separated per strategy + unproven experimental flag!)
+    strat_buckets: dict[str, list[Trade]] = {}
+    for t in reconciled_closed:
+        sname = (getattr(t, "strategy_name", None) or "").strip() or "legacy"
+        strat_buckets.setdefault(sname, []).append(t)
+    by_strategy: list[dict[str, Any]] = []
+    for sname, slist in sorted(strat_buckets.items()):
+        s_net = sum(float(x.pnl or 0.0) for x in slist)
+        s_fees = sum(float(x.fee or 0.0) for x in slist)
+        s_fund = sum(float(x.funding_paid or 0.0) for x in slist)
+        s_wins = [float(x.pnl or 0.0) for x in slist if float(x.pnl or 0.0) > 0]
+        s_losses = [float(x.pnl or 0.0) for x in slist if float(x.pnl or 0.0) < 0]
+        s_gw = sum(s_wins)
+        s_gl = abs(sum(s_losses))
+        s_pf = (s_gw / s_gl) if s_gl > 0 else (99.0 if s_gw > 0 else 0.0)
+        is_unproven = any(
+            k in sname.lower() for k in ("experimental", "fallback", "legacy", "test_demo")
+        )
+        by_strategy.append(
+            {
+                "strategy_name": sname,
+                "unproven": is_unproven,
+                "trades": len(slist),
+                "wins": len(s_wins),
+                "losses": len(s_losses),
+                "win_rate": round(len(s_wins) / len(slist), 4) if slist else 0.0,
+                "net_pnl_usdt": round(s_net, 4),
+                "fees_usdt": round(s_fees, 4),
+                "funding_usdt": round(s_fund, 4),
+                "profit_factor": round(s_pf, 4),
+            }
+        )
+
     rows = [
         {
             "id": t.id,
@@ -203,10 +240,19 @@ def get_profit_report(
             "exit_price": t.exit_price,
             "fee": round(float(t.fee or 0.0), 4),
             "funding_paid": round(float(t.funding_paid or 0.0), 4),
-            "pnl": round(float(t.pnl or 0.0), 4),
+            "pnl": round(float(t.pnl), 4) if t.pnl is not None else None,
+            "accounting_status": (
+                "pending"
+                if (getattr(t, "accounting_status", "reconciled") == "pending" or t.exit_price is None or t.pnl is None)
+                else getattr(t, "accounting_status", "reconciled")
+            ),
+            "unproven": any(
+                k in ((getattr(t, "strategy_name", None) or "").lower())
+                for k in ("experimental", "fallback", "legacy", "test_demo")
+            ),
             "exit_bucket": classify_exit_bucket(t.reason),
             "reason": t.reason,
-            "strategy_name": getattr(t, "strategy_name", None),
+            "strategy_name": getattr(t, "strategy_name", None) or "legacy",
             "opened_at": _ensure_utc(t.opened_at).isoformat() if t.opened_at else None,
             "closed_at": _ensure_utc(t.closed_at).isoformat() if t.closed_at else None,
         }
@@ -231,6 +277,7 @@ def get_profit_report(
             "total_fees_usdt": round(total_fees, 4),
             "total_funding_usdt": round(total_funding, 4),
             "closed_trades": len(closed),
+            "pending_trades": len(pending_closed),
             "open_trades": len(opened),
             "wins": len(wins),
             "losses": len(losses),
@@ -240,6 +287,7 @@ def get_profit_report(
             "profit_factor": round(profit_factor, 4),
             "max_drawdown_pct": round(max_dd, 6),
         },
+        "by_strategy": by_strategy,
         "breakdown": {
             "take_profit_hits": {"count": tp_count, "total_gained_usdt": round(tp_gained, 4)},
             "stop_loss_hits": {"count": sl_count, "total_lost_usdt": round(sl_lost, 4)},

@@ -44,9 +44,16 @@ _JOB_METADATA: tuple[dict[str, Any], ...] = (
     {
         "id": "sl_protection_watchdog_1m",
         "heartbeat_key": SL_WATCHDOG_WORKER_NAME,
-        "label": "Every-Minute Stop-Loss Protection Watchdog",
+        "label": "Every-Minute Order Sync & SL/TP Watchdog",
         "schedule": "Every 1 minute",
         "trigger": lambda: IntervalTrigger(minutes=1, timezone="UTC"),
+    },
+    {
+        "id": "accounting_reconcile_15m",
+        "heartbeat_key": "accounting_reconcile_15m",
+        "label": "15m Trade Backfill & $0.05 PnL Reconciliation",
+        "schedule": "Every 15 minutes",
+        "trigger": lambda: IntervalTrigger(minutes=15, timezone="UTC"),
     },
     {
         "id": "auto_run_30m_cycle",
@@ -500,6 +507,40 @@ def run_sl_watchdog_1m_job() -> dict[str, object]:
             return {"checked": False, "error": err}
 
 
+def run_accounting_reconcile_15m_job() -> dict[str, object]:
+    """Every-15m accounting backfill + strict $0.05 DB-vs-Binance income reconciliation."""
+    with get_session_factory()() as session:
+        try:
+            from app.runtime.accounting import (
+                backfill_all_pending_closed_trades,
+                reconcile_db_vs_binance_income,
+            )
+
+            bf = backfill_all_pending_closed_trades(session)
+            rec = reconcile_db_vs_binance_income(session, alert_on_mismatch=True)
+            mismatch = bool(rec.get("exchange_income_available") and not rec.get("reconciled"))
+            err_msg = (
+                f"PnL diff=${rec.get('net_pnl_diff_usdt', 0):+.4f} (pending={rec.get('db_pending_count', 0)})"
+                if mismatch
+                else None
+            )
+            update_heartbeat(
+                session,
+                "accounting_reconcile_15m",
+                status="degraded" if mismatch else "running",
+                last_decision="MISMATCH" if mismatch else "RECONCILED",
+                last_error=err_msg,
+            )
+            return {"backfill": bf, "reconciliation": rec}
+        except Exception as exc:
+            err = redact_text(str(exc))
+            update_heartbeat(session, "accounting_reconcile_15m", status="degraded", last_error=err)
+            from app.observability.alerts import dispatch_alert
+
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"15m accounting reconcile failed: {err}")
+            return {"status": "error", "error": err}
+
+
 def create_weekly_scheduler(
     job_func: Callable[[], object] = run_weekly_retraining_cycle,
     daily_email_func: Callable[[], object] = run_daily_summary_job,
@@ -507,6 +548,7 @@ def create_weekly_scheduler(
     auto_30m_func: Callable[[], object] = run_30m_auto_trading_job,
     daily_retrain_func: Callable[[], object] = run_daily_retraining_job,
     sl_watchdog_func: Callable[[], object] = run_sl_watchdog_1m_job,
+    accounting_15m_func: Callable[[], object] = run_accounting_reconcile_15m_job,
 ) -> BackgroundScheduler:
     """Create BackgroundScheduler with:
     0. Every-minute Stop-Loss Protection Watchdog
@@ -521,6 +563,13 @@ def create_weekly_scheduler(
         sl_watchdog_func,
         trigger=IntervalTrigger(minutes=1, timezone="UTC"),
         id="sl_protection_watchdog_1m",
+        replace_existing=True,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        accounting_15m_func,
+        trigger=IntervalTrigger(minutes=15, timezone="UTC"),
+        id="accounting_reconcile_15m",
         replace_existing=True,
         max_instances=1,
     )

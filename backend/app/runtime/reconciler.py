@@ -330,6 +330,8 @@ def reconcile_positions_after_restart(
     for sym, tr in db_by_sym.items():
         if sym not in ex_by_sym:
             tr.status = "closed"
+            if tr.exit_price is None or tr.pnl is None:
+                tr.accounting_status = "pending"
             if not tr.reason or "open" in tr.reason or "entry" in tr.reason:
                 tr.reason = "reconciled_closed_during_downtime"
             if tr.closed_at is None:
@@ -347,7 +349,7 @@ def reconcile_positions_after_restart(
                 except Exception as exc:
                     report.warnings.append(f"Accounting backfill deferred for {sym}: {exc}")
             report.closed_in_db.append(sym)
-            msg = f"Reconciliation: {sym}/{market_type} was open in DB but flat on demo exchange; marked closed (reason={tr.reason})."
+            msg = f"Reconciliation: {sym}/{market_type} was open in DB but flat on demo exchange; marked closed (reason={tr.reason}, accounting={tr.accounting_status})."
             record_system_log(session, "WARNING", "reconciler", msg)
             dispatch_alert(session, "WARNING", "position_reconciliation", msg)
 

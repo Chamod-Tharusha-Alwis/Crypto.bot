@@ -320,6 +320,7 @@ class RuntimeSupervisor:
         assert_paper_demo_mode(get_settings().trading_mode)
         try:
             cancel_sym_fn = None
+            backfill_fn = None
             if exchange_positions is None or exchange_stop_orders is None:
                 ex_pos, ex_stops = fetch_demo_exchange_snapshots_safe(market_type=market_type)
                 if market_type == MARKET_TYPE_FUTURES:
@@ -330,13 +331,18 @@ class RuntimeSupervisor:
                                 _ccxt_symbol,
                                 cancel_all_symbol_exit_orders,
                             )
+                            from app.runtime.accounting import backfill_closed_trade_from_binance
 
                             _ex_for_cancel = build_binance_demo_client(MARKET_TYPE_FUTURES)
                             cancel_sym_fn = lambda s: cancel_all_symbol_exit_orders(
                                 _ex_for_cancel, _ccxt_symbol(s, MARKET_TYPE_FUTURES), s
                             )
+                            backfill_fn = lambda sess, tr: backfill_closed_trade_from_binance(
+                                sess, tr, futures_exchange=_ex_for_cancel
+                            )
                         except Exception:
                             cancel_sym_fn = None
+                            backfill_fn = None
             else:
                 ex_pos, ex_stops = exchange_positions, exchange_stop_orders
 
@@ -348,7 +354,22 @@ class RuntimeSupervisor:
                 place_stop_fn=place_stop_fn,
                 close_position_fn=close_position_fn,
                 cancel_symbol_orders_fn=cancel_sym_fn,
+                backfill_closed_trade_fn=backfill_fn,
             )
+            # Also backfill any previously pending downtime-reconciled trades from Binance history
+            if exchange_positions is None and market_type == MARKET_TYPE_FUTURES and backfill_fn is not None:
+                try:
+                    from app.runtime.accounting import (
+                        backfill_all_pending_closed_trades,
+                        reconcile_db_vs_binance_income,
+                    )
+
+                    backfill_all_pending_closed_trades(session, futures_exchange=_ex_for_cancel)
+                    reconcile_db_vs_binance_income(
+                        session, futures_exchange=_ex_for_cancel, alert_on_mismatch=True
+                    )
+                except Exception:
+                    pass
             # Also run SL watchdog (restore once / fail-close if missing) + audit 1 SL / 1 TP & clean confirmed orphans
             if exchange_positions is None and market_type == MARKET_TYPE_FUTURES:
                 try:
