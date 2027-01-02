@@ -559,11 +559,98 @@ def run_system_preflight(
         )
         _add(
             "stop_loss_protection",
-            "Stop-Loss Protection",
+            "Stop-Loss & TP Protection",
             "OK",
             f"All {open_cnt} open demo position(s) have verified stop-loss protection{wd_note}.",
             "None",
             critical=True,
+        )
+
+    # 14. Order Sync & Binance Demo User Data Stream
+    from app.runtime.user_stream import get_user_stream_status
+
+    us_st = get_user_stream_status()
+    if us_st.get("connected"):
+        _add(
+            "order_sync_stream",
+            "Order Sync & User Data Stream",
+            "OK",
+            f"User Data Stream connected (events={us_st.get('events_processed', 0)}, reconnects={us_st.get('reconnect_count', 0)}); 1m reconcile active.",
+            "None",
+            critical=False,
+        )
+    elif int(us_st.get("consecutive_failures") or 0) >= 3:
+        _add(
+            "order_sync_stream",
+            "Order Sync & User Data Stream",
+            "Warning",
+            f"User Data Stream failing ({us_st.get('consecutive_failures')} disconnects): {us_st.get('last_error') or 'disconnected'}. Falling back to 1m REST reconcile.",
+            "Check outbound WSS access to demo-fstream.binance.com and BINANCE_DEMO_API_KEY.",
+            critical=False,
+        )
+    else:
+        _add(
+            "order_sync_stream",
+            "Order Sync & User Data Stream",
+            "OK" if not (settings.binance_demo_api_key and settings.binance_demo_api_secret) else "Warning",
+            (
+                "1m REST reconciliation active (User Data Stream idle: no demo API keys)."
+                if not (settings.binance_demo_api_key and settings.binance_demo_api_secret)
+                else f"User Data Stream disconnected ({us_st.get('last_error') or 'starting'}); 1m REST reconciliation active."
+            ),
+            "None" if not settings.binance_demo_api_key else "Verify User Data Stream reconnects cleanly in backend logs.",
+            critical=False,
+        )
+
+    # 15. Accounting & $0.05 PnL Reconciliation
+    from app.runtime.accounting import (
+        PNL_MISMATCH_TOLERANCE_USDT,
+        get_last_pnl_reconciliation_report,
+    )
+
+    pending_cnt = int(
+        session.scalar(
+            select(func.count(Trade.id)).where(
+                Trade.account_env == "demo",
+                Trade.status == "closed",
+                (Trade.accounting_status == "pending") | Trade.exit_price.is_(None) | Trade.pnl.is_(None),
+            )
+        )
+        or 0
+    )
+    pnl_rep = get_last_pnl_reconciliation_report()
+    if pnl_rep and pnl_rep.get("exchange_income_available") and not pnl_rep.get("reconciled"):
+        diff_v = float(pnl_rep.get("net_pnl_diff_usdt") or 0.0)
+        _add(
+            "pnl_reconciliation",
+            "Accounting & $0.05 PnL Sync",
+            "Warning",
+            f"PnL mismatch vs Binance Demo income: diff=${diff_v:+.4f} (> ${PNL_MISMATCH_TOLERANCE_USDT:.2f}) or pending={pending_cnt}.",
+            "Click Backfill Accounting on History or run POST /api/account/backfill-accounting.",
+            critical=False,
+        )
+    elif pending_cnt > 0:
+        _add(
+            "pnl_reconciliation",
+            "Accounting & $0.05 PnL Sync",
+            "Warning",
+            f"{pending_cnt} closed demo trade(s) still awaiting Binance history backfill ('pending').",
+            "Wait for 15m accounting job or click Backfill Accounting on History.",
+            critical=False,
+        )
+    else:
+        detail = (
+            f"DB net PnL matches Binance Demo income within ${PNL_MISMATCH_TOLERANCE_USDT:.2f} (diff=${float(pnl_rep.get('net_pnl_diff_usdt') or 0.0):+.4f})."
+            if (pnl_rep and pnl_rep.get("exchange_income_available"))
+            else "0 pending closed trades; 15m $0.05 Binance income reconciliation scheduled."
+        )
+        _add(
+            "pnl_reconciliation",
+            "Accounting & $0.05 PnL Sync",
+            "OK",
+            detail,
+            "None",
+            critical=False,
         )
 
     failed_critical = [c for c in checks if c["status"] == "Failed" and c["critical"]]

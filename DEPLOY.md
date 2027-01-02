@@ -89,7 +89,7 @@ docker compose -f docker-compose.prod.yml ps
 docker compose -f docker-compose.prod.yml exec backend alembic current
 ```
 
-Expected Alembic head: `0015_v3_hardening (head)`.
+Expected Alembic head: `0016_accounting_and_tp_id (head)`.
 
 ---
 
