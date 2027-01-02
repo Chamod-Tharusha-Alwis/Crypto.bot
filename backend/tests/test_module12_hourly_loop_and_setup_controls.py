@@ -203,18 +203,18 @@ def test_supervisor_hourly_cycle_enforces_signal_only_approval_pause_and_idempot
         assert res_pause["safety_decision"]["active_stop_losses_preserved"] is True
         assert len(fake_ex.orders) == 0
 
-        # 5. Calm news + approved model + auto_demo -> executes ONCE (entry + SL = 2 calls),
-        #    and re-running the same bar is IDEMPOTENT (still 2 calls total, zero duplicate orders!).
+        # 5. Calm news + approved model + auto_demo -> executes ONCE (entry + SL + TP = 3 calls),
+        #    and re-running the same bar is IDEMPOTENT (still 3 calls total, zero duplicate orders!).
         sup.run_hourly_cycle(
             session, collect_data=False, news_fetcher=calm_news, executor_factory=ex_factory, now_utc=now
         )
-        assert len(fake_ex.orders) == 2
+        assert len(fake_ex.orders) == 3
         sup.run_hourly_cycle(
             session, collect_data=False, news_fetcher=calm_news, executor_factory=ex_factory, now_utc=now
         )
-        assert len(fake_ex.orders) == 2
+        assert len(fake_ex.orders) == 3
         trades = session.scalars(select(Trade)).all()
-        assert len(trades) == 1 and trades[0].stop_order_id is not None
+        assert len(trades) == 1 and trades[0].stop_order_id is not None and trades[0].tp_order_id is not None
 
         hb = session.get(RuntimeHeartbeat, HOURLY_WORKER_NAME)
         assert hb is not None and hb.cycle_count >= 5

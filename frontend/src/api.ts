@@ -40,6 +40,10 @@ export interface TradeItem {
   take_profit: number | null;
   liquidation_price: number | null;
   stop_order_id: string | null;
+  tp_order_id?: string | null;
+  accounting_status?: "pending" | "reconciled" | "estimated";
+  realized_pnl_source?: string | null;
+  unproven?: boolean;
   fee: number;
   slippage: number;
   funding_paid: number;
@@ -1005,6 +1009,7 @@ export interface ProfitReportResponse {
     total_fees_usdt: number;
     total_funding_usdt: number;
     closed_trades: number;
+    pending_trades?: number;
     open_trades: number;
     wins: number;
     losses: number;
@@ -1014,6 +1019,18 @@ export interface ProfitReportResponse {
     profit_factor: number;
     max_drawdown_pct: number;
   };
+  by_strategy?: Array<{
+    strategy_name: string;
+    unproven: boolean;
+    trades: number;
+    wins: number;
+    losses: number;
+    win_rate: number;
+    net_pnl_usdt: number;
+    fees_usdt: number;
+    funding_usdt: number;
+    profit_factor: number;
+  }>;
   breakdown: {
     take_profit_hits: { count: number; total_gained_usdt: number };
     stop_loss_hits: { count: number; total_lost_usdt: number };
@@ -1038,7 +1055,9 @@ export interface ProfitReportResponse {
     exit_price: number | null;
     fee: number;
     funding_paid: number;
-    pnl: number;
+    pnl: number | null;
+    accounting_status?: "pending" | "reconciled" | "estimated";
+    unproven?: boolean;
     exit_bucket: string;
     reason: string | null;
     strategy_name: string | null;
@@ -1426,9 +1445,12 @@ export function triggerAdminGlobalKillSwitch(
 }
 
 export interface IncomeReconciliationResponse {
+  checked_at_utc?: string;
   exchange_income_available: boolean;
   exchange_error: string | null;
+  tolerance_usdt?: number;
   db_closed_count: number;
+  db_pending_count?: number;
   db_win_rate: number;
   db_net_pnl_usdt: number;
   db_fees_usdt: number;
@@ -1444,6 +1466,19 @@ export interface IncomeReconciliationResponse {
 
 export function fetchIncomeReconciliation(): Promise<IncomeReconciliationResponse> {
   return apiRequest("/api/account/reconcile-income");
+}
+
+export function backfillAccountingNow(): Promise<{
+  backfill: {
+    checked_count: number;
+    backfilled_count: number;
+    backfilled_trade_ids: number[];
+    still_pending_count: number;
+    still_pending_trade_ids: number[];
+  };
+  reconciliation: IncomeReconciliationResponse;
+}> {
+  return apiRequest("/api/account/backfill-accounting", { method: "POST" });
 }
 
 export async function changeMyPassword(

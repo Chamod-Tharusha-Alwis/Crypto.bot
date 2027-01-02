@@ -47,6 +47,13 @@ export function LivePositionsTable({
             const tpCnt = pos.tp_order_count ?? (pos.tp_verified_on_exchange ? 1 : 0);
             const exactOk = pos.exchange_orders_checked && slCnt === 1 && tpCnt === 1;
             const hasExtra = (pos.extra_orders_count ?? 0) > 0;
+            const stratLower = (pos.strategy_name || "legacy").toLowerCase();
+            const isUnproven =
+              pos.score_source === "rule_score" ||
+              stratLower.includes("experimental") ||
+              stratLower.includes("fallback") ||
+              stratLower.includes("legacy") ||
+              stratLower.includes("test_demo");
 
             return (
               <tr
@@ -60,6 +67,15 @@ export function LivePositionsTable({
                     <span className={`pill ${pos.side === "long" ? "ok" : "danger"}`}>
                       {pos.side.toUpperCase()}
                     </span>
+                    {pos.source === "db_only" && (
+                      <span
+                        className="pill warn"
+                        style={{ marginLeft: 4 }}
+                        title="DB shows open but Binance Demo did not return a live position — sync pending"
+                      >
+                        SYNC CHECK
+                      </span>
+                    )}
                   </div>
                   <span className="lev-sub">
                     {pos.qty.toFixed(4)} · {pos.source || pos.market_type}
@@ -133,6 +149,15 @@ export function LivePositionsTable({
                 <td>
                   <div>
                     <strong>{pos.strategy_name || "legacy"}</strong>
+                    {isUnproven && (
+                      <span
+                        className="pill warn"
+                        style={{ marginLeft: 4 }}
+                        title="Unproven experimental / rule fallback — not a walk-forward approved strategy"
+                      >
+                        UNPROVEN
+                      </span>
+                    )}
                     {pos.timeframe && <span className="lev-sub" style={{ marginLeft: 4 }}>({pos.timeframe})</span>}
                     {pos.model_confidence != null ? (
                       pos.score_source === "ml_model" ? (

@@ -61,6 +61,9 @@ export function OverviewPage() {
 
   const safety = overview?.latest_safety_decision;
   const schedOk = !(overview?.scheduler_jobs ?? []).some((j) => Boolean(j.last_error));
+  const pendingAccountingCount = (overview?.trades ?? []).filter(
+    (t) => t.status === "closed" && (t.accounting_status === "pending" || t.exit_price == null || t.pnl == null)
+  ).length;
 
   async function runBotAction(fn: () => Promise<unknown>, msg: string) {
     setBusy(true);
@@ -79,6 +82,34 @@ export function OverviewPage() {
 
   return (
     <>
+      {account?.degraded && (
+        <div className="inline-warn" role="status" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <span>
+            <strong>Stale / Degraded Exchange Sync:</strong>{" "}
+            {account.degraded_reason || "Binance Demo temporarily unreachable — showing last cached state."}
+          </span>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void refreshAll(false)}>
+              Retry Sync
+            </button>
+            <button type="button" className="btn-ghost btn-sm" onClick={() => navigate("/system-health")}>
+              System Health →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingAccountingCount > 0 && (
+        <div className="inline-warn" role="status" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <span>
+            <strong>{pendingAccountingCount} closed trade(s) pending accounting backfill</strong> — unknown exit/PnL values are shown as Pending (never $0.00).
+          </span>
+          <button type="button" className="btn-ghost btn-sm" onClick={() => navigate("/history")}>
+            Open History &amp; Backfill →
+          </button>
+        </div>
+      )}
+
       {/* KPI Strip */}
       <section className="kpi-strip tabular" aria-label="Account Key Metrics">
         <div className="kpi-card">

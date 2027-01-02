@@ -4,6 +4,7 @@ import {
   type IncomeReconciliationResponse,
   type ProfitReportResponse,
   type TradeItem,
+  backfillAccountingNow,
   fetchIncomeReconciliation,
   fetchProfitReport,
 } from "../api";
@@ -13,15 +14,32 @@ import { PerformanceTab } from "../components/PerformanceTab";
 import { useAppData } from "../context/AppDataContext";
 import { fmtPct, fmtPrice, fmtUsd, fmtUtc } from "../utils/format";
 
+function isTradeUnproven(t: TradeItem): boolean {
+  if (t.unproven) return true;
+  const s = (t.strategy_name || "legacy").toLowerCase();
+  return (
+    s.includes("experimental") ||
+    s.includes("fallback") ||
+    s.includes("legacy") ||
+    s.includes("test_demo")
+  );
+}
+
+function isTradeAccountingPending(t: TradeItem): boolean {
+  return t.accounting_status === "pending" || t.exit_price == null || t.pnl == null;
+}
+
 export function HistoryPage() {
-  const { overview, livePositions, loading, setFocusedChart } = useAppData();
+  const { overview, livePositions, loading, setFocusedChart, setNotice, setError, refreshAll } = useAppData();
   const navigate = useNavigate();
   const [range, setRange] = useState<string>("30d");
   const [sideFilter, setSideFilter] = useState<string>("all");
   const [coinFilter, setCoinFilter] = useState<string>("");
   const [botFilter, setBotFilter] = useState<string>("");
   const [report, setReport] = useState<ProfitReportResponse | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
   const [incomeRecon, setIncomeRecon] = useState<IncomeReconciliationResponse | null>(null);
+  const [backfilling, setBackfilling] = useState<boolean>(false);
 
   useEffect(() => {
     fetchIncomeReconciliation()
@@ -30,6 +48,7 @@ export function HistoryPage() {
   }, [overview?.summary.closed_trades]);
 
   useEffect(() => {
+    setReportError(null);
     fetchProfitReport({
       range,
       direction: sideFilter,
@@ -37,8 +56,33 @@ export function HistoryPage() {
       bot: botFilter || undefined,
     })
       .then((r) => setReport(r))
-      .catch(() => null);
+      .catch((e) => setReportError(e instanceof Error ? e.message : "Failed to load profit report"));
   }, [range, sideFilter, coinFilter, botFilter, overview?.summary.closed_trades]);
+
+  async function handleBackfillAccounting() {
+    setBackfilling(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await backfillAccountingNow();
+      setIncomeRecon(res.reconciliation);
+      setNotice(
+        `Accounting backfill complete: ${res.backfill.backfilled_count} updated, ${res.backfill.still_pending_count} still pending.`
+      );
+      const updatedReport = await fetchProfitReport({
+        range,
+        direction: sideFilter,
+        coin: coinFilter.trim() || undefined,
+        bot: botFilter || undefined,
+      });
+      setReport(updatedReport);
+      await refreshAll(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Accounting backfill failed");
+    } finally {
+      setBackfilling(false);
+    }
+  }
 
   const closedTrades = useMemo(
     () =>
@@ -81,10 +125,10 @@ export function HistoryPage() {
           t.leverage,
           t.qty,
           t.entry_price,
-          t.exit_price ?? "",
+          t.exit_price ?? "pending",
           t.fee,
           t.funding_paid,
-          t.pnl,
+          t.pnl ?? "pending",
           t.exit_bucket,
           JSON.stringify(t.reason ?? ""),
           t.opened_at ?? "",
@@ -130,20 +174,43 @@ export function HistoryPage() {
       key: "prices",
       header: "Entry → Exit",
       sortValue: (t) => t.entry_price,
-      render: (t) => `$${fmtPrice(t.entry_price)} → $${fmtPrice(t.exit_price)}`,
+      render: (t) => (
+        <span>
+          ${fmtPrice(t.entry_price)} →{" "}
+          {t.exit_price == null || t.accounting_status === "pending" ? (
+            <span className="pill warn" title="Waiting for Binance Demo trade fill history backfill">
+              Pending
+            </span>
+          ) : (
+            `$${fmtPrice(t.exit_price)}`
+          )}
+        </span>
+      ),
     },
     {
       key: "costs",
       header: "Fees / Funding",
       sortValue: (t) => t.fee + t.funding_paid,
-      render: (t) => `${fmtUsd(t.fee)} / ${fmtUsd(t.funding_paid)}`,
+      render: (t) =>
+        isTradeAccountingPending(t) ? (
+          <span className="muted">Pending</span>
+        ) : (
+          `${fmtUsd(t.fee)} / ${fmtUsd(t.funding_paid)}`
+        ),
     },
     {
       key: "pnl",
       header: "Net PnL",
-      sortValue: (t) => t.pnl ?? 0,
+      sortValue: (t) => (isTradeAccountingPending(t) ? Number.NEGATIVE_INFINITY : (t.pnl ?? 0)),
       render: (t) => {
-        const v = t.pnl ?? 0;
+        if (isTradeAccountingPending(t)) {
+          return (
+            <span className="pill warn" title="Realized PnL not yet synced from Binance Demo history — never shown as $0.00">
+              Pending
+            </span>
+          );
+        }
+        const v = t.pnl as number;
         return (
           <strong className={v >= 0 ? "pos" : "neg"}>
             {v >= 0 ? "▲ " : "▼ "}
@@ -155,20 +222,29 @@ export function HistoryPage() {
     {
       key: "strategy",
       header: "Strategy / Entry",
-      sortValue: (t) => t.strategy_name ?? "",
-      render: (t) =>
-        t.strategy_name ? (
+      sortValue: (t) => t.strategy_name ?? "legacy",
+      render: (t) => {
+        const unproven = isTradeUnproven(t);
+        return (
           <div>
-            <strong>{t.strategy_name}</strong>
+            <strong>{t.strategy_name || "legacy"}</strong>
+            {unproven && (
+              <span
+                className="pill warn"
+                style={{ marginLeft: 4 }}
+                title="Unproven experimental / fallback trade — not a walk-forward approved strategy"
+              >
+                UNPROVEN
+              </span>
+            )}
             <span className="lev-sub">
               {t.strategy_version ? `v${t.strategy_version}` : ""}
               {t.timeframe ? ` · ${t.timeframe}` : ""}
               {t.confidence != null ? ` · ${(t.confidence * 100).toFixed(0)}%` : ""}
             </span>
           </div>
-        ) : (
-          <span className="muted">—</span>
-        ),
+        );
+      },
     },
     {
       key: "reason",
@@ -250,6 +326,8 @@ export function HistoryPage() {
           </div>
         </div>
 
+        {reportError && <div className="error-bar" style={{ marginBottom: 10 }}>{reportError}</div>}
+
         <div className="perf-kpi-grid tabular">
           <div className="perf-kpi-card">
             <span className="muted">Net Profit (After Costs)</span>
@@ -258,6 +336,7 @@ export function HistoryPage() {
             </span>
             <span className="muted">
               Unrealized: {fmtUsd(s?.unrealized_pnl_usdt ?? 0, true)} · Fees {fmtUsd(s?.total_fees_usdt ?? 0)}
+              {(s?.pending_trades ?? 0) > 0 ? ` · ${s?.pending_trades} pending` : ""}
             </span>
           </div>
           <div className="perf-kpi-card">
@@ -293,6 +372,51 @@ export function HistoryPage() {
           </div>
         </div>
 
+        {report?.by_strategy && report.by_strategy.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <h3 style={{ margin: "0 0 6px", fontSize: 12.5, fontWeight: 700 }}>
+              Net PnL by Strategy (After Fees &amp; Funding)
+            </h3>
+            <div className="table-scroll">
+              <table className="tabular">
+                <thead>
+                  <tr>
+                    <th>Strategy</th>
+                    <th>Validation Status</th>
+                    <th>Trades (W/L)</th>
+                    <th>Win Rate</th>
+                    <th>Fees / Funding</th>
+                    <th>Profit Factor</th>
+                    <th>Net PnL</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {report.by_strategy.map((row) => (
+                    <tr key={row.strategy_name}>
+                      <td><strong>{row.strategy_name}</strong></td>
+                      <td>
+                        <span className={`pill ${row.unproven ? "warn" : "ok"}`}>
+                          {row.unproven ? "UNPROVEN" : "VALIDATED"}
+                        </span>
+                      </td>
+                      <td>{row.trades} ({row.wins}W / {row.losses}L)</td>
+                      <td>{fmtPct(row.win_rate, false, 1)}</td>
+                      <td>{fmtUsd(row.fees_usdt)} / {fmtUsd(row.funding_usdt)}</td>
+                      <td>{row.profit_factor.toFixed(2)}</td>
+                      <td className={row.net_pnl_usdt >= 0 ? "pos" : "neg"}>
+                        <strong>
+                          {row.net_pnl_usdt >= 0 ? "▲ " : "▼ "}
+                          {fmtUsd(row.net_pnl_usdt, true)}
+                        </strong>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {incomeRecon && (
           <div
             className="muted tabular"
@@ -309,28 +433,39 @@ export function HistoryPage() {
             }}
           >
             <div>
-              <strong>Binance Demo Income Reconciliation:</strong>{" "}
+              <strong>Binance Demo Income Reconciliation (tol ±${(incomeRecon.tolerance_usdt ?? 0.05).toFixed(2)}):</strong>{" "}
               DB Net {fmtUsd(incomeRecon.db_net_pnl_usdt, true)} (fees {fmtUsd(incomeRecon.db_fees_usdt)},{" "}
-              {incomeRecon.db_closed_count} closed) vs Exchange Net{" "}
+              {incomeRecon.db_closed_count} closed
+              {(incomeRecon.db_pending_count ?? 0) > 0 ? `, ${incomeRecon.db_pending_count} pending` : ""}) vs Exchange Net{" "}
               {incomeRecon.exchange_income_available
                 ? `${fmtUsd(incomeRecon.exchange_net_pnl_usdt, true)} (fees ${fmtUsd(incomeRecon.exchange_fees_usdt)}, funding ${fmtUsd(incomeRecon.exchange_funding_usdt, true)})`
                 : "Unavailable"}
             </div>
-            <span
-              className={`pill ${
-                !incomeRecon.exchange_income_available
-                  ? "warn"
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                disabled={backfilling}
+                onClick={() => void handleBackfillAccounting()}
+              >
+                {backfilling ? "Backfilling..." : "Backfill Accounting"}
+              </button>
+              <span
+                className={`pill ${
+                  !incomeRecon.exchange_income_available
+                    ? "warn"
+                    : incomeRecon.reconciled
+                    ? "ok"
+                    : "danger"
+                }`}
+              >
+                {!incomeRecon.exchange_income_available
+                  ? "EXCHANGE OFFLINE"
                   : incomeRecon.reconciled
-                  ? "ok"
-                  : "danger"
-              }`}
-            >
-              {!incomeRecon.exchange_income_available
-                ? "EXCHANGE OFFLINE"
-                : incomeRecon.reconciled
-                ? "RECONCILED"
-                : `DIFF ${fmtUsd(incomeRecon.net_pnl_diff_usdt, true)}`}
-            </span>
+                  ? `RECONCILED ≤ $${(incomeRecon.tolerance_usdt ?? 0.05).toFixed(2)}`
+                  : `MISMATCH ${fmtUsd(incomeRecon.net_pnl_diff_usdt, true)}`}
+              </span>
+            </div>
           </div>
         )}
       </section>

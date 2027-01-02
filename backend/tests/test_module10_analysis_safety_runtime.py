@@ -286,11 +286,12 @@ def test_idempotent_no_duplicate_orders_and_position_reconciliation_after_restar
         ex = _IdempotentFakeExchange()
         executor = BinanceDemoExecutor(MARKET_TYPE_FUTURES, exchange=ex)
 
-        # Submit twice (simulating restart/retry) -> exchange called ONLY ONCE (entry + SL = 2 calls total)!
+        # Submit twice (simulating restart/retry) -> exchange called ONLY ONCE (entry + SL + TP = 3 calls total)!
         t1 = executor.execute(session, dec, client_order_id=cid)
         t2 = executor.execute(session, dec, client_order_id=cid)
         assert t1.id == t2.id
-        assert ex.order_count == 2
+        assert ex.order_count == 3
+        assert t1.stop_order_id is not None and t1.tp_order_id is not None
 
         # Reconciliation Scenario A: BTCUSDT closed offline while ETHUSDT is orphan open with NO stop-loss -> fail-close ETHUSDT!
         closed_calls: list[str] = []
