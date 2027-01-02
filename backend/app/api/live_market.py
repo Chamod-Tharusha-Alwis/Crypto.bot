@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import math
+import threading
 import time
 from typing import Any
 import uuid
@@ -65,10 +66,28 @@ DEMO_FAPI_BOOK_TICKER_URL = "https://demo-fapi.binance.com/fapi/v1/ticker/bookTi
 ALLOWED_CHART_TIMEFRAMES: frozenset[str] = frozenset({"15m", "30m", "1h", "4h"})
 TIMEFRAME_SECONDS: dict[str, int] = {"15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}
 
-# Lightweight in-memory TTL cache for full-market screener & mark prices (avoids rate limits)
+# Lightweight in-memory single-flight TTL caches (prevent 502 pileups & Binance Demo rate limits)
 _SYMBOLS_CACHE: dict[str, Any] = {"ts": 0.0, "all": [], "shortlist": []}
 _MARK_PRICE_CACHE: dict[str, Any] = {"ts": 0.0, "prices": {}}
+_EXCHANGE_POSITIONS_LOCK = threading.Lock()
+_EXCHANGE_POSITIONS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_EXCHANGE_BALANCE_LOCK = threading.Lock()
+_EXCHANGE_BALANCE_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+LIVE_POSITIONS_CACHE_TTL_SECONDS = 5.0
+LIVE_ACCOUNT_CACHE_TTL_SECONDS = 5.0
 _TICKER_STALE_SECONDS = 15.0
+
+
+def invalidate_live_market_caches() -> None:
+    """Immediately invalidate exchange position/balance TTL caches after any trade/reconcile mutation."""
+    with _EXCHANGE_POSITIONS_LOCK:
+        _EXCHANGE_POSITIONS_CACHE["ts"] = 0.0
+        _EXCHANGE_POSITIONS_CACHE["data"] = None
+    with _EXCHANGE_BALANCE_LOCK:
+        _EXCHANGE_BALANCE_CACHE["ts"] = 0.0
+        _EXCHANGE_BALANCE_CACHE["data"] = None
+    _MARK_PRICE_CACHE["ts"] = 0.0
+    _MARK_PRICE_CACHE["prices"] = {}
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
@@ -235,33 +254,93 @@ def fetch_live_account_summary(
             "Binance Demo API keys not configured in .env; showing DB-only risk metrics."
         )
     else:
-        # 1. Futures balance
-        try:
-            fx = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
-            f_bal = fx.fetch_balance()
-            futures_metrics = parse_binance_demo_futures_balance(f_bal)
-            # Track active non-zero exchange positions using the same normalized (symbol, market_type) key
-            info_pos = (f_bal.get("info") or {}).get("positions") if isinstance(f_bal, dict) else None
-            if isinstance(info_pos, list):
-                for p in info_pos:
-                    if abs(_safe_float(p.get("positionAmt"))) > 0:
-                        norm_s = normalize_exchange_symbol(p.get("symbol"))
-                        if norm_s:
-                            exchange_open_keys.add((norm_s, MARKET_TYPE_FUTURES))
-        except Exception as exc:
-            degraded = True
-            degraded_reasons.append(f"Futures demo balance unavailable: {redact_text(str(exc))}")
+        use_bal_cache = futures_exchange is None and spot_exchange is None
+        cached_bal = None
+        if use_bal_cache:
+            with _EXCHANGE_BALANCE_LOCK:
+                now_m = time.monotonic()
+                if (
+                    _EXCHANGE_BALANCE_CACHE["data"] is not None
+                    and (now_m - float(_EXCHANGE_BALANCE_CACHE["ts"])) < LIVE_ACCOUNT_CACHE_TTL_SECONDS
+                ):
+                    cached_bal = _EXCHANGE_BALANCE_CACHE["data"]
+                else:
+                    # Single-flight refresh under lock so concurrent polls coalesce into 1 exchange call
+                    _degraded_local = False
+                    _reasons_local: list[str] = []
+                    _fut_m = dict(futures_metrics)
+                    _spot_avail = 0.0
+                    _spot_tot = 0.0
+                    _ex_keys: set[tuple[str, str]] = set()
+                    try:
+                        fx = build_binance_demo_client(MARKET_TYPE_FUTURES)
+                        f_bal = fx.fetch_balance()
+                        _fut_m = parse_binance_demo_futures_balance(f_bal)
+                        info_pos = (f_bal.get("info") or {}).get("positions") if isinstance(f_bal, dict) else None
+                        if isinstance(info_pos, list):
+                            for p in info_pos:
+                                if abs(_safe_float(p.get("positionAmt"))) > 0:
+                                    norm_s = normalize_exchange_symbol(p.get("symbol"))
+                                    if norm_s:
+                                        _ex_keys.add((norm_s, MARKET_TYPE_FUTURES))
+                    except Exception as exc:
+                        _degraded_local = True
+                        _reasons_local.append(f"Futures demo balance unavailable: {redact_text(str(exc))}")
+                    try:
+                        sx = build_binance_demo_client(MARKET_TYPE_SPOT)
+                        s_bal = sx.fetch_balance()
+                        s_usdt = s_bal.get("USDT") if isinstance(s_bal.get("USDT"), dict) else {}
+                        _spot_avail = round(_safe_float(s_usdt.get("free")), 4)
+                        _spot_tot = round(_safe_float(s_usdt.get("total"), _spot_avail), 4)
+                    except Exception as exc:
+                        _reasons_local.append(f"Spot demo balance unavailable: {redact_text(str(exc))}")
+                    cached_bal = (
+                        _fut_m,
+                        _spot_avail,
+                        _spot_tot,
+                        _ex_keys,
+                        _degraded_local,
+                        _reasons_local,
+                    )
+                    if not _degraded_local:
+                        _EXCHANGE_BALANCE_CACHE["data"] = cached_bal
+                        _EXCHANGE_BALANCE_CACHE["ts"] = time.monotonic()
 
-        # 2. Spot balance (best-effort; never breaks futures summary)
-        try:
-            sx = spot_exchange or build_binance_demo_client(MARKET_TYPE_SPOT)
-            s_bal = sx.fetch_balance()
-            s_usdt = s_bal.get("USDT") if isinstance(s_bal.get("USDT"), dict) else {}
-            spot_available = round(_safe_float(s_usdt.get("free")), 4)
-            spot_total = round(_safe_float(s_usdt.get("total"), spot_available), 4)
-        except Exception as exc:
-            # Spot failure alone is soft-degraded; keep futures metrics intact.
-            degraded_reasons.append(f"Spot demo balance unavailable: {redact_text(str(exc))}")
+        if cached_bal is not None:
+            futures_metrics = dict(cached_bal[0])
+            spot_available = float(cached_bal[1])
+            spot_total = float(cached_bal[2])
+            exchange_open_keys = set(cached_bal[3])
+            degraded = bool(cached_bal[4])
+            degraded_reasons.extend(cached_bal[5])
+        else:
+            # 1. Futures balance
+            try:
+                fx = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
+                f_bal = fx.fetch_balance()
+                futures_metrics = parse_binance_demo_futures_balance(f_bal)
+                # Track active non-zero exchange positions using the same normalized (symbol, market_type) key
+                info_pos = (f_bal.get("info") or {}).get("positions") if isinstance(f_bal, dict) else None
+                if isinstance(info_pos, list):
+                    for p in info_pos:
+                        if abs(_safe_float(p.get("positionAmt"))) > 0:
+                            norm_s = normalize_exchange_symbol(p.get("symbol"))
+                            if norm_s:
+                                exchange_open_keys.add((norm_s, MARKET_TYPE_FUTURES))
+            except Exception as exc:
+                degraded = True
+                degraded_reasons.append(f"Futures demo balance unavailable: {redact_text(str(exc))}")
+
+            # 2. Spot balance (best-effort; never breaks futures summary)
+            try:
+                sx = spot_exchange or build_binance_demo_client(MARKET_TYPE_SPOT)
+                s_bal = sx.fetch_balance()
+                s_usdt = s_bal.get("USDT") if isinstance(s_bal.get("USDT"), dict) else {}
+                spot_available = round(_safe_float(s_usdt.get("free")), 4)
+                spot_total = round(_safe_float(s_usdt.get("total"), spot_available), 4)
+            except Exception as exc:
+                # Spot failure alone is soft-degraded; keep futures metrics intact.
+                degraded_reasons.append(f"Spot demo balance unavailable: {redact_text(str(exc))}")
 
     ref_equity = futures_metrics["wallet_balance_usdt"] or 10_000.0
     daily_loss_used_pct = max(0.0, (-today_realized / ref_equity)) if ref_equity > 0 else 0.0
@@ -990,9 +1069,12 @@ def _compute_strategy_historical_win_rates(session: Session) -> dict[str, dict[s
 
 def fetch_live_demo_exchange_positions(
     futures_exchange: Any | None = None,
+    bypass_cache: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], bool]:
     """Fetch live non-zero USDT-M Futures positions & open SL/TP orders from Binance Demo.
 
+    Uses a 5-second single-flight TTL cache when called without a mock exchange so concurrent
+    frontend polls never pile up into 502 timeouts or hit Binance rate limits.
     Returns (positions_by_symbol, orders_by_symbol, exchange_checked).
     Always extracts TRUE live exchange leverage (never falls back to fake 1x).
     """
@@ -1002,6 +1084,29 @@ def fetch_live_demo_exchange_positions(
     ):
         return {}, {}, False
 
+    use_cache = futures_exchange is None and not bypass_cache
+    if use_cache:
+        with _EXCHANGE_POSITIONS_LOCK:
+            now_m = time.monotonic()
+            cached = _EXCHANGE_POSITIONS_CACHE["data"]
+            if (
+                cached is not None
+                and (now_m - float(_EXCHANGE_POSITIONS_CACHE["ts"])) < LIVE_POSITIONS_CACHE_TTL_SECONDS
+            ):
+                p_c, o_c, ok_c = cached
+                return dict(p_c), dict(o_c), bool(ok_c)
+            res = _fetch_live_demo_exchange_positions_uncached(futures_exchange=None)
+            if res[2]:
+                _EXCHANGE_POSITIONS_CACHE["data"] = (dict(res[0]), dict(res[1]), True)
+                _EXCHANGE_POSITIONS_CACHE["ts"] = time.monotonic()
+            return res
+
+    return _fetch_live_demo_exchange_positions_uncached(futures_exchange=futures_exchange)
+
+
+def _fetch_live_demo_exchange_positions_uncached(
+    futures_exchange: Any | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], bool]:
     try:
         ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
         if hasattr(ex, "options") and isinstance(ex.options, dict):
@@ -1155,7 +1260,9 @@ def audit_demo_exchange_orders(
         }
 
     ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
-    pos_map, _ord_map, ok = fetch_live_demo_exchange_positions(futures_exchange=ex)
+    pos_map, _ord_map, ok = fetch_live_demo_exchange_positions(
+        futures_exchange=ex, bypass_cache=True
+    )
     if not ok:
         return {"checked": False, "reason": "Unable to fetch live Binance Demo positions."}
 
@@ -1188,6 +1295,7 @@ def audit_demo_exchange_orders(
         cancel_confirmed_orphans=cancel_confirmed_orphans,
     )
     if rep.cancelled_orphan_ids:
+        invalidate_live_market_caches()
         record_system_log(
             session,
             "INFO",
@@ -1726,6 +1834,7 @@ def close_open_demo_position(
     )
     record_system_log(session, "WARNING", "positions", msg)
     dispatch_alert(session, "WARNING", "manual_position_close", msg)
+    invalidate_live_market_caches()
 
     return {
         "trade_id": trade.id,
@@ -1887,6 +1996,7 @@ def open_test_demo_trade(
     )
     record_system_log(session, "INFO", "positions", msg)
     dispatch_alert(session, "INFO", "test_demo_trade", msg)
+    invalidate_live_market_caches()
 
     return {
         "trade_id": trade.id,

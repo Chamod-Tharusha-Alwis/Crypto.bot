@@ -10,11 +10,13 @@ from alembic.config import Config
 import pytest
 from sqlalchemy import text
 
+from app.api.live_market import invalidate_live_market_caches
 from app.config import get_settings
 from app.db.base import Base
 from app.db.session import build_engine
 from app.observability.alerts import reset_alert_rate_limiter
 from app.runtime.accounting import set_last_pnl_reconciliation_report
+from app.runtime.jobs import reset_jobs
 from app.runtime.preflight import set_last_preflight_report
 from app.runtime.sl_watchdog import set_last_sl_watchdog_report
 from app.runtime.user_stream import reset_user_stream_status
@@ -29,12 +31,16 @@ def _block_real_email_in_all_tests(monkeypatch: pytest.MonkeyPatch):
     reset_alert_rate_limiter()
     set_last_pnl_reconciliation_report(None)
     reset_user_stream_status()
+    invalidate_live_market_caches()
+    reset_jobs()
     try:
         yield
     finally:
         reset_alert_rate_limiter()
         set_last_pnl_reconciliation_report(None)
         reset_user_stream_status()
+        invalidate_live_market_caches()
+        reset_jobs()
         get_settings.cache_clear()
 
 

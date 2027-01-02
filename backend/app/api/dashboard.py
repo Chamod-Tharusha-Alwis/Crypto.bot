@@ -37,6 +37,7 @@ from app.api.live_market import (
     fetch_live_candles_with_forming,
     fetch_live_positions,
     fetch_live_ticker,
+    invalidate_live_market_caches,
     open_test_demo_trade,
 )
 from app.api.performance import get_bot_performance, get_model_performance
@@ -1138,9 +1139,11 @@ def build_dashboard_router(
     @router.post("/positions/reconcile")
     def api_reconcile_positions_now(db: Session = Depends(db_dep)) -> dict[str, object]:
         """Manually reconcile PostgreSQL open demo trades against live Binance Demo Futures positions."""
+        invalidate_live_market_caches()
         report = DemoTradingSupervisor().startup_reconcile(
             session=db, market_type=MARKET_TYPE_FUTURES
         )
+        invalidate_live_market_caches()
         positions = fetch_live_positions(db)
         return {
             "closed_in_db": report.closed_in_db,
@@ -1395,6 +1398,172 @@ def build_dashboard_router(
         Never fakes a model when closed candles are missing."""
         results = train_and_evaluate_all_bots(db)
         return {"count": len(results), "results": results}
+
+    # --- Fast Async Background Jobs (respond < 50ms with live progress & double-click dedup) ---
+    @router.get("/jobs")
+    def api_list_background_jobs(
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> dict[str, object]:
+        from app.runtime.jobs import list_jobs
+
+        items = list_jobs(limit=limit)
+        return {"count": len(items), "jobs": items}
+
+    @router.get("/jobs/{job_id}")
+    def api_get_background_job(job_id: str) -> dict[str, object]:
+        from app.runtime.jobs import get_job
+
+        job = get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+        return job
+
+    def _run_with_fresh_session(db: Session, fn):
+        from sqlalchemy.orm import Session as _SASession
+
+        bind = db.get_bind()
+        with _SASession(bind=bind) as bg_db:
+            return fn(bg_db)
+
+    @router.post("/jobs/backfill")
+    def api_start_backfill_job(
+        body: BackfillRequest = BackfillRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        from app.runtime.jobs import start_background_job
+
+        bind = db.get_bind()
+
+        def _runner(progress):
+            from sqlalchemy.orm import Session as _SASession
+
+            progress(15, f"Downloading closed {body.timeframe} BTCUSDT & top-{body.top_n} candles...")
+            with _SASession(bind=bind) as bg_db:
+                collection = collect_latest_demo_market_data(
+                    session=bg_db,
+                    candle_limit=body.limit,
+                    funding_limit=min(body.limit, 200),
+                    include_top30=body.include_top30,
+                    top_n=body.top_n,
+                    timeframe=body.timeframe,
+                )
+                progress(80, "Refreshing Market Safety Filter...")
+                decision = DemoTradingSupervisor().run_guarded_scan_cycle(
+                    session=bg_db,
+                    symbol="BTCUSDT",
+                    notify_email=False,
+                    execute_running_bots=False,
+                )
+                return {"collection": collection, "safety_decision": decision.to_dict()}
+
+        return start_background_job(
+            kind="backfill",
+            label=f"Backfill {body.timeframe} data (top {body.top_n})",
+            runner=_runner,
+            on_complete=invalidate_live_market_caches,
+        )
+
+    @router.post("/jobs/train-now")
+    def api_start_train_now_job(
+        body: TrainNowRequest = TrainNowRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        from app.runtime.jobs import start_background_job
+
+        bind = db.get_bind()
+        sym_u = body.symbol.upper().strip()
+        resolved_tf = body.timeframe or _bot_expected_timeframe(sym_u)
+
+        def _runner(progress):
+            from sqlalchemy.orm import Session as _SASession
+
+            progress(20, f"Training {sym_u} ({resolved_tf}) with purged walk-forward validation...")
+            with _SASession(bind=bind) as bg_db:
+                if sym_u == ALL_MARKET_AI_SYMBOL:
+                    mv = train_universal_cross_coin_model(session=bg_db, timeframe=resolved_tf)
+                else:
+                    mv = retrain_and_maybe_promote(
+                        session=bg_db,
+                        symbol=sym_u,
+                        market_type=body.market_type,
+                        timeframe=resolved_tf,
+                    )
+                progress(90, "Logging validation outcome...")
+                record_system_log(
+                    bg_db,
+                    "INFO",
+                    "retraining",
+                    f"Background training finished for {mv.symbol}/{mv.market_type}: "
+                    f"version={mv.version_tag} status={mv.status} approved={mv.approved_for_auto}",
+                )
+                return {
+                    "id": mv.id,
+                    "symbol": mv.symbol,
+                    "market_type": mv.market_type,
+                    "timeframe": mv.timeframe,
+                    "version_tag": mv.version_tag,
+                    "status": mv.status,
+                    "approved_for_auto": mv.approved_for_auto,
+                    "decision_reason": mv.decision_reason,
+                }
+
+        return start_background_job(
+            kind=f"train_{sym_u.lower()}",
+            label=f"Train {sym_u} ({resolved_tf})",
+            runner=_runner,
+        )
+
+    @router.post("/jobs/train-all")
+    def api_start_train_all_job(db: Session = Depends(db_dep)) -> dict[str, object]:
+        from app.runtime.jobs import start_background_job
+
+        bind = db.get_bind()
+
+        def _runner(progress):
+            from sqlalchemy.orm import Session as _SASession
+
+            progress(15, "Training & validating all bots (ALL_MARKET_AI, BTC fut/spot, SCANNER_TOP30, XAUUSD)...")
+            with _SASession(bind=bind) as bg_db:
+                results = train_and_evaluate_all_bots(bg_db)
+                progress(95, "Finalizing model audit reports...")
+                return {"count": len(results), "results": results}
+
+        return start_background_job(
+            kind="train_all",
+            label="Train & Validate All Bots",
+            runner=_runner,
+        )
+
+    @router.post("/jobs/scan-now")
+    def api_start_scan_now_job(
+        body: RunAiScanRequest = RunAiScanRequest(),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        from app.runtime.jobs import start_background_job
+
+        bind = db.get_bind()
+
+        def _runner(progress):
+            from sqlalchemy.orm import Session as _SASession
+
+            progress(20, f"Screening all USDT-M perpetuals & scoring top {body.shortlist_n}...")
+            with _SASession(bind=bind) as bg_db:
+                res = run_all_market_ai_scan(
+                    session=bg_db,
+                    collect_candles=body.collect_candles,
+                    shortlist_n=body.shortlist_n,
+                    candle_limit=body.candle_limit,
+                    timeframe=body.timeframe,
+                )
+                progress(95, "Finalizing scan results...")
+                return res
+
+        return start_background_job(
+            kind="scan_now",
+            label=f"All-Coin AI Scan (top {body.shortlist_n})",
+            runner=_runner,
+            on_complete=invalidate_live_market_caches,
+        )
 
     @router.post("/safety-filter/evaluate")
     def run_safety_filter_scan(
