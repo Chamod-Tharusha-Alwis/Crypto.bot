@@ -140,7 +140,8 @@ def create_app() -> FastAPI:
             "Content-Security-Policy",
             (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data:; connect-src 'self' wss://fstream.binancefuture.com "
+                "img-src 'self' data:; connect-src 'self' wss://demo-fstream.binance.com "
+                "wss://fstream.binancefuture.com "
                 "wss://stream.binance.com:9443 wss://data-stream.binance.vision "
                 "https://demo-fapi.binance.com https://demo-api.binance.com; "
                 "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"

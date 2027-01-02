@@ -366,7 +366,7 @@ class RuntimeSupervisor:
 
                     backfill_all_pending_closed_trades(session, futures_exchange=_ex_for_cancel)
                     reconcile_db_vs_binance_income(
-                        session, futures_exchange=_ex_for_cancel, alert_on_mismatch=True
+                        session, futures_exchange=_ex_for_cancel, alert_on_mismatch=False
                     )
                 except Exception:
                     pass

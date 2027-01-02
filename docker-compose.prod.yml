@@ -33,6 +33,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     restart: unless-stopped
+    stop_grace_period: 20s
     logging: *default-logging
     env_file:
       - path: .env

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import re
+import sys
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -14,6 +15,24 @@ from app.config import get_settings
 from app.db.models import SystemLog
 
 logger = logging.getLogger("trading_bot")
+
+
+def ensure_trading_bot_logger_ready() -> logging.Logger:
+    """Ensure trading_bot logger stays enabled at INFO with a stdout handler even after
+    uvicorn or Alembic dictConfig/fileConfig runs."""
+    logger.disabled = False
+    if logger.level == logging.NOTSET or logger.level > logging.INFO:
+        logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+    logger.propagate = False
+    return logger
+
+
+ensure_trading_bot_logger_ready()
 
 SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "secret",
@@ -92,7 +111,7 @@ def record_system_log(
         "context": clean_ctx,
     }
     py_level = getattr(logging, clean_level, logging.INFO)
-    logger.log(py_level, json.dumps(payload, default=str))
+    ensure_trading_bot_logger_ready().log(py_level, json.dumps(payload, default=str))
 
     if session is None:
         return None

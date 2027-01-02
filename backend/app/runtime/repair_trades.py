@@ -39,6 +39,8 @@ def main(argv: list[str] | None = None) -> int:
                 "reconciled": recon["reconciled"],
                 "tolerance_usdt": recon["tolerance_usdt"],
                 "db_net_pnl_usdt": recon["db_net_pnl_usdt"],
+                "db_open_costs_usdt": recon.get("db_open_costs_usdt", 0.0),
+                "db_total_cashflow_usdt": recon.get("db_total_cashflow_usdt", recon["db_net_pnl_usdt"]),
                 "exchange_net_pnl_usdt": recon["exchange_net_pnl_usdt"],
                 "net_pnl_diff_usdt": recon["net_pnl_diff_usdt"],
                 "db_pending_count": recon["db_pending_count"],

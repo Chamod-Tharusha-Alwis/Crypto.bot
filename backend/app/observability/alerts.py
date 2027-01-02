@@ -12,7 +12,7 @@ Protections:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import os
 import re
@@ -20,6 +20,7 @@ import threading
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -43,6 +44,15 @@ CATEGORY_ONLY_DEDUP: frozenset[str] = frozenset(
         "safety_filter_pause",
         "safety_filter_reduce",
         "hourly_collection_error",
+        "pnl_mismatch",
+        "order_sync_failure",
+    }
+)
+# Repeating state categories persisted as ONE active DB Alert row (updated in place within 6h)
+SINGLE_ACTIVE_DB_ALERT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "pnl_mismatch",
+        "order_sync_failure",
     }
 )
 
@@ -363,6 +373,28 @@ def dispatch_alert(
         finally:
             if owns_client:
                 client.close()
+
+    cat_norm = category.lower().strip()
+    if cat_norm in SINGLE_ACTIVE_DB_ALERT_CATEGORIES and not bypass_rate_limit:
+        cutoff = now - timedelta(hours=6)
+        existing = session.scalar(
+            select(Alert)
+            .where(
+                Alert.severity == sev,
+                Alert.category == category,
+                Alert.created_at >= cutoff,
+            )
+            .order_by(Alert.created_at.desc(), Alert.id.desc())
+            .limit(1)
+        )
+        if existing is not None:
+            existing.message = clean_msg
+            existing.delivered = delivered
+            existing.delivery_error = "; ".join(errors) if errors else None
+            existing.created_at = now
+            session.commit()
+            session.refresh(existing)
+            return existing
 
     alert = Alert(
         severity=sev,

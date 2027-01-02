@@ -519,7 +519,7 @@ def run_system_preflight(
             critical=False,
         )
 
-    # 13. Stop-Loss Protection (CRITICAL: System Health MUST turn Failed if ANY open position is unprotected!)
+    # 13. Stop-Loss & Take-Profit Protection (CRITICAL: System Health MUST turn Failed if ANY open position lacks SL or TP!)
     from app.db.models import Trade
     from app.runtime.sl_watchdog import get_last_sl_watchdog_report
 
@@ -528,7 +528,7 @@ def run_system_preflight(
     if wd_rep and wd_rep.get("unprotected_positions"):
         for u in wd_rep["unprotected_positions"]:
             unprotected_list.append(f"{u.get('symbol')}: {u.get('reason')}")
-    # Also check open DB demo futures trades that lack an exchange stop_order_id or valid stop_loss
+    # Also check open DB demo trades that lack verified SL or TP orders
     db_open_unprotected = session.scalars(
         select(Trade).where(
             Trade.account_env == "demo",
@@ -540,14 +540,19 @@ def run_system_preflight(
             unprotected_list.append(f"{tr.symbol} (#{tr.id}): missing stop_loss price")
         elif tr.market_type == MARKET_TYPE_FUTURES and not tr.stop_order_id:
             unprotected_list.append(f"{tr.symbol} (#{tr.id}): no verified exchange stop_order_id")
+        if tr.market_type == MARKET_TYPE_FUTURES:
+            if tr.take_profit is None or float(tr.take_profit) <= 0:
+                unprotected_list.append(f"{tr.symbol} (#{tr.id}): missing take_profit price")
+            elif not tr.tp_order_id:
+                unprotected_list.append(f"{tr.symbol} (#{tr.id}): no verified exchange tp_order_id")
 
     if unprotected_list:
         _add(
             "stop_loss_protection",
-            "Stop-Loss Protection",
+            "Stop-Loss & TP Protection",
             "Failed",
             f"UNPROTECTED POSITION(S): {'; '.join(unprotected_list[:4])}",
-            "Immediately restore exchange stop-loss or close the unprotected position on Trade.",
+            "Immediately restore exchange SL/TP or close the unprotected position on Trade.",
             critical=True,
         )
     else:
@@ -561,7 +566,7 @@ def run_system_preflight(
             "stop_loss_protection",
             "Stop-Loss & TP Protection",
             "OK",
-            f"All {open_cnt} open demo position(s) have verified stop-loss protection{wd_note}.",
+            f"All {open_cnt} open demo position(s) have verified stop-loss and take-profit protection{wd_note}.",
             "None",
             critical=True,
         )
