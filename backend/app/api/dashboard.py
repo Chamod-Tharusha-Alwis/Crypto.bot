@@ -894,15 +894,35 @@ def build_dashboard_router(
 
     @router.post("/account/backfill-accounting")
     def api_backfill_accounting_now(db: Session = Depends(db_dep)) -> dict[str, object]:
-        """Backfill real exit price, fees, funding & PnL from Binance Demo history for all pending/downtime trades."""
+        """Backfill pending closed trades AND audit/repair any closed trades with stale/mark exit prices from Binance Demo history."""
         from app.runtime.accounting import (
+            audit_and_repair_closed_trades_from_binance,
             backfill_all_pending_closed_trades,
             reconcile_db_vs_binance_income,
         )
 
         bf = backfill_all_pending_closed_trades(db)
+        rep = audit_and_repair_closed_trades_from_binance(db, apply_repairs=True)
         rec = reconcile_db_vs_binance_income(db, alert_on_mismatch=True)
-        return {"backfill": bf, "reconciliation": rec}
+        return {"backfill": bf, "repair": rep, "reconciliation": rec}
+
+    @router.post("/account/repair-closed-trades")
+    def api_repair_closed_trades(
+        apply: bool = Query(default=True),
+        symbol: str | None = Query(default=None),
+        db: Session = Depends(db_dep),
+    ) -> dict[str, object]:
+        """Audit (apply=false) or repair (apply=true) ALL closed demo trades against actual Binance Demo fills."""
+        from app.runtime.accounting import (
+            audit_and_repair_closed_trades_from_binance,
+            reconcile_db_vs_binance_income,
+        )
+
+        rep = audit_and_repair_closed_trades_from_binance(
+            db, apply_repairs=apply, symbol_filter=symbol
+        )
+        rec = reconcile_db_vs_binance_income(db, alert_on_mismatch=False)
+        return {"repair": rep, "reconciliation": rec}
 
     @router.get("/market/symbols")
     def get_live_market_symbols(

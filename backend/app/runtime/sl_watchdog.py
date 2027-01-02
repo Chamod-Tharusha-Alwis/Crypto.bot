@@ -28,6 +28,7 @@ from app.execution.binance_demo import (
     _ccxt_symbol,
     build_binance_demo_client,
     cancel_all_symbol_exit_orders,
+    resolve_actual_order_fill,
 )
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
@@ -91,7 +92,7 @@ def verify_and_protect_open_positions(
         set_last_sl_watchdog_report(rep)
         return rep
 
-    from app.api.live_market import fetch_live_demo_exchange_positions
+    from app.api.live_market import fetch_demo_mark_prices, fetch_live_demo_exchange_positions
 
     ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
     pos_map, ord_map, ok = fetch_live_demo_exchange_positions(futures_exchange=ex)
@@ -108,6 +109,14 @@ def verify_and_protect_open_positions(
         }
         set_last_sl_watchdog_report(rep)
         return rep
+
+    # Always read fresh Binance DEMO markPrice (demo-fapi.binance.com/fapi/v1/premiumIndex) when live
+    demo_mark_map: dict[str, float] = {}
+    if futures_exchange is None and pos_map:
+        try:
+            demo_mark_map = fetch_demo_mark_prices(list(pos_map.keys()))
+        except Exception:
+            demo_mark_map = {}
 
     db_open_map = {
         normalize_exchange_symbol(t.symbol): t
@@ -136,7 +145,8 @@ def verify_and_protect_open_positions(
         side = str(pos["side"]).lower()
         qty = float(pos["qty"])
         entry = float(pos["entry_price"])
-        mark = float(pos["mark_price"] or entry)
+        # Strictly use Binance DEMO markPrice (premiumIndex -> Demo fetch_positions markPrice)
+        mark = float(demo_mark_map.get(sym) or pos.get("mark_price") or entry)
         lev = max(1, int(pos.get("leverage") or (tr.leverage if tr else 2)))
         ccxt_sym = _ccxt_symbol(sym, MARKET_TYPE_FUTURES)
         close_side = "sell" if side == "long" else "buy"
@@ -174,22 +184,27 @@ def verify_and_protect_open_positions(
             )
 
             if price_already_passed_sl:
-                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
-                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                closed_ok, close_err, actual_exit_px, close_fee = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty
                 )
                 if closed_ok:
                     closed_reduce_only.append(sym)
                     _mark_db_trade_closed(
-                        session, tr, exit_px, now, reason="sl_watchdog_price_past_sl_close"
+                        session, tr, actual_exit_px, now, reason="sl_watchdog_price_past_sl_close", close_fee=close_fee
+                    )
+                    fill_str = (
+                        f"@ ${actual_exit_px:.6f} (actual fill)"
+                        if actual_exit_px is not None
+                        else f"(fill pending backfill; demo mark=${mark:.6f})"
                     )
                     msg = (
-                        f"CRITICAL SL WATCHDOG: {sym} ({side}) had NO stop-loss and mark (${mark:.6f}) "
-                        f"already passed SL (${target_sl:.6f}). Closed reduce-only @ ${exit_px:.6f}."
+                        f"CRITICAL SL WATCHDOG: {sym} ({side}) had NO stop-loss and demo mark (${mark:.6f}) "
+                        f"already passed SL (${target_sl:.6f}). Closed reduce-only {fill_str}."
                     )
                     record_system_log(session, "CRITICAL", "sl_watchdog", msg)
                     dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
                 else:
-                    reason = f"Missing SL, mark passed SL (${target_sl:.6f}), AND reduce-only close failed: {close_err}"
+                    reason = f"Missing SL, demo mark passed SL (${target_sl:.6f}), AND reduce-only close failed: {close_err}"
                     unprotected.append({"symbol": sym, "side": side, "reason": reason})
                     msg = f"CRITICAL UNPROTECTED POSITION {sym}: {reason}"
                     record_system_log(session, "CRITICAL", "sl_watchdog", msg)
@@ -234,17 +249,22 @@ def verify_and_protect_open_positions(
                 record_system_log(session, "WARNING", "sl_watchdog", msg)
                 dispatch_alert(session, "WARNING", "stop_loss_restored", msg)
             else:
-                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
-                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                closed_ok, close_err, actual_exit_px, close_fee = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty
                 )
                 if closed_ok:
                     closed_reduce_only.append(sym)
                     _mark_db_trade_closed(
-                        session, tr, exit_px, now, reason="sl_watchdog_restore_failed_close"
+                        session, tr, actual_exit_px, now, reason="sl_watchdog_restore_failed_close", close_fee=close_fee
+                    )
+                    fill_str = (
+                        f"@ ${actual_exit_px:.6f} (actual fill)"
+                        if actual_exit_px is not None
+                        else f"(fill pending backfill; demo mark=${mark:.6f})"
                     )
                     msg = (
                         f"CRITICAL SL WATCHDOG: {sym} ({side}) SL restore failed ({restore_err}); "
-                        f"position immediately closed reduce-only @ ${exit_px:.6f}."
+                        f"position immediately closed reduce-only {fill_str}."
                     )
                     record_system_log(session, "CRITICAL", "sl_watchdog", msg)
                     dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
@@ -274,17 +294,22 @@ def verify_and_protect_open_positions(
                 side == "short" and mark <= target_tp
             )
             if price_already_passed_tp:
-                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
-                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                closed_ok, close_err, actual_exit_px, close_fee = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty
                 )
                 if closed_ok:
                     closed_reduce_only.append(sym)
                     _mark_db_trade_closed(
-                        session, tr, exit_px, now, reason="tp_watchdog_price_past_tp_close"
+                        session, tr, actual_exit_px, now, reason="tp_watchdog_price_past_tp_close", close_fee=close_fee
+                    )
+                    fill_str = (
+                        f"@ ${actual_exit_px:.6f} (actual fill)"
+                        if actual_exit_px is not None
+                        else f"(fill pending backfill; demo mark=${mark:.6f})"
                     )
                     msg = (
-                        f"TP WATCHDOG CLOSED: {sym} ({side}) lacked TP and mark (${mark:.6f}) "
-                        f"already reached target (${target_tp:.6f}); closed reduce-only @ ${exit_px:.6f}."
+                        f"TP WATCHDOG CLOSED: {sym} ({side}) lacked TP and demo mark (${mark:.6f}) "
+                        f"already reached target (${target_tp:.6f}); closed reduce-only {fill_str}."
                     )
                     record_system_log(session, "WARNING", "sl_watchdog", msg)
                     dispatch_alert(session, "WARNING", "tp_target_closed", msg)
@@ -326,17 +351,22 @@ def verify_and_protect_open_positions(
                 record_system_log(session, "WARNING", "sl_watchdog", msg)
                 dispatch_alert(session, "WARNING", "take_profit_restored", msg)
             else:
-                closed_ok, close_err, exit_px = _close_position_reduce_only_now(
-                    ex, ccxt_sym, close_side, qty, fallback_px=mark
+                closed_ok, close_err, actual_exit_px, close_fee = _close_position_reduce_only_now(
+                    ex, ccxt_sym, close_side, qty
                 )
                 if closed_ok:
                     closed_reduce_only.append(sym)
                     _mark_db_trade_closed(
-                        session, tr, exit_px, now, reason="tp_watchdog_restore_failed_close"
+                        session, tr, actual_exit_px, now, reason="tp_watchdog_restore_failed_close", close_fee=close_fee
+                    )
+                    fill_str = (
+                        f"@ ${actual_exit_px:.6f} (actual fill)"
+                        if actual_exit_px is not None
+                        else f"(fill pending backfill; demo mark=${mark:.6f})"
                     )
                     msg = (
                         f"CRITICAL TP WATCHDOG: {sym} ({side}) TP restore failed ({tp_restore_err}); "
-                        f"position immediately closed reduce-only @ ${exit_px:.6f}."
+                        f"position immediately closed reduce-only {fill_str}."
                     )
                     record_system_log(session, "CRITICAL", "sl_watchdog", msg)
                     dispatch_alert(session, "CRITICAL", "unprotected_position_closed", msg)
@@ -365,9 +395,14 @@ def verify_and_protect_open_positions(
 
 
 def _close_position_reduce_only_now(
-    ex: Any, ccxt_sym: str, close_side: str, qty: float, fallback_px: float
-) -> tuple[bool, str, float]:
-    """Submit reduceOnly market close FIRST; cancel leftover standard+Algo orders ONLY AFTER close succeeds."""
+    ex: Any, ccxt_sym: str, close_side: str, qty: float
+) -> tuple[bool, str, float | None, float]:
+    """Submit reduceOnly market close FIRST; cancel leftover standard+Algo orders ONLY AFTER close succeeds.
+
+    Resolves ACTUAL fill price and fee from the exchange order/fills. NEVER substitutes mark price
+    as exit_price — returns None when fill price is not yet settled so the trade stays 'pending'
+    until Binance fill history confirms the real fill.
+    """
     try:
         res = ex.create_order(
             symbol=ccxt_sym,
@@ -376,30 +411,51 @@ def _close_position_reduce_only_now(
             amount=qty,
             params={"reduceOnly": True},
         )
-        px = float((res or {}).get("average") or (res or {}).get("price") or fallback_px)
+        actual_px, _filled_qty, actual_fee = resolve_actual_order_fill(ex, ccxt_sym, res)
         norm_sym = normalize_exchange_symbol(ccxt_sym)
         try:
             cancel_all_symbol_exit_orders(ex, ccxt_sym, norm_sym)
         except Exception:
             pass
-        return True, "", px
+        return True, "", actual_px, actual_fee
     except Exception as exc:
-        return False, redact_text(str(exc)), fallback_px
+        return False, redact_text(str(exc)), None, 0.0
 
 
 def _mark_db_trade_closed(
-    session: Session, tr: Trade | None, exit_px: float, now: datetime, reason: str
+    session: Session,
+    tr: Trade | None,
+    actual_exit_px: float | None,
+    now: datetime,
+    reason: str,
+    close_fee: float = 0.0,
 ) -> None:
+    """Record closed status on DB trade. Records exit_price & PnL ONLY from an actual fill;
+    if actual fill price is None, leaves exit_price=None, pnl=None, accounting_status='pending'."""
     if tr is None:
         return
-    entry_px = float(tr.entry_price or 0.0)
-    qty_v = float(tr.qty or 0.0)
-    gross = (exit_px - entry_px) * qty_v if tr.side == "long" else (entry_px - exit_px) * qty_v
-    net = gross - float(tr.fee or 0.0) - float(tr.funding_paid or 0.0)
-    notional = entry_px * qty_v
-    tr.exit_price = exit_px
-    tr.pnl = round(net, 6)
-    tr.pnl_pct = round(net / notional, 6) if notional > 0 else 0.0
+    tr.fee = round(float(tr.fee or 0.0) + max(0.0, float(close_fee or 0.0)), 6)
+    if actual_exit_px is not None and actual_exit_px > 0:
+        entry_px = float(tr.entry_price or 0.0)
+        qty_v = float(tr.qty or 0.0)
+        gross = (
+            (actual_exit_px - entry_px) * qty_v
+            if tr.side == "long"
+            else (entry_px - actual_exit_px) * qty_v
+        )
+        net = gross - float(tr.fee or 0.0) - float(tr.funding_paid or 0.0)
+        notional = entry_px * qty_v
+        tr.exit_price = actual_exit_px
+        tr.pnl = round(net, 6)
+        tr.pnl_pct = round(net / notional, 6) if notional > 0 else 0.0
+        tr.accounting_status = "reconciled"
+        tr.realized_pnl_source = "exchange_fill"
+    else:
+        tr.exit_price = None
+        tr.pnl = None
+        tr.pnl_pct = None
+        tr.accounting_status = "pending"
+        tr.realized_pnl_source = None
     tr.status = "closed"
     tr.reason = reason
     tr.closed_at = now

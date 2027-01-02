@@ -27,7 +27,12 @@ from sqlalchemy.orm import Session
 
 from app.backtest.engine import BacktestConfig, run_backtest
 from app.db.models import Trade
-from app.execution.binance_demo import _ccxt_symbol, verify_exchange_demo_urls
+from app.execution.binance_demo import (
+    _ccxt_symbol,
+    cancel_all_symbol_exit_orders,
+    resolve_actual_order_fill,
+    verify_exchange_demo_urls,
+)
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
 from app.safety import MARKET_TYPE_FUTURES, SafetyViolationError
@@ -178,8 +183,9 @@ def execute_early_exit(
     # Auto mode: submit reduce-only close order FIRST; NEVER cancel SL until position is flat!
     orig_qty = float(trade.qty)
     close_side = "sell" if trade.side == "long" else "buy"
-    exit_px = float(mark_price or trade.entry_price)
+    exit_px: float | None = float(mark_price or trade.entry_price) if exchange is None else None
     filled_qty = orig_qty
+    order_fee = 0.0
 
     if exchange is not None:
         verify_exchange_demo_urls(exchange)
@@ -193,11 +199,9 @@ def execute_early_exit(
                 amount=orig_qty,
                 params=params,
             )
-            filled_raw = order.get("filled")
-            filled_qty = float(filled_raw) if filled_raw is not None else orig_qty
-            avg_px = order.get("average") or order.get("price")
-            if avg_px:
-                exit_px = float(avg_px)
+            actual_px, actual_filled, order_fee = resolve_actual_order_fill(exchange, ccxt_sym, order)
+            filled_qty = actual_filled if actual_filled is not None else orig_qty
+            exit_px = actual_px  # NEVER substitute mark_price for an exchange fill!
         except Exception as exc:
             # API failure: NEVER cancel SL or mark closed — keep position protected!
             err = redact_text(f"Early exit reduce-only failed for {trade.symbol} #{trade.id} (SL preserved): {exc}")
@@ -232,33 +236,39 @@ def execute_early_exit(
                 "sl_preserved": True,
             }
 
-        # Position is now 100% FLAT -> safely cancel leftover SL/TP orders on exchange
-        if hasattr(exchange, "cancel_all_orders"):
-            try:
-                exchange.cancel_all_orders(ccxt_sym)
-            except Exception:
-                pass
-        elif trade.stop_order_id and hasattr(exchange, "cancel_order"):
-            try:
-                exchange.cancel_order(trade.stop_order_id, ccxt_sym)
-            except Exception:
-                pass
+        # Position is now 100% FLAT -> safely cancel leftover SL/TP orders (standard + Algo)
+        cancel_all_symbol_exit_orders(exchange, ccxt_sym, trade.symbol.upper().replace("/", ""))
 
-    raw_pnl = (
-        (exit_px - float(trade.entry_price)) * orig_qty
-        if trade.side == "long"
-        else (float(trade.entry_price) - exit_px) * orig_qty
-    )
-    net_pnl = raw_pnl - float(trade.fee or 0.0) - float(trade.funding_paid or 0.0)
-    notional = float(trade.entry_price) * orig_qty
-
+    trade.fee = round(float(trade.fee or 0.0) + order_fee, 6)
     trade.status = "closed"
-    trade.exit_price = exit_px
-    trade.pnl = round(net_pnl, 6)
-    trade.pnl_pct = round(net_pnl / notional, 6) if notional > 0 else 0.0
     trade.reason = reason_code
     trade.closed_at = now
-    record_system_log(session, "INFO", "early_exit", f"Executed {log_msg} | exit={exit_px:.4f}, pnl={net_pnl:.4f}")
+    if exit_px is not None and exit_px > 0:
+        raw_pnl = (
+            (exit_px - float(trade.entry_price)) * orig_qty
+            if trade.side == "long"
+            else (float(trade.entry_price) - exit_px) * orig_qty
+        )
+        net_pnl: float | None = round(raw_pnl - float(trade.fee or 0.0) - float(trade.funding_paid or 0.0), 6)
+        notional = float(trade.entry_price) * orig_qty
+        trade.exit_price = exit_px
+        trade.pnl = net_pnl
+        trade.pnl_pct = round(net_pnl / notional, 6) if notional > 0 else 0.0
+        trade.accounting_status = "reconciled"
+        trade.realized_pnl_source = "exchange_fill" if exchange is not None else "paper_mark"
+    else:
+        net_pnl = None
+        trade.exit_price = None
+        trade.pnl = None
+        trade.pnl_pct = None
+        trade.accounting_status = "pending"
+        trade.realized_pnl_source = None
+    record_system_log(
+        session,
+        "INFO",
+        "early_exit",
+        f"Executed {log_msg} | exit={f'{exit_px:.4f}' if exit_px else 'pending'}, pnl={f'{net_pnl:.4f}' if net_pnl is not None else 'pending'}",
+    )
     session.commit()
 
     return {
@@ -266,7 +276,7 @@ def execute_early_exit(
         "trade_id": trade.id,
         "symbol": trade.symbol,
         "exit_price": exit_px,
-        "pnl": round(net_pnl, 4),
+        "pnl": round(net_pnl, 4) if net_pnl is not None else None,
         "reason": reason_code,
         "triggers": assessment.triggers,
     }

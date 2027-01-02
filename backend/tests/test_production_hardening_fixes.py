@@ -23,9 +23,15 @@ from app.db.models import SystemLog, Trade, User, UserExchangeKey
 from app.db.session import get_db
 from app.execution.binance_demo import BinanceDemoExecutor
 from app.main import create_app
-from app.runtime.accounting import reconcile_db_vs_binance_income
+from app.runtime.accounting import (
+    audit_and_repair_closed_trades_from_binance,
+    reconcile_db_vs_binance_income,
+)
 from app.runtime.preflight import run_system_preflight
-from app.runtime.sl_watchdog import _close_position_reduce_only_now
+from app.runtime.sl_watchdog import (
+    _close_position_reduce_only_now,
+    verify_and_protect_open_positions,
+)
 from app.runtime.user_stream import (
     DEMO_FSTREAM_WS_BASE,
     process_user_data_event,
@@ -386,8 +392,232 @@ def test_watchdog_reduce_only_first_and_conditional_exit_loads_markets() -> None
     assert calls[0] == "load_markets"
 
     calls.clear()
-    ok, _err, px = _close_position_reduce_only_now(ex, "FXS/USDT:USDT", "buy", 41.3, 0.3035)
+    ok, _err, px, _fee = _close_position_reduce_only_now(ex, "FXS/USDT:USDT", "buy", 41.3)
     assert ok is True and px == pytest.approx(0.3035)
     # Reduce-only market close MUST run BEFORE cancelling leftover orders!
     assert calls[0] == "create_order:market:ro=True"
     assert "delete_algo_open_orders" in calls[1:]
+
+
+def test_fxsusdt_watchdog_uses_demo_mark_records_only_actual_fill_and_repairs_bad_rows(migrated_db) -> None:
+    """Reproduces the exact FXSUSDT bug (short entry=0.3034, Demo mark=0.289080, Binance fill=0.3035):
+    1. When Binance MARKET close returns immediate avgPrice=0 (status=NEW), watchdog polls fetch_order
+       and records the ACTUAL fill 0.3035 (NEVER Demo mark 0.289080!).
+    2. If exchange still hasn't returned fill price, trade is marked 'pending' with exit_price=None, pnl=None.
+    3. audit_and_repair_closed_trades_from_binance() detects & repairs already-corrupted rows (FXSUSDT
+       0.289080 -> 0.3035 and any other trade with mark-based exit or missing funding/fees)."""
+    now = datetime(2027, 1, 2, 8, 20, 55, tzinfo=timezone.utc)
+
+    class _ImmediateZeroAvgThenFillEx:
+        """Simulates Binance Futures Demo where POST /fapi/v1/order returns avgPrice='0.00000'
+        and subsequent fetch_order returns actual fill 0.3035."""
+
+        id = "binanceusdm"
+        urls = {"api": {"fapiPrivate": "https://demo-fapi.binance.com/fapi/v1"}}
+        markets = {"FXS/USDT:USDT": {"symbol": "FXS/USDT:USDT"}}
+
+        def __init__(self, settle_on_fetch: bool = True):
+            self.settle_on_fetch = settle_on_fetch
+
+        def load_markets(self):
+            return self.markets
+
+        def fetch_positions(self):
+            return [
+                {
+                    "symbol": "FXS/USDT:USDT",
+                    "side": "short",
+                    "contracts": 41.3,
+                    "entryPrice": 0.3034,
+                    "markPrice": 0.28908,  # Synthetic Demo markPrice diverged from orderbook 0.3035!
+                    "leverage": 3,
+                    "marginMode": "isolated",
+                    "info": {"symbol": "FXSUSDT", "positionAmt": "-41.3", "markPrice": "0.28908000"},
+                }
+            ]
+
+        def fetch_open_orders(self):
+            return []
+
+        def fapiPrivateGetOpenAlgoOrders(self):
+            return [
+                {
+                    "algoId": "1000000354781797",
+                    "symbol": "FXSUSDT",
+                    "orderType": "STOP_MARKET",
+                    "side": "BUY",
+                    "triggerPrice": "0.3037",
+                    "quantity": "41.3",
+                    "reduceOnly": "true",
+                }
+            ]
+
+        def create_order(self, symbol, type, side, amount, price=None, params=None):
+            # Exact Binance Futures immediate response: avgPrice=0, price=0, status=NEW
+            return {
+                "id": "546805948",
+                "status": "open",
+                "average": None,
+                "price": 0.0,
+                "filled": 0.0,
+                "info": {"orderId": "546805948", "status": "NEW", "avgPrice": "0.00000", "executedQty": "0"},
+            }
+
+        def fetch_order(self, oid, sym):
+            if not self.settle_on_fetch:
+                return {"id": oid, "status": "open", "average": None, "price": 0.0, "info": {"avgPrice": "0"}}
+            return {
+                "id": oid,
+                "status": "closed",
+                "average": 0.3035,
+                "filled": 41.3,
+                "fee": {"cost": 0.00501382},
+                "info": {"orderId": oid, "status": "FILLED", "avgPrice": "0.3035000", "executedQty": "41.3"},
+            }
+
+        def cancel_all_orders(self, sym):
+            return {"code": 200}
+
+        def fapiPrivateDeleteAlgoOpenOrders(self, params):
+            return {"code": 200}
+
+    # Case 1: Watchdog polls fetch_order -> records ACTUAL fill 0.3035 (NOT Demo mark 0.28908!)
+    with Session(migrated_db) as session:
+        tr = Trade(
+            account_env=ACCOUNT_ENV_DEMO,
+            symbol="FXSUSDT",
+            market_type=MARKET_TYPE_FUTURES,
+            broker="binance_demo_usdtm_futures",
+            leverage=3,
+            margin_mode="isolated",
+            side="short",
+            qty=41.3,
+            entry_price=0.3034,
+            stop_loss=0.3037,
+            take_profit=0.2913,
+            stop_order_id="1000000354781797",
+            fee=0.00501216,
+            status="open",
+            opened_at=now - timedelta(minutes=19),
+        )
+        session.add(tr)
+        session.commit()
+
+        rep = verify_and_protect_open_positions(
+            session, futures_exchange=_ImmediateZeroAvgThenFillEx(settle_on_fetch=True), now_utc=now
+        )
+        assert rep["closed_reduce_only_symbols"] == ["FXSUSDT"]
+        session.refresh(tr)
+        assert tr.status == "closed"
+        assert tr.exit_price == pytest.approx(0.3035, abs=1e-7)
+        assert tr.exit_price != pytest.approx(0.28908, abs=1e-4)
+        assert tr.pnl == pytest.approx(-0.014156, abs=1e-4)
+        assert tr.accounting_status == "reconciled"
+        assert tr.realized_pnl_source == "exchange_fill"
+
+        # Case 2: If exchange has NOT settled avgPrice yet -> stays strictly 'pending' (exit_price=None, pnl=None)!
+        tr2 = Trade(
+            account_env=ACCOUNT_ENV_DEMO,
+            symbol="FXSUSDT",
+            market_type=MARKET_TYPE_FUTURES,
+            broker="binance_demo_usdtm_futures",
+            leverage=3,
+            margin_mode="isolated",
+            side="short",
+            qty=41.3,
+            entry_price=0.3034,
+            stop_loss=0.3037,
+            take_profit=0.2913,
+            stop_order_id="1000000354781797",
+            status="open",
+            opened_at=now - timedelta(minutes=19),
+        )
+        session.add(tr2)
+        session.commit()
+
+        verify_and_protect_open_positions(
+            session, futures_exchange=_ImmediateZeroAvgThenFillEx(settle_on_fetch=False), now_utc=now
+        )
+        session.refresh(tr2)
+        assert tr2.status == "closed"
+        assert tr2.exit_price is None
+        assert tr2.pnl is None
+        assert tr2.accounting_status == "pending"
+
+    # Case 3: Historical repair tool fixes an already-corrupted FXSUSDT row (0.289080 -> 0.3035) AND another bad row!
+    with Session(migrated_db) as session:
+        session.query(Trade).delete()
+        session.commit()
+
+        t_open = datetime(2027, 1, 2, 8, 1, 22, tzinfo=timezone.utc)
+        t_close = datetime(2027, 1, 2, 8, 20, 55, tzinfo=timezone.utc)
+        bad_fxs = Trade(
+            account_env=ACCOUNT_ENV_DEMO,
+            symbol="FXSUSDT",
+            market_type=MARKET_TYPE_FUTURES,
+            broker="binance_demo_usdtm_futures",
+            leverage=3,
+            margin_mode="isolated",
+            side="short",
+            qty=41.3,
+            entry_price=0.3034,
+            exit_price=0.28908,  # Corrupted by old watchdog mark fallback!
+            stop_loss=0.3037,
+            fee=0.005012,
+            pnl=0.586404,  # Fake +$0.59 profit!
+            status="closed",
+            accounting_status="reconciled",
+            reason="tp_watchdog_price_past_tp_close",
+            opened_at=t_open,
+            closed_at=t_close,
+        )
+        session.add(bad_fxs)
+        session.commit()
+
+        class _HistoryRepairEx:
+            def fapiPrivateGetUserTrades(self, params):
+                return [
+                    {
+                        "symbol": "FXSUSDT",
+                        "side": "SELL",
+                        "qty": "41.3",
+                        "price": "0.303400",
+                        "realizedPnl": "0",
+                        "commission": "0.00501216",
+                        "time": int(t_open.timestamp() * 1000),
+                    },
+                    {
+                        "symbol": "FXSUSDT",
+                        "side": "BUY",
+                        "qty": "41.3",
+                        "price": "0.303500",
+                        "realizedPnl": "-0.00413000",
+                        "commission": "0.00501382",
+                        "time": int(t_close.timestamp() * 1000),
+                    },
+                ]
+
+            def fapiPrivateGetIncome(self, params):
+                return []
+
+        # Dry-run check detects the mismatch without modifying DB
+        chk = audit_and_repair_closed_trades_from_binance(
+            session, futures_exchange=_HistoryRepairEx(), apply_repairs=False
+        )
+        assert chk["mismatched_count"] == 1
+        assert chk["repaired_count"] == 0
+        assert chk["mismatches"][0]["old_exit_price"] == pytest.approx(0.28908)
+        assert chk["mismatches"][0]["actual_exit_price"] == pytest.approx(0.3035)
+
+        # Apply repairs -> fixes FXSUSDT exit_price=0.3035, fee=0.010026, pnl=-0.014156!
+        rep_fix = audit_and_repair_closed_trades_from_binance(
+            session, futures_exchange=_HistoryRepairEx(), apply_repairs=True
+        )
+        assert rep_fix["repaired_count"] == 1
+        session.refresh(bad_fxs)
+        assert bad_fxs.exit_price == pytest.approx(0.3035, abs=1e-7)
+        assert bad_fxs.fee == pytest.approx(0.010026, abs=1e-5)
+        assert bad_fxs.pnl == pytest.approx(-0.014156, abs=1e-5)
+        assert bad_fxs.accounting_status == "reconciled"
+        assert bad_fxs.realized_pnl_source == "binance_history"
+

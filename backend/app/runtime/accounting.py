@@ -277,6 +277,218 @@ def backfill_all_pending_closed_trades(
     }
 
 
+def audit_and_repair_closed_trades_from_binance(
+    session: Session,
+    futures_exchange: Any | None = None,
+    apply_repairs: bool = True,
+    symbol_filter: str | None = None,
+) -> dict[str, Any]:
+    """Audit EVERY closed Demo Futures trade against actual Binance Demo fills & funding history,
+    detecting rows recorded with mark/fallback prices (such as the FXSUSDT 0.289080 vs 0.3035 bug),
+    missing commissions, or missing funding. Repairs all mismatched rows when `apply_repairs=True`.
+    """
+    assert_paper_demo_mode(get_settings().trading_mode)
+    settings = get_settings()
+    if futures_exchange is None and not (
+        settings.binance_demo_api_key and settings.binance_demo_api_secret
+    ):
+        return {
+            "checked_count": 0,
+            "mismatched_count": 0,
+            "repaired_count": 0,
+            "unmatched_count": 0,
+            "mismatches": [],
+            "reason": "Binance Demo API keys not configured.",
+        }
+
+    ex = futures_exchange or build_binance_demo_client(MARKET_TYPE_FUTURES)
+    stmt = (
+        select(Trade)
+        .where(
+            Trade.account_env == ACCOUNT_ENV_DEMO,
+            Trade.market_type == MARKET_TYPE_FUTURES,
+            Trade.status == "closed",
+        )
+        .order_by(Trade.closed_at.asc(), Trade.id.asc())
+    )
+    if symbol_filter:
+        stmt = stmt.where(Trade.symbol == normalize_exchange_symbol(symbol_filter))
+    closed_trades = list(session.scalars(stmt).all())
+
+    # Cache exchange fills & funding per symbol once to avoid redundant API calls
+    fills_cache: dict[str, list[dict[str, Any]]] = {}
+    funding_cache: dict[str, list[dict[str, Any]]] = {}
+
+    mismatches: list[dict[str, Any]] = []
+    repaired_ids: list[int] = []
+    unmatched_ids: list[int] = []
+
+    for tr in closed_trades:
+        sym = normalize_exchange_symbol(tr.symbol)
+        ccxt_sym = _ccxt_symbol(sym, MARKET_TYPE_FUTURES)
+
+        if sym not in fills_cache:
+            raw: list[dict[str, Any]] = []
+            try:
+                if hasattr(ex, "fapiPrivateGetUserTrades"):
+                    raw = list(ex.fapiPrivateGetUserTrades({"symbol": sym, "limit": 500}) or [])
+                elif hasattr(ex, "fetch_my_trades"):
+                    raw = list(ex.fetch_my_trades(ccxt_sym, limit=500) or [])
+            except Exception:
+                raw = []
+            fills_cache[sym] = raw
+
+        if sym not in funding_cache:
+            f_rows: list[dict[str, Any]] = []
+            if hasattr(ex, "fapiPrivateGetIncome"):
+                try:
+                    f_rows = list(
+                        ex.fapiPrivateGetIncome(
+                            {"symbol": sym, "incomeType": "FUNDING_FEE", "limit": 500}
+                        )
+                        or []
+                    )
+                except Exception:
+                    f_rows = []
+            funding_cache[sym] = f_rows
+
+        opened_utc = _ensure_utc(tr.opened_at) or (datetime.now(timezone.utc) - timedelta(days=7))
+        closed_utc = _ensure_utc(tr.closed_at) or datetime.now(timezone.utc)
+        start_ms = int((opened_utc - timedelta(minutes=2)).timestamp() * 1000)
+        end_ms = int((closed_utc + timedelta(minutes=15)).timestamp() * 1000)
+        expected_close_side = "sell" if tr.side == "long" else "buy"
+        expected_open_side = "buy" if tr.side == "long" else "sell"
+
+        closing_fills: list[dict[str, float]] = []
+        entry_comm = 0.0
+        latest_fill_ms = 0
+        for rt in fills_cache[sym]:
+            if not isinstance(rt, dict):
+                continue
+            info = rt.get("info") if isinstance(rt.get("info"), dict) else rt
+            ts_ms = int(_safe_float(rt.get("timestamp"), _safe_float(info.get("time"), 0.0)))
+            if ts_ms and (ts_ms < start_ms or ts_ms > end_ms):
+                continue
+            side_raw = str(rt.get("side") or info.get("side") or "").lower()
+            qty = abs(_safe_float(rt.get("amount"), _safe_float(info.get("qty"), 0.0)))
+            px = _safe_float(rt.get("price"), _safe_float(info.get("price"), 0.0))
+            rp = _safe_float(info.get("realizedPnl"), 0.0)
+            fee_obj = rt.get("fee") if isinstance(rt.get("fee"), dict) else {}
+            comm = abs(_safe_float(fee_obj.get("cost"), _safe_float(info.get("commission"), 0.0)))
+            if side_raw == expected_open_side:
+                entry_comm += comm
+            elif side_raw == expected_close_side and qty > 0 and px > 0:
+                closing_fills.append({"qty": qty, "price": px, "rp": rp, "comm": comm})
+                latest_fill_ms = max(latest_fill_ms, ts_ms)
+
+        if not closing_fills:
+            unmatched_ids.append(tr.id)
+            continue
+
+        tot_q = sum(f["qty"] for f in closing_fills)
+        vwap_exit = sum(f["qty"] * f["price"] for f in closing_fills) / tot_q
+        close_rp = sum(f["rp"] for f in closing_fills)
+        total_fee = entry_comm + sum(f["comm"] for f in closing_fills)
+
+        # Match funding fees inside [opened_at, closed_at]
+        net_funding_inc = 0.0
+        for fr in funding_cache[sym]:
+            if not isinstance(fr, dict):
+                continue
+            fts = int(_safe_float(fr.get("time"), 0.0))
+            if fts and (fts < start_ms or fts > end_ms):
+                continue
+            net_funding_inc += _safe_float(fr.get("income"), 0.0)
+        funding_cost = -net_funding_inc
+
+        if close_rp != 0.0:
+            gross = close_rp
+        else:
+            gross = (
+                (vwap_exit - float(tr.entry_price)) * tot_q
+                if tr.side == "long"
+                else (float(tr.entry_price) - vwap_exit) * tot_q
+            )
+        actual_net_pnl = round(gross - total_fee - funding_cost, 6)
+        actual_exit_rounded = round(vwap_exit, 8)
+        actual_fee_rounded = round(total_fee, 6)
+        actual_fund_rounded = round(funding_cost, 6)
+
+        px_diff_pct = (
+            abs(float(tr.exit_price) - actual_exit_rounded) / actual_exit_rounded
+            if (tr.exit_price is not None and actual_exit_rounded > 0)
+            else 1.0
+        )
+        pnl_diff = (
+            abs(float(tr.pnl) - actual_net_pnl)
+            if tr.pnl is not None
+            else 999.0
+        )
+        fee_diff = abs(float(tr.fee or 0.0) - actual_fee_rounded)
+        fund_diff = abs(float(tr.funding_paid or 0.0) - actual_fund_rounded)
+
+        needs_repair = (
+            tr.exit_price is None
+            or tr.pnl is None
+            or tr.accounting_status == "pending"
+            or px_diff_pct > 0.0001
+            or pnl_diff > 0.005
+            or fee_diff > 0.005
+            or fund_diff > 0.005
+        )
+        if not needs_repair:
+            continue
+
+        item = {
+            "trade_id": tr.id,
+            "symbol": sym,
+            "side": tr.side,
+            "reason": tr.reason,
+            "old_exit_price": tr.exit_price,
+            "actual_exit_price": actual_exit_rounded,
+            "old_pnl": tr.pnl,
+            "actual_pnl": actual_net_pnl,
+            "old_fee": tr.fee,
+            "actual_fee": actual_fee_rounded,
+            "old_funding_paid": tr.funding_paid,
+            "actual_funding_paid": actual_fund_rounded,
+            "repaired": False,
+        }
+        if apply_repairs:
+            notional = float(tr.entry_price) * max(float(tr.qty or 0.0), tot_q)
+            tr.exit_price = actual_exit_rounded
+            tr.fee = actual_fee_rounded
+            tr.funding_paid = actual_fund_rounded
+            tr.pnl = actual_net_pnl
+            tr.pnl_pct = round(actual_net_pnl / notional, 6) if notional > 0 else 0.0
+            tr.accounting_status = "reconciled"
+            tr.realized_pnl_source = "binance_history"
+            if latest_fill_ms > 0:
+                tr.closed_at = datetime.fromtimestamp(latest_fill_ms / 1000.0, tz=timezone.utc)
+            item["repaired"] = True
+            repaired_ids.append(tr.id)
+        mismatches.append(item)
+
+    if apply_repairs and repaired_ids:
+        session.commit()
+        record_system_log(
+            session,
+            "INFO",
+            "accounting",
+            f"Repaired {len(repaired_ids)} closed demo trade(s) from actual Binance fills: {repaired_ids}",
+        )
+
+    return {
+        "checked_count": len(closed_trades),
+        "mismatched_count": len(mismatches),
+        "repaired_count": len(repaired_ids),
+        "repaired_trade_ids": repaired_ids,
+        "unmatched_count": len(unmatched_ids),
+        "unmatched_trade_ids": unmatched_ids,
+        "mismatches": mismatches,
+    }
+
+
 def reconcile_db_vs_binance_income(
     session: Session,
     futures_exchange: Any | None = None,

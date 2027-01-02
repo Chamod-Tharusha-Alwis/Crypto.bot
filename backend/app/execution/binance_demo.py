@@ -13,6 +13,7 @@ Hard safety guarantees:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import time
 from typing import Any
 
 import ccxt
@@ -120,6 +121,117 @@ def _ccxt_symbol(symbol: str, market_type: str) -> str:
         base = sym[:-4]
         return f"{base}/USDT:USDT" if market_type == MARKET_TYPE_FUTURES else f"{base}/USDT"
     return sym
+
+
+def _pos_float(v: Any) -> float | None:
+    try:
+        f = float(v)
+        return f if f > 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_order_fill_fields(order: Any) -> tuple[float | None, float | None, float]:
+    """Extract (actual_fill_price, actual_filled_qty, actual_fee) strictly from exchange fill fields.
+
+    NEVER fabricates a price from mark/entry. Rejects Binance's immediate MARKET response
+    where `average` is None/0 and `price` is 0 (`status='NEW'`).
+    """
+    if not isinstance(order, dict):
+        return None, None, 0.0
+    info = order.get("info") if isinstance(order.get("info"), dict) else {}
+    filled_qty = _pos_float(order.get("filled")) or _pos_float(info.get("executedQty"))
+    avg_px = _pos_float(order.get("average")) or _pos_float(info.get("avgPrice"))
+    if avg_px is None:
+        # Only trust `price` when exchange reports a positive executed fill or non-zero limit/fill price
+        raw_px = _pos_float(order.get("price"))
+        raw_status = str(order.get("status") or info.get("status") or "").lower()
+        if raw_px is not None and (filled_qty is not None or raw_status in ("closed", "filled")):
+            avg_px = raw_px
+    fee_val = 0.0
+    fee_obj = order.get("fee")
+    if isinstance(fee_obj, dict) and fee_obj.get("cost") is not None:
+        try:
+            fee_val = abs(float(fee_obj["cost"]))
+        except (TypeError, ValueError):
+            fee_val = 0.0
+    return avg_px, filled_qty, fee_val
+
+
+def resolve_actual_order_fill(
+    exchange: Any,
+    ccxt_sym: str,
+    order: Any,
+    retries: int = 3,
+    sleep_sec: float = 0.25,
+) -> tuple[float | None, float | None, float]:
+    """Resolve the REAL exchange fill price, filled qty, and commission for a submitted order.
+
+    Binance Futures `POST /fapi/v1/order` (type=MARKET) often returns `avgPrice='0.00000'` in the
+    immediate HTTP response before matching settles. When `average` is missing/zero:
+    1. Poll `fetch_order(order_id, ccxt_sym)` up to `retries` times.
+    2. Fallback to `fetch_my_trades(ccxt_sym)` matching `order_id` for VWAP fill price + fee.
+    3. If still unavailable, return `actual_fill_price=None` (NEVER fabricate mark/entry price!).
+    """
+    avg_px, filled_qty, fee_val = _extract_order_fill_fields(order)
+    if avg_px is not None:
+        return avg_px, filled_qty, fee_val
+
+    order_id = ""
+    if isinstance(order, dict):
+        info = order.get("info") if isinstance(order.get("info"), dict) else {}
+        order_id = str(order.get("id") or info.get("orderId") or "").strip()
+
+    if not order_id:
+        return None, filled_qty, fee_val
+
+    # 1. Poll fetch_order briefly for Binance matching engine to populate avgPrice
+    if hasattr(exchange, "fetch_order"):
+        for attempt in range(max(1, retries)):
+            if attempt > 0 and sleep_sec > 0:
+                time.sleep(sleep_sec)
+            try:
+                fetched = exchange.fetch_order(order_id, ccxt_sym)
+                f_px, f_qty, f_fee = _extract_order_fill_fields(fetched)
+                if f_qty is not None:
+                    filled_qty = f_qty
+                if f_fee > 0:
+                    fee_val = f_fee
+                if f_px is not None:
+                    return f_px, filled_qty, fee_val
+            except Exception:
+                break
+
+    # 2. Fallback: look up exact fill(s) for this order_id in fetch_my_trades
+    if hasattr(exchange, "fetch_my_trades"):
+        try:
+            trades = exchange.fetch_my_trades(ccxt_sym, limit=25) or []
+            matched: list[tuple[float, float, float]] = []
+            for t in trades:
+                if not isinstance(t, dict):
+                    continue
+                t_info = t.get("info") if isinstance(t.get("info"), dict) else {}
+                t_oid = str(t.get("order") or t_info.get("orderId") or "").strip()
+                if t_oid != order_id:
+                    continue
+                t_qty = _pos_float(t.get("amount")) or _pos_float(t_info.get("qty"))
+                t_px = _pos_float(t.get("price")) or _pos_float(t_info.get("price"))
+                t_fee_obj = t.get("fee") if isinstance(t.get("fee"), dict) else {}
+                try:
+                    t_fee = abs(float(t_fee_obj.get("cost") or t_info.get("commission") or 0.0))
+                except (TypeError, ValueError):
+                    t_fee = 0.0
+                if t_qty and t_px:
+                    matched.append((t_qty, t_px, t_fee))
+            if matched:
+                tot_q = sum(x[0] for x in matched)
+                vwap = sum(x[0] * x[1] for x in matched) / tot_q
+                tot_f = sum(x[2] for x in matched)
+                return vwap, tot_q, (tot_f if tot_f > 0 else fee_val)
+        except Exception:
+            pass
+
+    return None, filled_qty, fee_val
 
 
 def cancel_all_symbol_exit_orders(
@@ -591,14 +703,16 @@ class BinanceDemoExecutor:
                 raise StopLossPlacementFailedError(
                     f"CRITICAL: Stop-loss failed ({stop_exc}) AND fail-close failed ({last_close_err})."
                 ) from stop_exc
-            exit_price = float(
-                close_order.get("average") or close_order.get("price") or filled_price
+            actual_exit_px, _fc_qty, fc_fee = resolve_actual_order_fill(
+                self.exchange, ccxt_sym, close_order
             )
-            gross_pnl = (
-                (exit_price - filled_price) * filled_qty
-                if decision.side == "long"
-                else (filled_price - exit_price) * filled_qty
-            )
+            gross_pnl: float | None = None
+            if actual_exit_px is not None:
+                gross_pnl = (
+                    (actual_exit_px - filled_price) * filled_qty
+                    if decision.side == "long"
+                    else (filled_price - actual_exit_px) * filled_qty
+                ) - fc_fee
             trade = Trade(
                 symbol=decision.symbol,
                 broker=f"binance_demo_{decision.market_type}",
@@ -611,11 +725,14 @@ class BinanceDemoExecutor:
                 side=decision.side,
                 qty=filled_qty,
                 entry_price=filled_price,
-                exit_price=exit_price,
+                exit_price=actual_exit_px,
                 stop_loss=decision.stop_loss,
                 liquidation_price=liq_price,
-                pnl=gross_pnl,
+                fee=round(fc_fee, 6),
+                pnl=round(gross_pnl, 6) if gross_pnl is not None else None,
                 status="closed",
+                accounting_status="reconciled" if actual_exit_px is not None else "pending",
+                realized_pnl_source="exchange_fill" if actual_exit_px is not None else None,
                 reason="fail_close_stop_order_failed",
                 model_version_id=decision.model_version_id,
                 closed_at=datetime.now(timezone.utc),
@@ -671,14 +788,16 @@ class BinanceDemoExecutor:
                         f"CRITICAL: Take-profit failed ({tp_exc}) AND fail-close failed ({last_close_err})."
                     ) from tp_exc
                 cancel_all_symbol_exit_orders(self.exchange, ccxt_sym, decision.symbol)
-                exit_price = float(
-                    close_order.get("average") or close_order.get("price") or filled_price
+                actual_exit_px, _fc_qty, fc_fee = resolve_actual_order_fill(
+                    self.exchange, ccxt_sym, close_order
                 )
-                gross_pnl = (
-                    (exit_price - filled_price) * filled_qty
-                    if decision.side == "long"
-                    else (filled_price - exit_price) * filled_qty
-                )
+                gross_pnl: float | None = None
+                if actual_exit_px is not None:
+                    gross_pnl = (
+                        (actual_exit_px - filled_price) * filled_qty
+                        if decision.side == "long"
+                        else (filled_price - actual_exit_px) * filled_qty
+                    ) - fc_fee
                 trade = Trade(
                     symbol=decision.symbol,
                     broker=f"binance_demo_{decision.market_type}",
@@ -692,12 +811,15 @@ class BinanceDemoExecutor:
                     side=decision.side,
                     qty=filled_qty,
                     entry_price=filled_price,
-                    exit_price=exit_price,
+                    exit_price=actual_exit_px,
                     stop_loss=stop_price,
                     take_profit=tp_price,
                     liquidation_price=liq_price,
-                    pnl=gross_pnl,
+                    fee=round(fc_fee, 6),
+                    pnl=round(gross_pnl, 6) if gross_pnl is not None else None,
                     status="closed",
+                    accounting_status="reconciled" if actual_exit_px is not None else "pending",
+                    realized_pnl_source="exchange_fill" if actual_exit_px is not None else None,
                     reason="fail_close_tp_order_failed",
                     model_version_id=decision.model_version_id,
                     closed_at=datetime.now(timezone.utc),
@@ -775,20 +897,11 @@ class BinanceDemoExecutor:
             amount=trade.qty,
             params=close_params,
         )
-        filled_exit = float(
-            close_order.get("average")
-            or close_order.get("price")
-            or exit_price_fallback
-            or trade.entry_price
+        # Resolve ACTUAL exchange fill price/qty/fee — NEVER fabricate exit_price from mark/entry!
+        actual_exit_px, actual_filled_qty, order_fee = resolve_actual_order_fill(
+            self.exchange, ccxt_sym, close_order
         )
-        raw_filled = close_order.get("filled")
-        filled_qty = float(raw_filled) if (raw_filled is not None and float(raw_filled) > 0) else float(trade.qty)
-        order_fee = 0.0
-        if isinstance(close_order.get("fee"), dict) and close_order["fee"].get("cost") is not None:
-            try:
-                order_fee = abs(float(close_order["fee"]["cost"]))
-            except (TypeError, ValueError):
-                order_fee = 0.0
+        filled_qty = actual_filled_qty if (actual_filled_qty is not None and actual_filled_qty > 0) else float(trade.qty)
 
         # 2. Partial close fill guard: if exchange only filled part of the close, reduce qty & stay OPEN!
         remaining_qty = max(0.0, float(trade.qty) - filled_qty)
@@ -809,17 +922,27 @@ class BinanceDemoExecutor:
         if trade.market_type == MARKET_TYPE_FUTURES:
             cancel_all_symbol_exit_orders(self.exchange, ccxt_sym, norm_sym)
 
-        gross_pnl = (
-            (filled_exit - trade.entry_price) * trade.qty
-            if trade.side == "long"
-            else (trade.entry_price - filled_exit) * trade.qty
-        )
         total_fee = float(trade.fee or 0.0) + order_fee
-        notional = trade.entry_price * trade.qty
-        trade.exit_price = filled_exit
         trade.fee = round(total_fee, 6)
-        trade.pnl = round(gross_pnl - total_fee - float(trade.funding_paid or 0.0), 6)
-        trade.pnl_pct = round(trade.pnl / notional, 6) if notional > 0 else 0.0
+        if actual_exit_px is not None and actual_exit_px > 0:
+            gross_pnl = (
+                (actual_exit_px - trade.entry_price) * trade.qty
+                if trade.side == "long"
+                else (trade.entry_price - actual_exit_px) * trade.qty
+            )
+            notional = trade.entry_price * trade.qty
+            trade.exit_price = actual_exit_px
+            trade.pnl = round(gross_pnl - total_fee - float(trade.funding_paid or 0.0), 6)
+            trade.pnl_pct = round(trade.pnl / notional, 6) if notional > 0 else 0.0
+            trade.accounting_status = "reconciled"
+            trade.realized_pnl_source = "exchange_fill"
+        else:
+            # Exchange did not return actual fill price yet -> keep pending (NEVER fake mark/fallback price!)
+            trade.exit_price = None
+            trade.pnl = None
+            trade.pnl_pct = None
+            trade.accounting_status = "pending"
+            trade.realized_pnl_source = None
         trade.status = "closed"
         trade.reason = reason
         trade.closed_at = datetime.now(timezone.utc)
