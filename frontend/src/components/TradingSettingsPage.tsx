@@ -188,7 +188,7 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
           `• Worst-case loss at SL: 5% ($${(w * 0.05).toFixed(2)}) per trade\n` +
           `• Max daily loss (Kill Switch): 15% ($${(w * 0.15).toFixed(2)})\n` +
           `• Simultaneous 5-SL worst case: 25% ($${(w * 0.25).toFixed(2)})\n` +
-          `• Leverage by tier (BTC/ETH 30–75x, Large Cap 20–50x, Mid/Meme 20–30x, Small <=15x), lowered automatically if limits require.\n\n` +
+          `• Leverage by tier (hard-capped at 5x): BTC/ETH 2–5x, Large Cap 2–5x, Mid/Meme 1–4x, Small 1–3x, lowered automatically if limits require.\n\n` +
           `Real mode remains OFF. Apply to NEW demo trades only?`
       );
       if (!ok) return;
@@ -229,13 +229,16 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      <div className="notice-bar">
-        <span>
-          <strong>DEMO ONLY — New Trades Only:</strong> Settings apply exclusively to new entries. Existing open
-          positions and stop-losses are never modified. <strong>Safety limits always win:</strong> if safe leverage is
-          below your minimum, the trade is <strong>SKIPPED</strong> (never raised). Leverage never increases dollar risk.
-        </span>
-      </div>
+      <details className="expand-box">
+        <summary>
+          <strong>DEMO ONLY — New Trades Only (Max 5x Leverage):</strong> Safety rules &amp; details
+        </summary>
+        <p className="muted" style={{ margin: "6px 0 0" }}>
+          Settings apply exclusively to new entries. Existing open positions and stop-losses are never modified.
+          Safety limits always win: if safe leverage is below your minimum, the trade is SKIPPED (never raised).
+          Leverage never increases dollar risk and is hard-capped at 5x on both Standard and Aggressive Demo.
+        </p>
+      </details>
 
       {error && <div className="error-bar wrap-anywhere">{error}</div>}
       {notice && <div className="notice-bar wrap-anywhere">{notice}</div>}
@@ -268,7 +271,7 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               <span className="pill ok">DEFAULT</span>
             </div>
             <p className="muted" style={{ margin: "6px 0", textAlign: "left", whiteSpace: "normal" }}>
-              Risk-first sizing (up to 1% per trade, 3% daily loss, 3% open risk, 1–20x leverage).
+              Risk-first sizing (up to 1% per trade, 3% daily loss, 3% open risk, 1–5x leverage).
             </p>
           </button>
 
@@ -284,8 +287,8 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               <span className="pill warn">OFF BY DEFAULT</span>
             </div>
             <p className="muted" style={{ margin: "6px 0", textAlign: "left", whiteSpace: "normal" }}>
-              15% margin/trade (max 5 open) · Tiers: BTC/ETH 30–75x, Large Cap 20–50x, Mid/Meme 20–30x, Small &le;15x ·
-              5% max SL loss, 15% max daily loss (limits always beat tier ranges; SL well before liquidation).
+              15% margin/trade (max 5 open) · Hard-capped 1–5x (BTC/ETH &amp; Large Cap 2–5x, Mid/Meme 1–4x, Small 1–3x) ·
+              5% max SL loss, 15% max daily loss (SL always before liquidation).
             </p>
           </button>
         </div>
@@ -392,25 +395,25 @@ export function TradingSettingsPage({ defaultEquity, onSaved }: TradingSettingsP
               />
             </label>
             <label>
-              Min Leverage (1–20x)
+              Min Leverage (1–5x)
               <input
                 type="number"
                 min={1}
-                max={20}
+                max={5}
                 step={1}
-                value={draft.min_leverage}
-                onChange={(e) => updateField("min_leverage", Number(e.target.value))}
+                value={Math.min(5, draft.min_leverage)}
+                onChange={(e) => updateField("min_leverage", Math.max(1, Math.min(5, Number(e.target.value))))}
               />
             </label>
             <label>
-              Max Leverage (1–20x)
+              Max Leverage (1–5x)
               <input
                 type="number"
                 min={1}
-                max={20}
+                max={5}
                 step={1}
-                value={draft.max_leverage}
-                onChange={(e) => updateField("max_leverage", Number(e.target.value))}
+                value={Math.min(5, draft.max_leverage)}
+                onChange={(e) => updateField("max_leverage", Math.max(1, Math.min(5, Number(e.target.value))))}
               />
             </label>
           </div>

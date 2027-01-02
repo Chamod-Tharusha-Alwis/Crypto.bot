@@ -144,7 +144,7 @@ export function DataTable<T>({
         </div>
       ) : (
         <div className="table-scroll">
-          <table className="tabular">
+          <table className="tabular responsive-cards">
             <thead>
               <tr>
                 {columns.map((col) => {
@@ -193,6 +193,7 @@ export function DataTable<T>({
                   {columns.map((col) => (
                     <td
                       key={col.key}
+                      data-label={col.header}
                       className={col.className}
                       style={{ textAlign: col.align ?? "left" }}
                     >
@@ -202,7 +203,7 @@ export function DataTable<T>({
                 </tr>
               ))}
               {paged.length === 0 && (
-                <tr>
+                <tr className="empty-row">
                   <td colSpan={columns.length} className="dt-empty">
                     {emptyMessage}
                   </td>

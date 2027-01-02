@@ -576,6 +576,18 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
+export function formatFriendlyError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || "Unexpected error");
+  if (raw === "AUTH_REQUIRED") return "Session expired. Please sign in again.";
+  if (/502|503|504|bad gateway|service unavailable/i.test(raw)) {
+    return "Exchange or backend is temporarily busy. Please click Retry in a moment.";
+  }
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+    return "Network connection interrupted. Check your connection and click Retry.";
+  }
+  return raw;
+}
+
 async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers: Record<string, string> = {
@@ -592,7 +604,11 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   }
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || `HTTP ${res.status}`);
+    const detail = typeof body?.detail === "string" ? body.detail : `HTTP ${res.status}`;
+    if (res.status >= 502 && res.status <= 504 && detail === res.statusText) {
+      throw new Error(`HTTP ${res.status}: Exchange or server is temporarily busy. Please retry.`);
+    }
+    throw new Error(detail || `HTTP ${res.status}`);
   }
   return (await res.json()) as T;
 }
@@ -1470,9 +1486,14 @@ export interface IncomeReconciliationResponse {
   exchange_error: string | null;
   tolerance_usdt?: number;
   db_closed_count: number;
+  db_open_count?: number;
   db_pending_count?: number;
   db_win_rate: number;
   db_net_pnl_usdt: number;
+  db_open_fees_usdt?: number;
+  db_open_funding_usdt?: number;
+  db_open_costs_usdt?: number;
+  db_total_cashflow_usdt?: number;
   db_fees_usdt: number;
   db_funding_usdt: number;
   exchange_realized_pnl_usdt: number;
@@ -1541,4 +1562,65 @@ export async function changeMyPassword(
     setAuthToken(res.access_token);
   }
   return res;
+}
+
+export interface BackgroundJobItem {
+  job_id: string;
+  kind: string;
+  label: string;
+  status: "queued" | "running" | "completed" | "failed";
+  progress_pct: number;
+  stage: string;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  deduplicated?: boolean;
+}
+
+export function fetchBackgroundJobs(limit = 20): Promise<{ count: number; jobs: BackgroundJobItem[] }> {
+  return apiRequest(`/api/jobs?limit=${limit}`);
+}
+
+export function fetchBackgroundJob(jobId: string): Promise<BackgroundJobItem> {
+  return apiRequest(`/api/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export function startBackfillJob(
+  limit = 800,
+  includeTop30 = true,
+  topN = 30,
+  timeframe = "30m"
+): Promise<BackgroundJobItem> {
+  return apiRequest("/api/jobs/backfill", {
+    method: "POST",
+    body: JSON.stringify({ limit, include_top30: includeTop30, top_n: topN, timeframe }),
+  });
+}
+
+export function startTrainNowJob(
+  symbol = "ALL_MARKET_AI",
+  marketType = "usdtm_futures",
+  timeframe?: string
+): Promise<BackgroundJobItem> {
+  return apiRequest("/api/jobs/train-now", {
+    method: "POST",
+    body: JSON.stringify({ symbol, market_type: marketType, ...(timeframe ? { timeframe } : {}) }),
+  });
+}
+
+export function startTrainAllJob(): Promise<BackgroundJobItem> {
+  return apiRequest("/api/jobs/train-all", { method: "POST" });
+}
+
+export function startScanNowJob(
+  collectCandles = true,
+  shortlistN = 40
+): Promise<BackgroundJobItem> {
+  return apiRequest("/api/jobs/scan-now", {
+    method: "POST",
+    body: JSON.stringify({ collect_candles: collectCandles, shortlist_n: shortlistN, candle_limit: 60 }),
+  });
 }

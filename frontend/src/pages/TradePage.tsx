@@ -21,7 +21,8 @@ export function TradePage() {
     focusedMarketType,
     setFocusedChart,
     busy,
-    setBusy,
+    busyAction,
+    setBusyAction,
     setError,
     setNotice,
     refreshAll,
@@ -38,12 +39,13 @@ export function TradePage() {
   }, [overview?.scanner_signals]);
 
   async function handleClose(pos: LivePosition) {
+    if (busy) return;
     const ok = window.confirm(
       `Confirm DEMO close for ${pos.symbol} (${pos.side.toUpperCase()} ${pos.selected_leverage}x)?\n` +
         `Entry $${fmtPrice(pos.entry_price)} | Mark $${fmtPrice(pos.mark_price)} | Est PnL ${fmtUsd(pos.unrealized_pnl_usdt, true)}`
     );
     if (!ok) return;
-    setBusy(true);
+    setBusyAction(`close:${pos.symbol}`);
     setError(null);
     setNotice(null);
     try {
@@ -53,12 +55,13 @@ export function TradePage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to close position");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function handleReconcile() {
-    setBusy(true);
+    if (busy) return;
+    setBusyAction("reconcile");
     setError(null);
     try {
       const res = await reconcilePositionsNow();
@@ -71,12 +74,13 @@ export function TradePage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Reconciliation failed");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function handleAuditOrders() {
-    setBusy(true);
+    if (busy) return;
+    setBusyAction("audit_orders");
     setError(null);
     try {
       const res = await auditExchangeOrders(true);
@@ -95,16 +99,17 @@ export function TradePage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Order audit failed");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function handleTestTrade() {
+    if (busy) return;
     const ok = window.confirm(
       "DEMO ONLY — Open smallest allowed BTCUSDT 1x isolated LONG order with exchange SL (-2%) & TP (+3%)?"
     );
     if (!ok) return;
-    setBusy(true);
+    setBusyAction("test_trade");
     setError(null);
     try {
       const res = await openTestDemoTrade();
@@ -114,7 +119,7 @@ export function TradePage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Test Demo Trade failed");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -141,13 +146,13 @@ export function TradePage() {
           </div>
           <div className="bot-controls-row">
             <button type="button" className="btn-emerald btn-sm" disabled={busy} onClick={() => void handleTestTrade()}>
-              Test Demo Trade
+              {busyAction === "test_trade" ? "Opening..." : "Test Demo Trade"}
             </button>
             <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void handleAuditOrders()}>
-              Audit SL/TP &amp; Orphans
+              {busyAction === "audit_orders" ? "Auditing..." : "Audit SL/TP & Orphans"}
             </button>
             <button type="button" className="btn-ghost btn-sm" disabled={busy} onClick={() => void handleReconcile()}>
-              Reconcile Now
+              {busyAction === "reconcile" ? "Reconciling..." : "Reconcile Now"}
             </button>
           </div>
         </div>

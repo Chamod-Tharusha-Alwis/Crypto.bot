@@ -160,7 +160,7 @@ export function SystemHealthPage() {
           <h2 className="panel-title">24/7 Scheduler Jobs &amp; Workers</h2>
         </div>
         <div className="table-scroll">
-          <table className="tabular">
+          <table className="tabular responsive-cards">
             <thead>
               <tr>
                 <th>Job</th>
@@ -175,19 +175,19 @@ export function SystemHealthPage() {
             <tbody>
               {schedJobs.map((j) => (
                 <tr key={j.id}>
-                  <td><strong>{j.label}</strong></td>
-                  <td className="muted">{j.schedule}</td>
-                  <td>
+                  <td data-label="Job"><strong>{j.label}</strong></td>
+                  <td data-label="Schedule" className="muted">{j.schedule}</td>
+                  <td data-label="Status">
                     <span className={`pill ${j.last_error ? "danger" : "ok"}`}>{j.status}</span>
                   </td>
-                  <td>{j.cycle_count}</td>
-                  <td>{fmtUtc(j.last_run_at)}</td>
-                  <td>{fmtUtc(j.next_run_at)}</td>
-                  <td className={j.last_error ? "neg reason-cell" : "muted"}>{j.last_error || "None"}</td>
+                  <td data-label="Cycles">{j.cycle_count}</td>
+                  <td data-label="Last Run">{fmtUtc(j.last_run_at)}</td>
+                  <td data-label="Next Run">{fmtUtc(j.next_run_at)}</td>
+                  <td data-label="Error" className={j.last_error ? "neg reason-cell" : "muted"}>{j.last_error || "None"}</td>
                 </tr>
               ))}
               {schedJobs.length === 0 && (
-                <tr>
+                <tr className="empty-row">
                   <td colSpan={7} className="dt-empty">
                     No scheduler metadata available.
                   </td>

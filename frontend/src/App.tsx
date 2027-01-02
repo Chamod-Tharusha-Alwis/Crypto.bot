@@ -1,19 +1,22 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, Suspense, lazy, useState } from "react";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { login } from "./api";
+import { formatFriendlyError, login } from "./api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Layout } from "./components/Layout";
 import { AppDataProvider, useAppData } from "./context/AppDataContext";
 import { ThemeProvider, useTheme } from "./context/ThemeContext";
-import { BotsPage } from "./pages/BotsPage";
-import { HistoryPage } from "./pages/HistoryPage";
-import { ModelsPage } from "./pages/ModelsPage";
-import { OverviewPage } from "./pages/OverviewPage";
-import { ScannerPage } from "./pages/ScannerPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { SignalsPage } from "./pages/SignalsPage";
-import { SystemHealthPage } from "./pages/SystemHealthPage";
-import { TradePage } from "./pages/TradePage";
+
+const OverviewPage = lazy(() => import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage })));
+const TradePage = lazy(() => import("./pages/TradePage").then((m) => ({ default: m.TradePage })));
+const ScannerPage = lazy(() => import("./pages/ScannerPage").then((m) => ({ default: m.ScannerPage })));
+const BotsPage = lazy(() => import("./pages/BotsPage").then((m) => ({ default: m.BotsPage })));
+const HistoryPage = lazy(() => import("./pages/HistoryPage").then((m) => ({ default: m.HistoryPage })));
+const ModelsPage = lazy(() => import("./pages/ModelsPage").then((m) => ({ default: m.ModelsPage })));
+const SignalsPage = lazy(() => import("./pages/SignalsPage").then((m) => ({ default: m.SignalsPage })));
+const SystemHealthPage = lazy(() =>
+  import("./pages/SystemHealthPage").then((m) => ({ default: m.SystemHealthPage }))
+);
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 
 function LoginScreen() {
   const { onSignedIn } = useAppData();
@@ -27,6 +30,7 @@ function LoginScreen() {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setErr(null);
     try {
@@ -35,7 +39,7 @@ function LoginScreen() {
       setTotpCode("");
       await onSignedIn();
     } catch (e2) {
-      const msg = e2 instanceof Error ? e2.message : "Login failed";
+      const msg = formatFriendlyError(e2);
       if (msg.toLowerCase().includes("2fa") || msg.toLowerCase().includes("totp")) {
         setShowTotp(true);
       }
@@ -123,26 +127,45 @@ function LoginScreen() {
 }
 
 function AppRoutes() {
-  const { authed } = useAppData();
+  const { authed, loading } = useAppData();
   if (!authed) {
+    if (loading) {
+      return (
+        <div className="login-shell">
+          <div className="login-center">
+            <div className="state-box" role="status">
+              Checking session...
+            </div>
+          </div>
+        </div>
+      );
+    }
     return <LoginScreen />;
   }
 
   return (
     <Layout>
       <ErrorBoundary fallbackTitle="Page Error">
-        <Routes>
-          <Route path="/" element={<OverviewPage />} />
-          <Route path="/trade" element={<TradePage />} />
-          <Route path="/scanner" element={<ScannerPage />} />
-          <Route path="/bots" element={<BotsPage />} />
-          <Route path="/history" element={<HistoryPage />} />
-          <Route path="/models" element={<ModelsPage />} />
-          <Route path="/signals" element={<SignalsPage />} />
-          <Route path="/system-health" element={<SystemHealthPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
+        <Suspense
+          fallback={
+            <div className="state-box" role="status" aria-live="polite">
+              Loading page...
+            </div>
+          }
+        >
+          <Routes>
+            <Route path="/" element={<OverviewPage />} />
+            <Route path="/trade" element={<TradePage />} />
+            <Route path="/scanner" element={<ScannerPage />} />
+            <Route path="/bots" element={<BotsPage />} />
+            <Route path="/history" element={<HistoryPage />} />
+            <Route path="/models" element={<ModelsPage />} />
+            <Route path="/signals" element={<SignalsPage />} />
+            <Route path="/system-health" element={<SystemHealthPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </Suspense>
       </ErrorBoundary>
     </Layout>
   );

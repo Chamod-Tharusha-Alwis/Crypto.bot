@@ -22,7 +22,7 @@ export function LivePositionsTable({
 
   return (
     <div className="table-scroll">
-      <table className="tabular">
+      <table className="tabular responsive-cards">
         <thead>
           <tr>
             <th>Symbol / Side</th>
@@ -31,7 +31,7 @@ export function LivePositionsTable({
             <th>Live PnL</th>
             <th>SL &amp; Loss at SL (net)</th>
             <th>TP &amp; Profit at TP (net)</th>
-            <th>Strategy / Confidence / Hist Win Rate</th>
+            <th>Strategy / Score / Win Rate</th>
             {onClosePosition && <th>Action</th>}
           </tr>
         </thead>
@@ -61,7 +61,7 @@ export function LivePositionsTable({
                 className={onSelectPosition ? "clickable-row" : undefined}
                 onClick={() => onSelectPosition?.(pos)}
               >
-                <td>
+                <td data-label="Symbol / Side">
                   <div>
                     <strong>{pos.symbol}</strong>{" "}
                     <span className={`pill ${pos.side === "long" ? "ok" : "danger"}`}>
@@ -82,7 +82,7 @@ export function LivePositionsTable({
                   </span>
                 </td>
 
-                <td>
+                <td data-label="Lev / Margin">
                   <div>
                     <strong title={`Leverage source: ${pos.leverage_source || "exchange"}`}>
                       {pos.selected_leverage}x
@@ -96,12 +96,12 @@ export function LivePositionsTable({
                   <span className="lev-sub">Margin {fmtUsd(pos.margin_used_usdt)}</span>
                 </td>
 
-                <td>
+                <td data-label="Entry / Mark">
                   <div>${fmtPrice(pos.entry_price)}</div>
                   <span className="lev-sub">Mark ${fmtPrice(pos.mark_price)}</span>
                 </td>
 
-                <td className={pos.unrealized_pnl_usdt >= 0 ? "pos" : "neg"}>
+                <td data-label="Live PnL" className={pos.unrealized_pnl_usdt >= 0 ? "pos" : "neg"}>
                   <strong>
                     {pos.unrealized_pnl_usdt >= 0 ? "▲ " : "▼ "}
                     {fmtUsd(pos.unrealized_pnl_usdt, true)}
@@ -109,7 +109,7 @@ export function LivePositionsTable({
                   <span className="lev-sub">{fmtPct(pos.unrealized_pnl_pct, true)}</span>
                 </td>
 
-                <td>
+                <td data-label="SL (net)">
                   <div>
                     ${fmtPrice(pos.stop_loss)}{" "}
                     {pos.exchange_orders_checked && (
@@ -125,7 +125,7 @@ export function LivePositionsTable({
                   </span>
                 </td>
 
-                <td>
+                <td data-label="TP (net)">
                   <div>
                     {pos.take_profit ? `$${fmtPrice(pos.take_profit)}` : "—"}{" "}
                     {pos.exchange_orders_checked && (
@@ -146,7 +146,7 @@ export function LivePositionsTable({
                   </span>
                 </td>
 
-                <td>
+                <td data-label="Strategy / Score">
                   <div>
                     <strong>{pos.strategy_name || "legacy"}</strong>
                     {isUnproven && (
@@ -183,7 +183,7 @@ export function LivePositionsTable({
                 </td>
 
                 {onClosePosition && (
-                  <td onClick={(e) => e.stopPropagation()}>
+                  <td data-label="Action" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       className="btn-danger btn-sm"

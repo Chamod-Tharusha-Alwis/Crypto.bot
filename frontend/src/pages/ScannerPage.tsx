@@ -1,16 +1,25 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { type MarketSymbolItem, runAiScanNow } from "../api";
+import { type MarketSymbolItem, startScanNowJob } from "../api";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { useAppData } from "../context/AppDataContext";
 import { fmtCompactVol, fmtPct, fmtPrice, shortSkipReason } from "../utils/format";
 
 export function ScannerPage() {
-  const { marketSymbols, loading, busy, setBusy, setError, setNotice, refreshAll, setFocusedChart } =
-    useAppData();
+  const {
+    marketSymbols,
+    loading,
+    busy,
+    busyAction,
+    activeJobs,
+    launchBackgroundJob,
+    setFocusedChart,
+  } = useAppData();
   const [scope, setScope] = useState<"shortlisted" | "eligible" | "all">("shortlisted");
   const [signalFilter, setSignalFilter] = useState<string>("all");
   const navigate = useNavigate();
+
+  const scanJobRunning = activeJobs.some((j) => j.kind === "scan_now");
 
   const filtered = useMemo(() => {
     return marketSymbols.filter((c) => {
@@ -22,21 +31,16 @@ export function ScannerPage() {
   }, [marketSymbols, scope, signalFilter]);
 
   async function handleRunScan() {
-    setBusy(true);
-    setError(null);
-    setNotice("Running All-Coin AI scan...");
-    try {
-      const r = await runAiScanNow(true, 40);
-      setNotice(
-        `Scan ${r.scan_batch_id}: shortlisted ${r.shortlisted_count}, scored ${r.signals_count}, safety=${r.safety_decision.decision}.`
-      );
-      await refreshAll(true);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "AI Scan failed");
-      setNotice(null);
-    } finally {
-      setBusy(false);
-    }
+    await launchBackgroundJob(
+      "scan_now",
+      () => startScanNowJob(true, 40),
+      (job) => {
+        const res = (job.result || {}) as Record<string, unknown>;
+        const batch = String(res.scan_batch_id || "");
+        const cnt = Number(res.signals_count ?? 0);
+        return `AI Scan ${batch} complete: scored ${cnt} coins.`;
+      }
+    );
   }
 
   const columns: DataTableColumn<MarketSymbolItem>[] = [
@@ -123,13 +127,25 @@ export function ScannerPage() {
     },
     {
       key: "status",
-      header: "Skip / Action",
+      header: "Status",
       sortValue: (c) => c.action_taken,
-      render: (c) => (
-        <span className="pill idle" title={c.reason || c.action_taken}>
-          {shortSkipReason(c.action_taken, c.reason)}
-        </span>
-      ),
+      render: (c) => {
+        const shortTxt = shortSkipReason(c.action_taken, c.reason);
+        const fullTxt = c.reason || c.action_taken;
+        return (
+          <div onClick={(e) => e.stopPropagation()}>
+            <span className="pill idle" title={fullTxt}>
+              {shortTxt}
+            </span>
+            {fullTxt && fullTxt !== shortTxt && (
+              <details className="inline-details">
+                <summary>Details</summary>
+                <div className="muted wrap-anywhere">{fullTxt}</div>
+              </details>
+            )}
+          </div>
+        );
+      },
     },
   ];
 
@@ -138,10 +154,15 @@ export function ScannerPage() {
       <div className="panel-header">
         <div>
           <h2 className="panel-title">All-Coin Futures Scanner ({filtered.length})</h2>
-          <span className="muted">Hover any skip badge for full detail · click row to view chart</span>
+          <span className="muted">Click any row to open its chart · tap Details for full reason</span>
         </div>
-        <button type="button" className="btn-primary btn-sm" disabled={busy} onClick={() => void handleRunScan()}>
-          {busy ? "Scanning..." : "Run AI Scan Now"}
+        <button
+          type="button"
+          className="btn-primary btn-sm"
+          disabled={busy || scanJobRunning}
+          onClick={() => void handleRunScan()}
+        >
+          {busyAction === "scan_now" || scanJobRunning ? "Scanning..." : "Run AI Scan Now"}
         </button>
       </div>
 

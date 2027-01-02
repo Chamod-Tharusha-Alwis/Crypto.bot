@@ -12,7 +12,7 @@ import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { LivePositionsTable } from "../components/LivePositionsTable";
 import { PerformanceTab } from "../components/PerformanceTab";
 import { useAppData } from "../context/AppDataContext";
-import { fmtPct, fmtPrice, fmtUsd, fmtUtc } from "../utils/format";
+import { fmtPct, fmtPrice, fmtUsd, fmtUtc, fmtVersion } from "../utils/format";
 
 function isTradeUnproven(t: TradeItem): boolean {
   if (t.unproven) return true;
@@ -238,7 +238,7 @@ export function HistoryPage() {
               </span>
             )}
             <span className="lev-sub">
-              {t.strategy_version ? `v${t.strategy_version}` : ""}
+              {fmtVersion(t.strategy_version)}
               {t.timeframe ? ` · ${t.timeframe}` : ""}
               {t.confidence != null ? ` · ${(t.confidence * 100).toFixed(0)}%` : ""}
             </span>
@@ -326,7 +326,28 @@ export function HistoryPage() {
           </div>
         </div>
 
-        {reportError && <div className="error-bar" style={{ marginBottom: 10 }}>{reportError}</div>}
+        {reportError && (
+          <div className="banner danger" style={{ marginBottom: 10 }} role="alert">
+            <span>{reportError}</span>
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => {
+                setReportError(null);
+                void fetchProfitReport({
+                  range,
+                  direction: sideFilter,
+                  coin: coinFilter.trim() || undefined,
+                  bot: botFilter || undefined,
+                })
+                  .then((r) => setReport(r))
+                  .catch((e) => setReportError(e instanceof Error ? e.message : "Failed to load profit report"));
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         <div className="perf-kpi-grid tabular">
           <div className="perf-kpi-card">
@@ -378,7 +399,7 @@ export function HistoryPage() {
               Net PnL by Strategy (After Fees &amp; Funding)
             </h3>
             <div className="table-scroll">
-              <table className="tabular">
+              <table className="tabular responsive-cards">
                 <thead>
                   <tr>
                     <th>Strategy</th>
@@ -393,17 +414,17 @@ export function HistoryPage() {
                 <tbody>
                   {report.by_strategy.map((row) => (
                     <tr key={row.strategy_name}>
-                      <td><strong>{row.strategy_name}</strong></td>
-                      <td>
+                      <td data-label="Strategy"><strong>{row.strategy_name}</strong></td>
+                      <td data-label="Status">
                         <span className={`pill ${row.unproven ? "warn" : "ok"}`}>
                           {row.unproven ? "UNPROVEN" : "VALIDATED"}
                         </span>
                       </td>
-                      <td>{row.trades} ({row.wins}W / {row.losses}L)</td>
-                      <td>{fmtPct(row.win_rate, false, 1)}</td>
-                      <td>{fmtUsd(row.fees_usdt)} / {fmtUsd(row.funding_usdt)}</td>
-                      <td>{row.profit_factor.toFixed(2)}</td>
-                      <td className={row.net_pnl_usdt >= 0 ? "pos" : "neg"}>
+                      <td data-label="Trades">{row.trades} ({row.wins}W / {row.losses}L)</td>
+                      <td data-label="Win Rate">{fmtPct(row.win_rate, false, 1)}</td>
+                      <td data-label="Fees / Fund">{fmtUsd(row.fees_usdt)} / {fmtUsd(row.funding_usdt)}</td>
+                      <td data-label="Profit Factor">{row.profit_factor.toFixed(2)}</td>
+                      <td data-label="Net PnL" className={row.net_pnl_usdt >= 0 ? "pos" : "neg"}>
                         <strong>
                           {row.net_pnl_usdt >= 0 ? "▲ " : "▼ "}
                           {fmtUsd(row.net_pnl_usdt, true)}
@@ -433,10 +454,14 @@ export function HistoryPage() {
             }}
           >
             <div>
-              <strong>Binance Demo Income Reconciliation (tol ±${(incomeRecon.tolerance_usdt ?? 0.05).toFixed(2)}):</strong>{" "}
-              DB Net {fmtUsd(incomeRecon.db_net_pnl_usdt, true)} (fees {fmtUsd(incomeRecon.db_fees_usdt)},{" "}
+              <strong>Binance Demo Income Sync (tol ±${(incomeRecon.tolerance_usdt ?? 0.05).toFixed(2)}):</strong>{" "}
+              DB Closed {fmtUsd(incomeRecon.db_net_pnl_usdt, true)}
+              {(incomeRecon.db_open_costs_usdt ?? 0) > 0
+                ? ` · Open costs -${fmtUsd(incomeRecon.db_open_costs_usdt)}`
+                : ""}
+              {" · "}DB Cashflow {fmtUsd(incomeRecon.db_total_cashflow_usdt ?? incomeRecon.db_net_pnl_usdt, true)} (
               {incomeRecon.db_closed_count} closed
-              {(incomeRecon.db_pending_count ?? 0) > 0 ? `, ${incomeRecon.db_pending_count} pending` : ""}) vs Exchange Net{" "}
+              {(incomeRecon.db_pending_count ?? 0) > 0 ? `, ${incomeRecon.db_pending_count} pending` : ""}) vs Exchange{" "}
               {incomeRecon.exchange_income_available
                 ? `${fmtUsd(incomeRecon.exchange_net_pnl_usdt, true)} (fees ${fmtUsd(incomeRecon.exchange_fees_usdt)}, funding ${fmtUsd(incomeRecon.exchange_funding_usdt, true)})`
                 : "Unavailable"}

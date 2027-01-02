@@ -33,7 +33,18 @@ function fmtClock(date: Date, timeZone: string): string {
 }
 
 export function Layout({ children }: { children: ReactNode }) {
-  const { overview, account, error, notice, setError, setNotice, refreshAll, handleLogout } = useAppData();
+  const {
+    overview,
+    account,
+    activeJobs,
+    busy,
+    error,
+    notice,
+    setError,
+    setNotice,
+    refreshAll,
+    handleLogout,
+  } = useAppData();
   const { preference, resolved, cycleTheme } = useTheme();
   const [clock, setClock] = useState(() => new Date());
   const [moreOpen, setMoreOpen] = useState(false);
@@ -187,12 +198,45 @@ export function Layout({ children }: { children: ReactNode }) {
         )}
 
         <main className="page-body">
+          {activeJobs.length > 0 && (
+            <div className="job-progress-stack" role="status" aria-live="polite">
+              {activeJobs.map((job) => (
+                <div key={job.job_id} className="job-progress-card">
+                  <div className="job-progress-head">
+                    <strong>{job.label}</strong>
+                    <span className="tabular muted">
+                      {job.stage} ({job.progress_pct}%)
+                    </span>
+                  </div>
+                  <div className="gauge-track">
+                    <div
+                      className="gauge-fill"
+                      style={{ width: `${Math.max(8, Math.min(100, job.progress_pct))}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {error && (
             <div className="banner danger" role="alert">
-              <span className="wrap-anywhere">Error: {error}</span>
-              <button type="button" className="btn-ghost btn-sm" onClick={() => setError(null)}>
-                Dismiss
-              </button>
+              <span className="wrap-anywhere">{error}</span>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  disabled={busy}
+                  onClick={() => {
+                    setError(null);
+                    void refreshAll(false);
+                  }}
+                >
+                  Retry
+                </button>
+                <button type="button" className="btn-ghost btn-sm" onClick={() => setError(null)}>
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
           {notice && (

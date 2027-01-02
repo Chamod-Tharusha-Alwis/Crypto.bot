@@ -87,6 +87,9 @@ docker compose -f docker-compose.prod.yml up -d backend frontend caddy db-backup
 # 5. Verify container status & Alembic head
 docker compose -f docker-compose.prod.yml ps
 docker compose -f docker-compose.prod.yml exec backend alembic current
+
+# 6. Resolve duplicate Trade #1 & sync open-position entry fees/funding from Binance Demo
+docker compose -f docker-compose.prod.yml exec -T backend python -m app.runtime.repair_trades --apply
 ```
 
 Expected Alembic head: `0017_cap_5x_and_perf_indexes (head)`.
@@ -145,7 +148,7 @@ cd ~/aegisquant
 POSTGRES_USER=$(grep -E '^POSTGRES_USER=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
 POSTGRES_DB=$(grep -E '^POSTGRES_DB=' .env | head -n1 | cut -d= -f2- | tr -d "\"'\r")
 
-TARGET_COMMIT="d264b5b"   # Replace with known-good commit SHA
+TARGET_COMMIT="0e3b484"   # Previous known-good commit SHA before migration 0017
 TARGET_DUMP=$(ls -t ~/backups/aegisquant_*.dump | head -1)
 
 # 1. Verify target dump integrity BEFORE stopping anything

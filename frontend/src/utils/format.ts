@@ -37,6 +37,13 @@ export function fmtUtc(iso: string | null | undefined): string {
   return `${d.toISOString().replace("T", " ").slice(0, 19)} UTC`;
 }
 
+export function fmtVersion(ver: string | null | undefined): string {
+  if (!ver) return "";
+  const clean = ver.trim();
+  if (!clean) return "";
+  return clean.toLowerCase().startsWith("v") ? clean : `v${clean}`;
+}
+
 export function shortSkipReason(action: string, reason: string | null | undefined): string {
   const map: Record<string, string> = {
     paused_by_safety_filter: "Paused (Safety)",
@@ -44,6 +51,7 @@ export function shortSkipReason(action: string, reason: string | null | undefine
     no_trade_below_min_edge: "Below min edge",
     skipped_min_order_breaks_risk_limit: "Min order > risk",
     skipped_safe_leverage_below_min: "Safe lev < min",
+    skipped_invalid_stop_loss: "Invalid SL",
     skipped_by_trading_settings: "Filtered by settings",
     skipped_duplicate_open_position: "Already open",
     blocked_by_portfolio_risk: "Portfolio cap",
@@ -52,8 +60,16 @@ export function shortSkipReason(action: string, reason: string | null | undefine
     blocked_unapproved_model: "Model unapproved",
     executed_auto_demo: "Executed (demo)",
     execution_error: "Exchange error",
+    shortlisted: "Shortlisted",
+    excluded: "Excluded",
   };
   if (map[action]) return map[action];
-  if (reason) return reason.slice(0, 48);
+  if (reason) {
+    const clean = reason.trim();
+    if (clean.length <= 28) return clean;
+    const cut = clean.slice(0, 28);
+    const sp = cut.lastIndexOf(" ");
+    return `${(sp > 12 ? cut.slice(0, sp) : cut).trim()}…`;
+  }
   return action || "—";
 }

@@ -3,22 +3,37 @@ import {
   type ModelItem,
   type StrategyLabResponse,
   type StrategyMetaItem,
-  backfillHistoricalData,
   fetchStrategies,
   rollbackModel,
   runStrategyLabEval,
-  trainAllBotsNow,
-  trainAndValidateModelNow,
+  startBackfillJob,
+  startTrainAllJob,
+  startTrainNowJob,
 } from "../api";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
 import { useAppData } from "../context/AppDataContext";
 import { fmtPct } from "../utils/format";
 
 export function ModelsPage() {
-  const { overview, loading, busy, setBusy, setError, setNotice, refreshAll } = useAppData();
+  const {
+    overview,
+    loading,
+    busy,
+    busyAction,
+    activeJobs,
+    setBusyAction,
+    setError,
+    setNotice,
+    launchBackgroundJob,
+    refreshAll,
+  } = useAppData();
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [registeredStrategies, setRegisteredStrategies] = useState<StrategyMetaItem[]>([]);
   const [labReport, setLabReport] = useState<StrategyLabResponse | null>(null);
+
+  const backfillRunning = activeJobs.some((j) => j.kind === "backfill");
+  const trainAllRunning = activeJobs.some((j) => j.kind === "train_all");
+  const trainAiRunning = activeJobs.some((j) => j.kind === "train_all_market_ai");
 
   useEffect(() => {
     fetchStrategies()
@@ -30,8 +45,9 @@ export function ModelsPage() {
     (m) => statusFilter === "all" || m.status === statusFilter
   );
 
-  async function runTask(fn: () => Promise<string>) {
-    setBusy(true);
+  async function runTask(actionKey: string, fn: () => Promise<string>) {
+    if (busy) return;
+    setBusyAction(actionKey);
     setError(null);
     setNotice(null);
     try {
@@ -41,7 +57,7 @@ export function ModelsPage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Operation failed");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -138,10 +154,14 @@ export function ModelsPage() {
       header: "Summary",
       render: (m) => {
         const txt = String(m.baseline_comparison.honest_assessment || m.decision_reason || "—");
+        const trades = Number(m.metrics.oos_trades ?? m.metrics.trades_count ?? m.integrity_audit?.oos_trades ?? 0);
         return (
-          <span className="reason-cell" title={txt}>
-            {txt.length > 76 ? `${txt.slice(0, 76)}…` : txt}
-          </span>
+          <details className="inline-details">
+            <summary>{trades > 0 ? `${trades} OOS trades · Details` : "Details"}</summary>
+            <div className="muted wrap-anywhere" style={{ marginTop: 4 }}>
+              {txt}
+            </div>
+          </details>
         );
       },
     },
@@ -155,13 +175,13 @@ export function ModelsPage() {
             className="btn-ghost btn-sm"
             disabled={busy}
             onClick={() =>
-              void runTask(async () => {
+              void runTask(`rollback:${m.id}`, async () => {
                 await rollbackModel(m.symbol, m.market_type);
                 return `Rolled back ${m.symbol}/${m.market_type}`;
               })
             }
           >
-            Rollback
+            {busyAction === `rollback:${m.id}` ? "Rolling back..." : "Rollback"}
           </button>
         ) : (
           "—"
@@ -200,20 +220,20 @@ export function ModelsPage() {
               className="btn-primary btn-sm"
               disabled={busy}
               onClick={() =>
-                void runTask(async () => {
+                void runTask("strategy_lab", async () => {
                   const rep = await runStrategyLabEval("BTCUSDT", "30m", true);
                   setLabReport(rep);
                   return `Strategy Lab (${rep.data_source}, ${rep.variants_tried} variants): ${rep.display} -> ${rep.execution_mode}`;
                 })
               }
             >
-              Run Strategy Lab (Real History)
+              {busyAction === "strategy_lab" ? "Evaluating..." : "Run Strategy Lab"}
             </button>
           </div>
         </div>
 
-        <div className="table-wrap">
-          <table className="tabular">
+        <div className="table-scroll">
+          <table className="tabular responsive-cards">
             <thead>
               <tr>
                 <th>Strategy</th>
@@ -242,30 +262,30 @@ export function ModelsPage() {
                 auto_trade_eligible: false,
               }))).map((s) => (
                 <tr key={s.name}>
-                  <td>
+                  <td data-label="Strategy">
                     <strong>{s.name}</strong>
                     <span className="lev-sub">v{s.version}</span>
                   </td>
-                  <td>
+                  <td data-label="Category">
                     <span className="pill idle">{s.category}</span>
                   </td>
-                  <td className={s.wf_return_pct > 0 ? "pos" : s.wf_return_pct < 0 ? "neg" : ""}>
+                  <td data-label="WF Return" className={s.wf_return_pct > 0 ? "pos" : s.wf_return_pct < 0 ? "neg" : ""}>
                     {labReport ? fmtPct(s.wf_return_pct, true) : "—"}
                   </td>
-                  <td>
+                  <td data-label="Sharpe (Raw/Defl)">
                     {labReport
                       ? `${s.wf_raw_sharpe.toFixed(2)} / ${s.wf_deflated_sharpe.toFixed(2)}`
                       : "—"}
                   </td>
-                  <td>{labReport ? s.wf_trades : "—"}</td>
-                  <td>
+                  <td data-label="Trades">{labReport ? s.wf_trades : "—"}</td>
+                  <td data-label="Holdout">
                     {s.locked_holdout_evaluated
                       ? `${fmtPct(s.locked_holdout_return_pct ?? 0, true)} (${
                           s.locked_holdout_passed ? "PASS" : "FAIL"
                         })`
                       : "Untouched"}
                   </td>
-                  <td>
+                  <td data-label="Verdict">
                     <span
                       className={`pill ${s.auto_trade_eligible ? "ok" : s.oos_passed ? "info" : "idle"}`}
                       title={(s.oos_reasons ?? []).join(" | ")}
@@ -298,41 +318,50 @@ export function ModelsPage() {
             <button
               type="button"
               className="btn-ghost btn-sm"
-              disabled={busy}
+              disabled={busy || backfillRunning}
               onClick={() =>
-                void runTask(async () => {
-                  const r = await backfillHistoricalData(800, true, 30, "30m");
-                  return `Backfill complete: +${r.collection.btcusdt_futures_inserted} BTC 30m bars, +${r.collection.top30_candles_inserted} altcoin bars.`;
-                })
+                void launchBackgroundJob(
+                  "backfill",
+                  () => startBackfillJob(800, true, 30, "30m"),
+                  () => "Historical 30m data backfill completed."
+                )
               }
             >
-              Backfill Data
+              {busyAction === "backfill" || backfillRunning ? "Backfilling..." : "Backfill Data"}
             </button>
             <button
               type="button"
               className="btn-primary btn-sm"
-              disabled={busy}
+              disabled={busy || trainAiRunning}
               onClick={() =>
-                void runTask(async () => {
-                  const r = await trainAndValidateModelNow("ALL_MARKET_AI", "usdtm_futures", "30m");
-                  return `Trained ${r.version_tag}: status=${r.status}, approved=${r.approved_for_auto}.`;
-                })
+                void launchBackgroundJob(
+                  "train_all_market_ai",
+                  () => startTrainNowJob("ALL_MARKET_AI", "usdtm_futures", "30m"),
+                  (job) => {
+                    const r = (job.result || {}) as Record<string, unknown>;
+                    return `Trained ${String(r.version_tag || "ALL_MARKET_AI")}: status=${String(r.status || "done")}.`;
+                  }
+                )
               }
             >
-              Train ALL_MARKET_AI (30m)
+              {busyAction === "train_all_market_ai" || trainAiRunning ? "Training..." : "Train ALL_MARKET_AI"}
             </button>
             <button
               type="button"
               className="btn-ghost btn-sm"
-              disabled={busy}
+              disabled={busy || trainAllRunning}
               onClick={() =>
-                void runTask(async () => {
-                  const r = await trainAllBotsNow();
-                  return `Trained ${r.count} bots: ${r.results.map((x) => `${x.bot}=${x.status}`).join(", ")}`;
-                })
+                void launchBackgroundJob(
+                  "train_all",
+                  () => startTrainAllJob(),
+                  (job) => {
+                    const r = (job.result || {}) as Record<string, unknown>;
+                    return `Trained ${Number(r.count ?? 0)} bot(s).`;
+                  }
+                )
               }
             >
-              Train All Bots
+              {busyAction === "train_all" || trainAllRunning ? "Training All..." : "Train All Bots"}
             </button>
           </div>
         </div>

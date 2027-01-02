@@ -9,7 +9,7 @@ import {
   toggleProviderAutoTrade,
 } from "../api";
 import { DataTable, type DataTableColumn } from "../components/DataTable";
-import { fmtPct, fmtPrice, fmtUtc } from "../utils/format";
+import { fmtPct, fmtPrice, fmtUtc, shortSkipReason } from "../utils/format";
 
 export function SignalsPage() {
   const [rawText, setRawText] = useState("");
@@ -163,9 +163,12 @@ export function SignalsPage() {
           >
             {s.strategy_agreement.toUpperCase()}
           </span>
-          <span className="lev-sub" title={s.strategy_reason ?? ""}>
-            {(s.strategy_reason || "").slice(0, 48)}
-          </span>
+          {s.strategy_reason && (
+            <details className="inline-details">
+              <summary>{shortSkipReason("", s.strategy_reason)}</summary>
+              <div className="muted wrap-anywhere">{s.strategy_reason}</div>
+            </details>
+          )}
         </div>
       ),
     },
@@ -222,7 +225,14 @@ export function SignalsPage() {
 
   return (
     <>
-      {error && <div className="banner banner-error">{error}</div>}
+      {error && (
+        <div className="banner danger" role="alert">
+          <span>{error}</span>
+          <button type="button" className="btn-ghost btn-sm" onClick={() => void reload()}>
+            Retry
+          </button>
+        </div>
+      )}
       {notice && <div className="banner banner-ok">{notice}</div>}
 
       <section className="panel">

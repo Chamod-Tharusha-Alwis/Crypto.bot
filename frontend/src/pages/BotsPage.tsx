@@ -11,7 +11,7 @@ import {
 import { useAppData } from "../context/AppDataContext";
 
 export function BotsPage() {
-  const { overview, loading, busy, setBusy, setError, setNotice, refreshAll } = useAppData();
+  const { overview, loading, busy, busyAction, setBusyAction, setError, setNotice, refreshAll } = useAppData();
 
   const sortedBots = useMemo(() => {
     const list = [...(overview?.bots ?? [])];
@@ -33,10 +33,11 @@ export function BotsPage() {
     return map;
   }, [overview?.why_no_trades?.per_bot]);
 
-  const maxLev = overview?.futures_max_leverage ?? 20;
+  const maxLev = Math.min(5, overview?.futures_max_leverage ?? 5);
 
-  async function act(fn: () => Promise<unknown>, okMsg: string) {
-    setBusy(true);
+  async function act(actionKey: string, fn: () => Promise<unknown>, okMsg: string) {
+    if (busy) return;
+    setBusyAction(actionKey);
     setError(null);
     setNotice(null);
     try {
@@ -46,7 +47,7 @@ export function BotsPage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Bot command failed");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -77,14 +78,21 @@ export function BotsPage() {
                 </div>
               </div>
               <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                {bot.execution_mode === "experimental_demo_auto" && (
+                {bot.active_model_valid && bot.active_model_approved ? (
+                  <span
+                    className="pill ok"
+                    title="Validated walk-forward ML model is active for scoring on this bot"
+                  >
+                    AI MODEL ACTIVE
+                  </span>
+                ) : bot.execution_mode === "experimental_demo_auto" ? (
                   <span
                     className="pill warn"
-                    title="Experimental Demo Auto trades using rule-based MTF fallback without a valid ML model"
+                    title="No valid ML model — trades using rule-based MTF fallback"
                   >
-                    EXPERIMENTAL (RULE FALLBACK)
+                    RULE FALLBACK (UNPROVEN)
                   </span>
-                )}
+                ) : null}
                 <span
                   className={`pill ${
                     bot.kill_switch_triggered ? "danger" : bot.running ? "ok" : "idle"
@@ -125,9 +133,16 @@ export function BotsPage() {
                 </strong>
               </div>
               {reasons.length > 0 && (
-                <div className="muted" title={reasons.join(" | ")}>
-                  {reasons[0]}
-                </div>
+                <details className="expand-box" style={{ marginTop: 4 }}>
+                  <summary>{reasons[0]}</summary>
+                  {reasons.length > 1 && (
+                    <ul style={{ margin: "6px 0 0 18px", padding: 0, fontSize: 12 }} className="muted">
+                      {reasons.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  )}
+                </details>
               )}
               {bot.kill_switch_reason && (
                 <div className="neg">Kill reason: {bot.kill_switch_reason}</div>
@@ -151,17 +166,33 @@ export function BotsPage() {
                     ? `Cannot start: 0 candles stored for ${bot.symbol}`
                     : `Start ${bot.symbol}`
                 }
-                onClick={() => void act(() => startBot(bot.symbol, bot.market_type), `Started ${bot.symbol}`)}
+                onClick={() =>
+                  void act(
+                    `start:${bot.symbol}:${bot.market_type}`,
+                    () => startBot(bot.symbol, bot.market_type),
+                    `Started ${bot.symbol}`
+                  )
+                }
               >
-                {bot.candle_count != null && bot.candle_count <= 0 ? "No Data (0)" : "Start"}
+                {busyAction === `start:${bot.symbol}:${bot.market_type}`
+                  ? "Starting..."
+                  : bot.candle_count != null && bot.candle_count <= 0
+                  ? "No Data (0)"
+                  : "Start"}
               </button>
               <button
                 type="button"
                 className="btn-ghost btn-sm"
                 disabled={busy || !bot.running}
-                onClick={() => void act(() => stopBot(bot.symbol, bot.market_type), `Stopped ${bot.symbol}`)}
+                onClick={() =>
+                  void act(
+                    `stop:${bot.symbol}:${bot.market_type}`,
+                    () => stopBot(bot.symbol, bot.market_type),
+                    `Stopped ${bot.symbol}`
+                  )
+                }
               >
-                Stop
+                {busyAction === `stop:${bot.symbol}:${bot.market_type}` ? "Stopping..." : "Stop"}
               </button>
 
               <select
@@ -177,7 +208,7 @@ export function BotsPage() {
                   if (nextMode === "experimental_demo_auto") {
                     const ok = window.confirm(
                       `CONFIRM EXPERIMENTAL DEMO AUTO on ${bot.symbol} (${bot.market_type})?\n\n` +
-                        `• No valid ML model is active — this bot will place DEMO orders using rule-based MTF fallback.\n` +
+                        `• Allows DEMO orders using active model or rule-based MTF fallback.\n` +
                         `• Default is Signal-Only. Real mode stays OFF.\n\n` +
                         `Enable Experimental Demo Auto for ${bot.symbol}?`
                     );
@@ -185,6 +216,7 @@ export function BotsPage() {
                     confirmed = true;
                   }
                   void act(
+                    `mode:${bot.symbol}:${bot.market_type}`,
                     () => setBotExecutionMode(bot.symbol, bot.market_type, nextMode, confirmed),
                     `Updated mode for ${bot.symbol} to ${nextMode}`
                   );
@@ -206,11 +238,13 @@ export function BotsPage() {
                     const v = e.target.value;
                     if (v === "auto") {
                       void act(
-                        () => setBotLeverage(bot.symbol, bot.market_type, bot.leverage, "auto"),
-                        `Set Auto leverage on ${bot.symbol}`
+                        `lev:${bot.symbol}:${bot.market_type}`,
+                        () => setBotLeverage(bot.symbol, bot.market_type, Math.min(bot.leverage, maxLev), "auto"),
+                        `Set Auto leverage (1x–${maxLev}x) on ${bot.symbol}`
                       );
                     } else {
                       void act(
+                        `lev:${bot.symbol}:${bot.market_type}`,
                         () => setBotLeverage(bot.symbol, bot.market_type, Number(v), "manual"),
                         `Set ${v}x cap on ${bot.symbol}`
                       );
@@ -218,7 +252,7 @@ export function BotsPage() {
                   }}
                 >
                   <option value="auto">Auto (1x–{maxLev}x)</option>
-                  {[1, 2, 3, 5, 10, 15, 20].filter((n) => n <= maxLev).map((n) => (
+                  {[1, 2, 3, 4, 5].filter((n) => n <= maxLev).map((n) => (
                     <option key={n} value={String(n)}>
                       Cap {n}x
                     </option>
@@ -234,13 +268,14 @@ export function BotsPage() {
                   onClick={() => {
                     if (window.confirm(`Reset Kill Switch on ${bot.symbol}/${bot.market_type}?`)) {
                       void act(
+                        `rks:${bot.symbol}:${bot.market_type}`,
                         () => resetKillSwitch(bot.symbol, bot.market_type),
                         `Reset Kill Switch on ${bot.symbol}`
                       );
                     }
                   }}
                 >
-                  Reset Kill Switch
+                  {busyAction === `rks:${bot.symbol}:${bot.market_type}` ? "Resetting..." : "Reset Kill Switch"}
                 </button>
               ) : (
                 <button
@@ -250,13 +285,14 @@ export function BotsPage() {
                   onClick={() => {
                     if (window.confirm(`Trigger Kill Switch on ${bot.symbol}/${bot.market_type}?`)) {
                       void act(
+                        `ks:${bot.symbol}:${bot.market_type}`,
                         () => triggerKillSwitch(bot.symbol, bot.market_type, "manual_bot_kill"),
                         `Triggered Kill Switch on ${bot.symbol}`
                       );
                     }
                   }}
                 >
-                  Kill Switch
+                  {busyAction === `ks:${bot.symbol}:${bot.market_type}` ? "Triggering..." : "Kill Switch"}
                 </button>
               )}
             </div>

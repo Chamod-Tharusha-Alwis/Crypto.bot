@@ -1607,3 +1607,159 @@ details.expand-box summary {
 .bar-fill.ma { background: #f59e0b; }
 .bar-fill.neg-bar { background: #f43f5e; }
 .bar-val { text-align: right; font-weight: 600; }
+
+/* Background Job Progress Bar */
+.job-progress-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-progress-card {
+  background: var(--bg-card);
+  border: 1px solid var(--primary);
+  border-radius: 9px;
+  padding: 10px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.job-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+details.inline-details {
+  margin-top: 3px;
+}
+
+details.inline-details summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--primary);
+  font-weight: 600;
+  list-style: none;
+}
+
+details.inline-details summary::-webkit-details-marker {
+  display: none;
+}
+
+/* Mobile Touch Targets (>= 44px) & Responsive Stacked Cards (0 sideways scroll) */
+@media (max-width: 768px) {
+  button,
+  .btn-sm,
+  .seg-btn,
+  .safety-chip,
+  .health-chip,
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  .mobile-nav-item,
+  .mobile-more-link {
+    min-height: 44px;
+  }
+
+  button,
+  .btn-sm,
+  .seg-btn,
+  .safety-chip,
+  .health-chip {
+    min-width: 44px;
+    padding: 8px 12px;
+  }
+
+  .mobile-nav-item {
+    min-height: 48px;
+  }
+
+  .mobile-more-link {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  details.expand-box summary,
+  details.inline-details summary {
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+@media (max-width: 640px) {
+  .table-scroll:has(table.responsive-cards) {
+    overflow-x: visible;
+  }
+
+  table.responsive-cards,
+  table.responsive-cards tbody,
+  table.responsive-cards tr,
+  table.responsive-cards td {
+    display: block;
+    width: 100%;
+  }
+
+  table.responsive-cards thead {
+    display: none;
+  }
+
+  table.responsive-cards tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  table.responsive-cards tr {
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 11px;
+  }
+
+  table.responsive-cards tr.empty-row {
+    background: transparent;
+    border: none;
+    padding: 0;
+  }
+
+  table.responsive-cards td {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    text-align: right !important;
+    word-break: break-word;
+  }
+
+  table.responsive-cards td:last-child {
+    border-bottom: none;
+  }
+
+  table.responsive-cards td::before {
+    content: attr(data-label);
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    text-align: left;
+    flex-shrink: 0;
+    max-width: 42%;
+  }
+
+  table.responsive-cards td.dt-empty {
+    display: block;
+    text-align: center !important;
+  }
+
+  table.responsive-cards td.dt-empty::before {
+    content: none;
+  }
+}

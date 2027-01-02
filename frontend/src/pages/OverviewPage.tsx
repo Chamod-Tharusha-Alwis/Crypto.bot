@@ -13,8 +13,19 @@ import { LivePositionsTable } from "../components/LivePositionsTable";
 import { fmtPct, fmtUsd } from "../utils/format";
 
 export function OverviewPage() {
-  const { overview, account, livePositions, loading, busy, setBusy, setError, setNotice, refreshAll, setFocusedChart } =
-    useAppData();
+  const {
+    overview,
+    account,
+    livePositions,
+    loading,
+    busy,
+    busyAction,
+    setBusyAction,
+    setError,
+    setNotice,
+    refreshAll,
+    setFocusedChart,
+  } = useAppData();
   const navigate = useNavigate();
   const [profitRange, setProfitRange] = useState<"7d" | "30d" | "90d" | "all">("30d");
   const [profitWindow, setProfitWindow] = useState<BotPerformanceResponse | null>(null);
@@ -65,8 +76,9 @@ export function OverviewPage() {
     (t) => t.status === "closed" && (t.accounting_status === "pending" || t.exit_price == null || t.pnl == null)
   ).length;
 
-  async function runBotAction(fn: () => Promise<unknown>, msg: string) {
-    setBusy(true);
+  async function runBotAction(actionKey: string, fn: () => Promise<unknown>, msg: string) {
+    if (busy) return;
+    setBusyAction(actionKey);
     setError(null);
     setNotice(null);
     try {
@@ -76,7 +88,7 @@ export function OverviewPage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Action failed");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
@@ -239,9 +251,15 @@ export function OverviewPage() {
               </span>
             </div>
             <div className="bot-controls-row">
-              {primaryBot.execution_mode === "experimental_demo_auto" && (
-                <span className="pill warn">EXPERIMENTAL (RULE FALLBACK)</span>
-              )}
+              {primaryBot.active_model_valid && primaryBot.active_model_approved ? (
+                <span className="pill ok" title="Validated walk-forward ML model is active for scoring">
+                  AI MODEL ACTIVE
+                </span>
+              ) : primaryBot.execution_mode === "experimental_demo_auto" ? (
+                <span className="pill warn" title="No valid ML model — running rule-based MTF fallback">
+                  RULE FALLBACK (UNPROVEN)
+                </span>
+              ) : null}
               <span
                 className={`pill ${
                   primaryBot.kill_switch_triggered ? "danger" : primaryBot.running ? "ok" : "idle"
@@ -259,12 +277,13 @@ export function OverviewPage() {
                 disabled={busy || primaryBot.running || primaryBot.kill_switch_triggered}
                 onClick={() =>
                   void runBotAction(
+                    "overview_start",
                     () => startBot(primaryBot.symbol, primaryBot.market_type),
                     `Started ${primaryBot.symbol}`
                   )
                 }
               >
-                Start
+                {busyAction === "overview_start" ? "Starting..." : "Start"}
               </button>
               <button
                 type="button"
@@ -272,12 +291,13 @@ export function OverviewPage() {
                 disabled={busy || !primaryBot.running}
                 onClick={() =>
                   void runBotAction(
+                    "overview_stop",
                     () => stopBot(primaryBot.symbol, primaryBot.market_type),
                     `Stopped ${primaryBot.symbol}`
                   )
                 }
               >
-                Stop
+                {busyAction === "overview_stop" ? "Stopping..." : "Stop"}
               </button>
               {primaryBot.kill_switch_triggered ? (
                 <button
@@ -287,13 +307,14 @@ export function OverviewPage() {
                   onClick={() => {
                     if (window.confirm(`Reset Kill Switch on ${primaryBot.symbol}? Bot remains STOPPED.`)) {
                       void runBotAction(
+                        "overview_reset_ks",
                         () => resetKillSwitch(primaryBot.symbol, primaryBot.market_type),
                         `Kill Switch reset on ${primaryBot.symbol}`
                       );
                     }
                   }}
                 >
-                  Reset Kill Switch
+                  {busyAction === "overview_reset_ks" ? "Resetting..." : "Reset Kill Switch"}
                 </button>
               ) : (
                 <button
@@ -303,13 +324,14 @@ export function OverviewPage() {
                   onClick={() => {
                     if (window.confirm(`Trigger Kill Switch on ${primaryBot.symbol}? This stops all new entries.`)) {
                       void runBotAction(
+                        "overview_ks",
                         () => triggerKillSwitch(primaryBot.symbol, primaryBot.market_type, "manual_overview_kill"),
                         `Kill Switch triggered on ${primaryBot.symbol}`
                       );
                     }
                   }}
                 >
-                  Kill Switch
+                  {busyAction === "overview_ks" ? "Triggering..." : "Kill Switch"}
                 </button>
               )}
             </div>
