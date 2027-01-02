@@ -367,15 +367,15 @@ def test_a4_enjusdt_min_notional_check_and_4120_algo_and_slippage_reanchor(migra
 # B — Aggressive Demo sizing profile (OFF by default, limits beat tier ranges)
 # ---------------------------------------------------------------------------
 def test_b_aggressive_demo_profile_defaults_confirmation_tiers_and_limits_win(migrated_db) -> None:
-    # 1. Tier classifications
-    assert classify_coin_leverage_tier("BTCUSDT")[:3] == ("btc_eth", 30, 75)
-    assert classify_coin_leverage_tier("ETHUSDT")[:3] == ("btc_eth", 30, 75)
-    assert classify_coin_leverage_tier("SOLUSDT")[:3] == ("large_cap", 20, 50)
-    assert classify_coin_leverage_tier("DOGEUSDT")[:3] == ("mid_cap_meme", 20, 30)
-    assert classify_coin_leverage_tier("TURBOUSDT")[:3] == ("mid_cap_meme", 20, 30)
-    assert classify_coin_leverage_tier("NEWSMALLUSDT")[:3] == ("small_new", 1, 15)
+    # 1. Tier classifications (capped at 5x globally for Standard AND Aggressive Demo)
+    assert classify_coin_leverage_tier("BTCUSDT")[:3] == ("btc_eth", 2, 5)
+    assert classify_coin_leverage_tier("ETHUSDT")[:3] == ("btc_eth", 2, 5)
+    assert classify_coin_leverage_tier("SOLUSDT")[:3] == ("large_cap", 2, 5)
+    assert classify_coin_leverage_tier("DOGEUSDT")[:3] == ("mid_cap_meme", 1, 4)
+    assert classify_coin_leverage_tier("TURBOUSDT")[:3] == ("mid_cap_meme", 1, 4)
+    assert classify_coin_leverage_tier("NEWSMALLUSDT")[:3] == ("small_new", 1, 3)
 
-    # 2. Tight SL on BTCUSDT ($100 wallet -> $15 margin, 0.5% SL): can use BTC/ETH tier up to exchange limit
+    # 2. Tight SL on BTCUSDT ($100 wallet -> $15 margin, 0.5% SL): capped at 5x global max
     btc_tight = compute_aggressive_demo_sizing(
         symbol="BTCUSDT",
         side="long",
@@ -385,36 +385,36 @@ def test_b_aggressive_demo_profile_defaults_confirmation_tiers_and_limits_win(mi
         coin_exchange_max_leverage=75,
         mmr=0.004,
     )
-    assert 30 <= btc_tight.selected_leverage <= 75
+    assert 2 <= btc_tight.selected_leverage <= 5
     assert btc_tight.actual_margin_usdt <= 15.0001
     assert btc_tight.estimated_loss_at_sl_usdt <= 5.0001
-    assert_stop_before_liquidation("long", 100_000.0, 99_500.0, btc_tight.selected_leverage, max_leverage_limit=75)
+    assert_stop_before_liquidation("long", 100_000.0, 99_500.0, btc_tight.selected_leverage, max_leverage_limit=5)
 
-    # 3. Wide SL (3% SL on BTCUSDT): 5% loss & pre-liq limits BEAT tier minimum (30x) -> lowers leverage below 30x!
+    # 3. Wide SL (25% SL on BTCUSDT): 5% loss & pre-liq limits BEAT tier minimum (2x) -> lowers leverage below 2x!
     btc_wide = compute_aggressive_demo_sizing(
         symbol="BTCUSDT",
         side="long",
         entry_price=100_000.0,
-        stop_loss=97_000.0,  # 3.0% SL
+        stop_loss=75_000.0,  # 25.0% SL -> safe cap 1x < tier min 2x
         wallet_usdt=100.0,
         coin_exchange_max_leverage=75,
         mmr=0.004,
     )
     assert btc_wide.leverage_lowered_below_tier_min is True
-    assert btc_wide.selected_leverage < 30
+    assert btc_wide.selected_leverage < 2
     assert btc_wide.estimated_loss_at_sl_usdt <= 5.0001
-    assert_stop_before_liquidation("long", 100_000.0, 97_000.0, btc_wide.selected_leverage, max_leverage_limit=75)
+    assert_stop_before_liquidation("long", 100_000.0, 75_000.0, btc_wide.selected_leverage, max_leverage_limit=5)
 
-    # 4. Exchange limit ALWAYS caps leverage (even if BTC tier allows 75x, exchange max 20x caps at 20x!)
+    # 4. Exchange limit ALWAYS caps leverage (even if BTC tier allows 5x, exchange max 3x caps at 3x!)
     btc_exch_cap = compute_aggressive_demo_sizing(
         symbol="BTCUSDT",
         side="long",
         entry_price=100_000.0,
         stop_loss=99_600.0,
         wallet_usdt=100.0,
-        coin_exchange_max_leverage=20,
+        coin_exchange_max_leverage=3,
     )
-    assert btc_exch_cap.selected_leverage <= 20
+    assert btc_exch_cap.selected_leverage <= 3
 
     # 5. Extreme wide SL (40% SL): even at 1x, 15% margin ($15) would lose $6 > $5 -> lowers MARGIN below $15!
     extreme = compute_aggressive_demo_sizing(

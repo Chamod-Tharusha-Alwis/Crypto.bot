@@ -167,8 +167,8 @@ class TrainNowRequest(BaseModel):
 class TradingSettingsUpdateRequest(BaseModel):
     preset_name: str = Field(default="custom")
     simulated_capital_usdt: float = Field(default=100.0, ge=10.0, le=1_000_000.0)
-    min_leverage: int = Field(ge=1, le=20)
-    max_leverage: int = Field(ge=1, le=20)
+    min_leverage: int = Field(ge=1, le=5)
+    max_leverage: int = Field(ge=1, le=5)
     risk_per_trade_pct: float = Field(gt=0.0, le=0.01)
     daily_loss_limit_pct: float = Field(gt=0.0, le=0.03)
     max_total_open_risk_pct: float = Field(gt=0.0, le=0.03)

@@ -395,8 +395,8 @@ def test_item4_trading_settings_warns_when_min_leverage_above_safety_cap() -> No
         for k, v in TRADING_PRESETS["conservative"].items()
         if k not in ("label", "description")
     }
-    # Case A: min_leverage=8x during high volatility (ATR=5% -> safety cap 2x)
-    high_min = {**base_cfg, "min_leverage": 8, "max_leverage": 15}
+    # Case A: min_leverage=4x during high volatility (ATR=5% -> safety cap 2x)
+    high_min = {**base_cfg, "min_leverage": 4, "max_leverage": 5}
     prev = preview_trade_with_settings(
         settings_payload=high_min,
         symbol="SOLUSDT",
@@ -412,7 +412,7 @@ def test_item4_trading_settings_warns_when_min_leverage_above_safety_cap() -> No
     assert prev["would_skip"] is True
     assert prev["min_leverage_exceeds_safety_cap"] is True
     assert len(prev["warnings"]) >= 1
-    assert any("8x" in w and "2x" in w for w in prev["warnings"])
+    assert any("4x" in w and "2x" in w for w in prev["warnings"])
 
     # Case B: min_leverage=2x during REDUCE (safety cap 1x)
     med_min = {**base_cfg, "min_leverage": 2, "max_leverage": 5}
@@ -445,7 +445,7 @@ def test_item5_safety_pause_never_allows_leverage_or_entries(migrated_db) -> Non
         mmr=0.004,
         notional_usdt=1_000.0,
         min_leverage=1,
-        max_leverage=20,
+        max_leverage=5,
     )
     assert lev.selected_leverage == 0
     assert lev.safe_leverage == 0
@@ -453,7 +453,7 @@ def test_item5_safety_pause_never_allows_leverage_or_entries(migrated_db) -> Non
     assert lev.isolated_margin_required == 0.0
     assert lev.skipped_below_min_leverage is True
     assert "safety PAUSE -> 0x" in lev.leverage_reason
-    assert "safety PAUSE -> 20x" not in lev.leverage_reason
+    assert "safety PAUSE -> 5x" not in lev.leverage_reason
 
     # 2. Preview under PAUSE returns 0x and skips without ZeroDivisionError
     base_cfg = {
@@ -462,7 +462,7 @@ def test_item5_safety_pause_never_allows_leverage_or_entries(migrated_db) -> Non
         if k not in ("label", "description")
     }
     prev_pause = preview_trade_with_settings(
-        settings_payload={**base_cfg, "min_leverage": 1, "max_leverage": 20},
+        settings_payload={**base_cfg, "min_leverage": 1, "max_leverage": 5},
         symbol="BTCUSDT",
         side="long",
         entry_price=65_000.0,

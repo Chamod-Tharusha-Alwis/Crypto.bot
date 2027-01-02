@@ -133,9 +133,9 @@ def test_alembic_0007_upgrade_downgrade_and_5x_db_constraint(migrated_db) -> Non
 
 
 def test_dynamic_leverage_math_brackets_reduce_and_constant_1pct_risk(migrated_db) -> None:
-    assert FUTURES_MAX_LEVERAGE == 20
+    assert FUTURES_MAX_LEVERAGE == 5
     with pytest.raises(SafetyViolationError):
-        assert_market_config(MARKET_TYPE_FUTURES, 21, "isolated", "one_way")
+        assert_market_config(MARKET_TYPE_FUTURES, 6, "isolated", "one_way")
 
     # 1. Calm liquid coin with tight 2% SL, 20x bracket & user max_leverage=5 -> selects 5x
     r_calm = select_dynamic_leverage(

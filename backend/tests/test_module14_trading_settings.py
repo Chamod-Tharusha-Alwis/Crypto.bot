@@ -66,12 +66,12 @@ def test_alembic_0008_upgrade_downgrade_and_db_check_constraints(migrated_db) ->
 
     try:
         with Session(engine) as session:
-            # Valid 20x BotState & conservative TradingSettings allowed
+            # Valid 5x BotState & conservative TradingSettings allowed (capped at 5x in migration 0017)
             session.add(
                 BotState(
-                    symbol="LEV20_OK",
+                    symbol="LEV5_OK",
                     market_type=MARKET_TYPE_FUTURES,
-                    leverage=20,
+                    leverage=5,
                     leverage_mode="auto",
                     margin_mode="isolated",
                     position_mode="one_way",
@@ -82,7 +82,7 @@ def test_alembic_0008_upgrade_downgrade_and_db_check_constraints(migrated_db) ->
                     id=1,
                     preset_name="conservative",
                     min_leverage=1,
-                    max_leverage=20,
+                    max_leverage=5,
                     risk_per_trade_pct=0.01,
                     daily_loss_limit_pct=0.03,
                     max_total_open_risk_pct=0.03,
@@ -102,8 +102,8 @@ def test_alembic_0008_upgrade_downgrade_and_db_check_constraints(migrated_db) ->
 
             # DB CHECK constraints MUST block every unsafe TradingSettings override!
             bad_updates = [
-                "UPDATE trading_settings SET max_leverage = 21 WHERE id = 1",
-                "UPDATE trading_settings SET min_leverage = 8, max_leverage = 4 WHERE id = 1",
+                "UPDATE trading_settings SET max_leverage = 6 WHERE id = 1",
+                "UPDATE trading_settings SET min_leverage = 5, max_leverage = 4 WHERE id = 1",
                 "UPDATE trading_settings SET risk_per_trade_pct = 0.015 WHERE id = 1",
                 "UPDATE trading_settings SET daily_loss_limit_pct = 0.04 WHERE id = 1",
                 "UPDATE trading_settings SET max_total_open_risk_pct = 0.035 WHERE id = 1",
@@ -118,12 +118,12 @@ def test_alembic_0008_upgrade_downgrade_and_db_check_constraints(migrated_db) ->
                     session.commit()
                 session.rollback()
 
-            # 21x leverage on bot_state MUST fail PostgreSQL CHECK!
+            # 6x leverage on bot_state MUST fail PostgreSQL CHECK!
             session.add(
                 BotState(
-                    symbol="BAD_21X",
+                    symbol="BAD_6X",
                     market_type=MARKET_TYPE_FUTURES,
-                    leverage=21,
+                    leverage=6,
                     leverage_mode="manual",
                     margin_mode="isolated",
                     position_mode="one_way",
@@ -155,10 +155,10 @@ def test_alembic_0008_upgrade_downgrade_and_db_check_constraints(migrated_db) ->
 
 
 def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrated_db) -> None:
-    assert FUTURES_MAX_LEVERAGE == 20
+    assert FUTURES_MAX_LEVERAGE == 5
 
-    # 1. User requests min=8x, max=15x on volatile coin (ATR 4.5% -> vol cap 2x):
-    #    SAFE LEVERAGE (2x) < MIN (8x) -> MUST SKIP, NEVER RAISE TO 8x!
+    # 1. User requests min=4x, max=5x on volatile coin (ATR 4.5% -> vol cap 2x):
+    #    SAFE LEVERAGE (2x) < MIN (4x) -> MUST SKIP, NEVER RAISE TO 4x!
     r_vol = select_dynamic_leverage(
         symbol="VOLUSDT",
         stop_loss_distance_pct=0.02,
@@ -166,15 +166,15 @@ def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrat
         safety_filter_decision="TRADE",
         coin_exchange_max_leverage=20,
         mmr=0.004,
-        min_leverage=8,
-        max_leverage=15,
+        min_leverage=4,
+        max_leverage=5,
     )
     assert r_vol.safe_leverage == 2
-    assert r_vol.selected_leverage == 2  # NEVER raised to 8x!
+    assert r_vol.selected_leverage == 2  # NEVER raised to 4x!
     assert r_vol.skipped_below_min_leverage is True
     assert r_vol.skip_reason and "below user minimum" in r_vol.skip_reason
 
-    # 2. Wide stop distance (12% SL -> SL ceiling 3x) with user min=5x -> SKIP, never raise!
+    # 2. Wide stop distance (12% SL -> SL ceiling 3x) with user min=4x -> SKIP, never raise!
     r_sl = select_dynamic_leverage(
         symbol="WIDESLUSDT",
         stop_loss_distance_pct=0.12,
@@ -182,8 +182,8 @@ def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrat
         safety_filter_decision="TRADE",
         coin_exchange_max_leverage=50,
         mmr=0.004,
-        min_leverage=5,
-        max_leverage=15,
+        min_leverage=4,
+        max_leverage=5,
     )
     assert r_sl.safe_leverage == 3
     assert r_sl.selected_leverage == 3
@@ -198,12 +198,12 @@ def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrat
         coin_exchange_max_leverage=50,
         mmr=0.004,
         min_leverage=2,
-        max_leverage=10,
+        max_leverage=5,
     )
     assert r_red.safe_leverage == 1
     assert r_red.skipped_below_min_leverage is True
 
-    # 4. Ultra-calm liquid coin (ATR 0.5%, 1.0% SL, 20x bracket) within [5x, 15x] -> ALLOWED at 15x!
+    # 4. Ultra-calm liquid coin (ATR 0.5%, 1.0% SL, 20x bracket) within [3x, 5x] -> ALLOWED at 5x!
     r_ok = select_dynamic_leverage(
         symbol="BTCUSDT",
         stop_loss_distance_pct=0.01,
@@ -211,14 +211,14 @@ def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrat
         safety_filter_decision="TRADE",
         coin_exchange_max_leverage=20,
         mmr=0.004,
-        min_leverage=5,
-        max_leverage=15,
+        min_leverage=3,
+        max_leverage=5,
     )
-    assert r_ok.safe_leverage == 15
-    assert r_ok.selected_leverage == 15
+    assert r_ok.safe_leverage == 5
+    assert r_ok.selected_leverage == 5
     assert r_ok.skipped_below_min_leverage is False
 
-    # 5. Leverage MUST NOT increase dollar risk: preview at 2x vs 10x vs 15x risks exact same $100!
+    # 5. Leverage MUST NOT increase dollar risk: preview at 2x vs 5x risks exact same $100!
     base_cfg = {**TRADING_PRESETS["aggressive"], "min_leverage": 1, "sl_atr_multiplier": 1.0}
     p2 = preview_trade_with_settings(
         {**base_cfg, "max_leverage": 2},
@@ -230,8 +230,8 @@ def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrat
         coin_exchange_max_leverage=20,
         mmr=0.004,
     )
-    p10 = preview_trade_with_settings(
-        {**base_cfg, "max_leverage": 10},
+    p5 = preview_trade_with_settings(
+        {**base_cfg, "max_leverage": 5},
         symbol="BTCUSDT",
         side="long",
         entry_price=60_000.0,
@@ -241,11 +241,11 @@ def test_safety_limits_always_win_skip_below_min_and_constant_dollar_risk(migrat
         mmr=0.004,
     )
     assert p2["selected_leverage"] == 2
-    assert p10["selected_leverage"] == 10
+    assert p5["selected_leverage"] == 5
     assert p2["max_loss_usdt"] == pytest.approx(100.0, rel=1e-3)
-    assert p10["max_loss_usdt"] == pytest.approx(100.0, rel=1e-3)
-    assert p10["isolated_margin_required_usdt"] < p2["isolated_margin_required_usdt"]
-    assert p10["liquidation_price"] < p10["stop_loss_price"] < p10["entry_price"]
+    assert p5["max_loss_usdt"] == pytest.approx(100.0, rel=1e-3)
+    assert p5["isolated_margin_required_usdt"] < p2["isolated_margin_required_usdt"]
+    assert p5["liquidation_price"] < p5["stop_loss_price"] < p5["entry_price"]
 
 
 def test_trading_settings_api_presets_preview_history_and_new_trades_only(
@@ -296,8 +296,8 @@ def test_trading_settings_api_presets_preview_history_and_new_trades_only(
                 {"daily_loss_limit_pct": 0.04},
                 {"max_total_open_risk_pct": 0.05},
                 {"max_open_trades": 11},
-                {"max_leverage": 21},
-                {"min_leverage": 8, "max_leverage": 4},
+                {"max_leverage": 6},
+                {"min_leverage": 5, "max_leverage": 4},
                 {"coin_whitelist": ["BTCUSDT"], "coin_blacklist": ["BTCUSDT"]},
             ):
                 bad_payload = {**TRADING_PRESETS["balanced"], **bad_patch}
@@ -329,8 +329,8 @@ def test_trading_settings_api_presets_preview_history_and_new_trades_only(
             new_payload = {
                 **TRADING_PRESETS["aggressive"],
                 "preset_name": "custom",
-                "min_leverage": 6,
-                "max_leverage": 12,
+                "min_leverage": 4,
+                "max_leverage": 5,
                 "allowed_direction": "short_only",
                 "coin_blacklist": ["SOLUSDT"],
                 "note": "Tighten direction and blacklist SOL for test",
@@ -338,7 +338,7 @@ def test_trading_settings_api_presets_preview_history_and_new_trades_only(
             r_put = client.put("/api/settings/trading", json=new_payload, headers=headers)
             assert r_put.status_code == 200
             saved = r_put.json()["settings"]
-            assert saved["min_leverage"] == 6 and saved["max_leverage"] == 12
+            assert saved["min_leverage"] == 4 and saved["max_leverage"] == 5
             assert saved["allowed_direction"] == "short_only"
             assert saved["coin_blacklist"] == ["SOLUSDT"]
 
@@ -368,7 +368,7 @@ def test_trading_settings_api_presets_preview_history_and_new_trades_only(
                     "symbol": "ETHUSDT",
                     "side": "short",
                     "entry_price": 3_000.0,
-                    "atr_pct": 0.045,  # high volatility -> safe lev 2x < min 6x -> SKIP!
+                    "atr_pct": 0.045,  # high volatility -> safe lev 2x < min 4x -> SKIP!
                     "account_equity": 10_000.0,
                     "safety_filter_decision": "TRADE",
                 },
@@ -377,7 +377,7 @@ def test_trading_settings_api_presets_preview_history_and_new_trades_only(
             assert r_prev_skip.status_code == 200
             pv = r_prev_skip.json()
             assert pv["would_skip"] is True
-            assert pv["safe_leverage"] < 6
+            assert pv["safe_leverage"] < 4
             assert pv["selected_leverage"] == pv["safe_leverage"]
 
             r_prev_bl = client.post(

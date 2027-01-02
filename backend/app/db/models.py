@@ -119,6 +119,9 @@ class Trade(Base):
     __tablename__ = "trades"
     __table_args__ = (
         Index("ix_trades_symbol_market_opened", "symbol", "market_type", "opened_at"),
+        Index("ix_trades_env_status_closed", "account_env", "status", "closed_at"),
+        Index("ix_trades_env_status_opened", "account_env", "status", "opened_at"),
+        Index("ix_trades_owner_user_id", "owner_user_id"),
         CheckConstraint(
             "market_type IN ('usdtm_futures', 'spot', 'mt5_demo')",
             name="ck_trades_market_type",
@@ -232,7 +235,7 @@ class BotState(Base):
             name="ck_bot_state_market_type",
         ),
         CheckConstraint("position_mode = 'one_way'", name="ck_bot_state_position_mode"),
-        CheckConstraint("leverage >= 1 AND leverage <= 20", name="ck_bot_state_leverage_bounds"),
+        CheckConstraint("leverage >= 1 AND leverage <= 5", name="ck_bot_state_leverage_bounds"),
         CheckConstraint(
             "execution_mode IN ('signal_only', 'experimental_demo_auto', 'auto_demo')",
             name="ck_bot_state_execution_mode",
@@ -247,7 +250,7 @@ class BotState(Base):
             name="ck_bot_state_leverage_mode",
         ),
         CheckConstraint(
-            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 20) "
+            "(market_type IN ('usdtm_futures', 'mt5_demo') AND margin_mode = 'isolated' AND leverage BETWEEN 1 AND 5) "
             "OR (market_type = 'spot' AND margin_mode = 'cash' AND leverage = 1)",
             name="ck_bot_state_market_rules",
         ),
@@ -338,6 +341,7 @@ class AuditLog(Base):
     """Security & account action audit trail."""
 
     __tablename__ = "audit_logs"
+    __table_args__ = (Index("ix_audit_logs_user_created", "user_id", "created_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int | None] = mapped_column(
@@ -369,7 +373,10 @@ class SystemLog(Base):
 
 class Alert(Base):
     __tablename__ = "alerts"
-    __table_args__ = (Index("ix_alerts_created_at", "created_at"),)
+    __table_args__ = (
+        Index("ix_alerts_created_at", "created_at"),
+        Index("ix_alerts_category_created", "category", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     severity: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -410,6 +417,7 @@ class ScannerSignal(Base):
     __tablename__ = "scanner_signals"
     __table_args__ = (
         Index("ix_scanner_signals_created", "created_at"),
+        Index("ix_scanner_signals_symbol_created", "symbol", "created_at"),
         CheckConstraint("account_env IN ('demo', 'real')", name="ck_scanner_signals_account_env"),
     )
 
@@ -495,7 +503,7 @@ class TradingSettings(Base):
     __table_args__ = (
         CheckConstraint("id = 1", name="ck_trading_settings_singleton"),
         CheckConstraint(
-            "min_leverage >= 1 AND min_leverage <= 20 AND max_leverage >= 1 AND max_leverage <= 20 "
+            "min_leverage >= 1 AND min_leverage <= 5 AND max_leverage >= 1 AND max_leverage <= 5 "
             "AND min_leverage <= max_leverage",
             name="ck_trading_settings_leverage_range",
         ),

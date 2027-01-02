@@ -39,7 +39,7 @@ from app.safety import (
 def test_real_money_constant_is_false() -> None:
     assert REAL_MONEY_ENABLED is False
     assert FUTURES_DEFAULT_LEVERAGE == 2
-    assert FUTURES_MAX_LEVERAGE == 20
+    assert FUTURES_MAX_LEVERAGE == 5
 
 
 @pytest.mark.parametrize("bad_mode", ["live", "mainnet", "production", "real", "", None])
@@ -58,7 +58,7 @@ def test_settings_defaults_and_rejects_unsafe_overrides() -> None:
     with pytest.raises(SafetyViolationError):
         Settings(TRADING_MODE="live")
     with pytest.raises(SafetyViolationError):
-        Settings(BINANCE_FUTURES_LEVERAGE=21)
+        Settings(BINANCE_FUTURES_LEVERAGE=6)
     with pytest.raises(SafetyViolationError):
         Settings(BINANCE_FUTURES_MARGIN_MODE="cross")
     with pytest.raises(SafetyViolationError):
@@ -102,15 +102,15 @@ def test_mt5_account_mode_guard() -> None:
 
 
 def test_market_config_and_entry_side_locks() -> None:
-    # Valid futures (1x..20x, isolated, one_way, long & short)
-    for lev in (1, 2, 5, 10, 20):
+    # Valid futures (1x..5x, isolated, one_way, long & short)
+    for lev in (1, 2, 3, 5):
         assert_market_config(MARKET_TYPE_FUTURES, lev, "isolated", "one_way")
     assert_entry_side_allowed(MARKET_TYPE_FUTURES, "long")
     assert_entry_side_allowed(MARKET_TYPE_FUTURES, "short")
 
     # Invalid futures configs
     with pytest.raises(SafetyViolationError):
-        assert_market_config(MARKET_TYPE_FUTURES, 21, "isolated", "one_way")
+        assert_market_config(MARKET_TYPE_FUTURES, 6, "isolated", "one_way")
     with pytest.raises(SafetyViolationError):
         assert_market_config(MARKET_TYPE_FUTURES, 0, "isolated", "one_way")
     with pytest.raises(SafetyViolationError):
@@ -285,12 +285,12 @@ def test_alembic_migrations_and_db_safety_constraints(tmp_path: Path) -> None:
         )
         session.commit()
 
-        # 4. DB check constraints reject >20x leverage, cross margin, hedge mode, and leveraged spot.
+        # 4. DB check constraints reject >5x leverage, cross margin, hedge mode, and leveraged spot.
         bad_states = [
             BotState(
-                symbol="BAD_LEV21",
+                symbol="BAD_LEV6",
                 market_type="usdtm_futures",
-                leverage=21,
+                leverage=6,
                 margin_mode="isolated",
                 position_mode="one_way",
             ),
@@ -374,7 +374,7 @@ def test_health_endpoint_reports_updated_demo_futures_defaults() -> None:
     assert body["default_timeframe"] == "1h"
     assert body["default_market_type"] == "usdtm_futures"
     assert body["futures_default_leverage"] == 2
-    assert body["futures_max_leverage"] == 20
+    assert body["futures_max_leverage"] == 5
     assert body["margin_mode"] == "isolated"
     assert body["position_mode"] == "one_way"
     assert body["risk_per_trade_pct"] == 0.01

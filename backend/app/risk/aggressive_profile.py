@@ -112,10 +112,10 @@ ESTABLISHED_MID_CAP_AND_MEME_SYMBOLS: frozenset[str] = frozenset(
 )
 
 COIN_TIER_RANGES: dict[str, tuple[int, int, str]] = {
-    "btc_eth": (30, 75, "BTC/ETH (30x–75x)"),
-    "large_cap": (20, 50, "Large Cap (20x–50x)"),
-    "mid_cap_meme": (20, 30, "Established Mid-Cap / Meme (20x–30x)"),
-    "small_new": (1, 15, "Small / New Coin (up to 15x)"),
+    "btc_eth": (2, 5, "BTC/ETH (2x–5x)"),
+    "large_cap": (2, 5, "Large Cap (2x–5x)"),
+    "mid_cap_meme": (1, 4, "Established Mid-Cap / Meme (1x–4x)"),
+    "small_new": (1, 3, "Small / New Coin (1x–3x)"),
 }
 
 ESTIMATED_TAKER_ROUNDTRIP_FEE_PCT: float = 0.0008  # 0.04% entry + 0.04% exit
@@ -245,11 +245,12 @@ def compute_aggressive_demo_sizing(
     safety_filter_decision: str = "TRADE",
     quote_volume_24h: float | None = None,
     listing_age_days: float | None = None,
+    user_max_leverage: int = AGGRESSIVE_DEMO_MAX_LEVERAGE,
 ) -> AggressiveSizingResult:
-    """Compute Aggressive Demo position sizing & leverage.
+    """Compute Aggressive Demo position sizing & leverage (hard-capped at 5x max).
 
     Hard invariants:
-    1. Leverage <= coin_exchange_max_leverage AND <= tier_max AND <= 75x.
+    1. Leverage <= min(coin_exchange_max_leverage, tier_max, user_max_leverage, 5x).
     2. SL triggers WELL BEFORE isolated liquidation (<= 45% of distance to liquidation).
     3. Loss at SL (after round-trip fees) <= 5% of wallet (or 2.5% under REDUCE).
     4. Limits ALWAYS beat the tier range: leverage drops below tier_min (down to 1x)
@@ -296,13 +297,15 @@ def compute_aggressive_demo_sizing(
         int(math.floor(max_loss_cap / max(target_margin * loss_per_dollar_notional, 1e-12))),
     )
 
-    # 3. Pick highest leverage within tier that NEVER breaks exchange max, pre-liq, or 5% loss limit.
+    # 3. Pick highest leverage within tier that NEVER breaks exchange max, user max, hard 5x cap, pre-liq, or 5% loss limit.
     #    Limits ALWAYS beat the tier range — allowed to drop below tier_min down to 1x!
+    eff_user_cap = max(FUTURES_MIN_LEVERAGE, min(int(user_max_leverage), AGGRESSIVE_DEMO_MAX_LEVERAGE))
     selected_lev = min(
         tier_max,
         exch_max,
         sl_ceiling_lev,
         loss_ceiling_lev,
+        eff_user_cap,
         AGGRESSIVE_DEMO_MAX_LEVERAGE,
     )
     if safety_upper == "REDUCE":

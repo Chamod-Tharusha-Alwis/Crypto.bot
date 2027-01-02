@@ -162,11 +162,11 @@ def test_dashboard_overview_controls_leverage_and_rollback(
                 is False
             )
 
-            # 3. Leverage update: 20x allowed, 21x blocked, spot 2x blocked
+            # 3. Leverage update: 5x allowed, 6x blocked, spot 2x blocked
             assert (
                 client.post(
                     "/api/bots/BTCUSDT/usdtm_futures/leverage",
-                    json={"leverage": 20},
+                    json={"leverage": 5},
                     headers=headers,
                 ).status_code
                 == 200
@@ -174,7 +174,7 @@ def test_dashboard_overview_controls_leverage_and_rollback(
             assert (
                 client.post(
                     "/api/bots/BTCUSDT/usdtm_futures/leverage",
-                    json={"leverage": 21},
+                    json={"leverage": 6},
                     headers=headers,
                 ).status_code
                 == 400

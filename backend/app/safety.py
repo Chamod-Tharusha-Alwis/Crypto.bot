@@ -17,12 +17,12 @@ ALLOWED_MARKET_TYPES: frozenset[str] = frozenset(
     {MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT, MARKET_TYPE_MT5_DEMO}
 )
 
-# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, standard hard max 20x).
+# Futures & MT5 demo hard limits (isolated margin, one-way mode, default 2x, hard max 5x).
 FUTURES_DEFAULT_LEVERAGE: int = 2
 FUTURES_MIN_LEVERAGE: int = 1
-FUTURES_MAX_LEVERAGE: int = 20
-# Demo-only Aggressive sizing profile hard ceiling (OFF by default; NEVER permitted on Real Account).
-AGGRESSIVE_DEMO_MAX_LEVERAGE: int = 75
+FUTURES_MAX_LEVERAGE: int = 5
+# Demo-only Aggressive sizing profile hard ceiling (OFF by default; capped at 5x max; NEVER permitted on Real Account).
+AGGRESSIVE_DEMO_MAX_LEVERAGE: int = 5
 AGGRESSIVE_DEMO_MARGIN_PER_TRADE_PCT: float = 0.15
 AGGRESSIVE_DEMO_MAX_OPEN_TRADES: int = 5
 AGGRESSIVE_DEMO_MAX_LOSS_PER_TRADE_PCT: float = 0.05
@@ -81,7 +81,7 @@ ALLOWED_ACCOUNT_ENVS: frozenset[str] = frozenset({ACCOUNT_ENV_DEMO, ACCOUNT_ENV_
 # Simulated demo default capital ($100) & Real Account hard immutable ceilings.
 DEMO_DEFAULT_SIMULATED_CAPITAL_USDT: float = 100.0
 REAL_ACCOUNT_MAX_CAPITAL_USDT: float = 100.0
-REAL_ACCOUNT_MAX_LEVERAGE: int = 20
+REAL_ACCOUNT_MAX_LEVERAGE: int = 5
 REAL_ACCOUNT_MAX_RISK_PER_TRADE_PCT: float = 0.01
 REAL_ACCOUNT_MAX_DAILY_LOSS_PCT: float = 0.03
 REAL_ACCOUNT_MAX_OPEN_TRADES: int = 2

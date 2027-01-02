@@ -1425,13 +1425,54 @@ def run_all_market_ai_scan(
         expected_net = (expected_gross - est_cost) if direction != "no_trade" else -est_cost
 
         sl_dist = max(atr_14 * eff_sl_mult, close_px * 0.005)
-        sl_dist_pct = sl_dist / close_px
+        sl_dist_pct = sl_dist / close_px if close_px > 0 else 0.0
         stop_loss = (close_px - sl_dist) if direction != "short" else (close_px + sl_dist)
         take_profit = (
             (close_px + sl_dist * eff_tp_rr)
             if direction != "short"
             else (close_px - sl_dist * eff_tp_rr)
         )
+
+        # Condition #1: NEVER clamp an invalid stop-loss — skip this coin cleanly so one extreme/glitch coin
+        # never crashes the entire 40-coin ALL_MARKET_AI scan cycle!
+        sl_invalid = (
+            close_px <= 0.0
+            or stop_loss <= 0.0
+            or (direction != "short" and stop_loss >= close_px)
+            or (direction == "short" and stop_loss <= close_px)
+        )
+        if sl_invalid:
+            session.add(
+                ScannerSignal(
+                    scan_batch_id=batch_id,
+                    symbol=coin.symbol,
+                    market_type=MARKET_TYPE_FUTURES,
+                    side=direction,
+                    expected_gross_return=round(expected_gross, 6),
+                    expected_net_return=round(expected_net, 6),
+                    estimated_cost=round(est_cost, 6),
+                    spread_bps=round(coin.spread_bps, 4),
+                    funding_rate_8h=coin.funding_rate_8h,
+                    entry_price=max(close_px, 0.0),
+                    stop_loss=None,
+                    take_profit=None,
+                    max_hold_bars=eff_max_hold,
+                    correlation_max=0.0,
+                    selected_leverage=None,
+                    coin_exchange_max_leverage=None,
+                    leverage_reason="Skipped: invalid stop-loss (<=0 or wrong side of entry); never clamped.",
+                    confidence=round(confidence, 4),
+                    mtf_alignment=mtf_bias,
+                    margin_required_usdt=None,
+                    action_taken="skipped_invalid_stop_loss",
+                    reason=(
+                        f"Skipped {coin.symbol}: invalid stop_loss={stop_loss:.6f} vs entry={close_px:.6f} "
+                        f"(ATR={atr_14:.6f}, mult={eff_sl_mult}); refused to clamp."
+                    ),
+                    model_version_id=active_model.id if active_model else None,
+                )
+            )
+            continue
 
         # Size strictly from divided risk budget (<= 1% per trade, <= 3% total across up to 10 trades)
         # FIRST — leverage NEVER increases dollar risk!
@@ -1483,6 +1524,7 @@ def run_all_market_ai_scan(
                 safety_filter_decision=safety_decision.decision,
                 quote_volume_24h=coin.quote_volume_24h,
                 listing_age_days=listing_days,
+                user_max_leverage=int(ts_row.max_leverage),
             )
             risk_dollars = agg_res.max_loss_cap_usdt
             planned_notional = agg_res.notional_usdt

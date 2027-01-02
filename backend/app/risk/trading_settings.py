@@ -77,10 +77,10 @@ TRADING_PRESETS: dict[str, dict[str, Any]] = {
     "aggressive": {
         "preset_name": "aggressive",
         "label": "Aggressive",
-        "description": "Dynamic 2x–10x range (still skipped if safe leverage < 2x), full 1% risk/trade, 3% daily/open caps across up to 10 trades.",
+        "description": "Dynamic 1x–5x range (hard 5x cap), full 1% risk/trade, 3% daily/open caps across up to 10 trades.",
         "simulated_capital_usdt": 100.0,
-        "min_leverage": 2,
-        "max_leverage": 10,
+        "min_leverage": 1,
+        "max_leverage": 5,
         "risk_per_trade_pct": 0.01,
         "daily_loss_limit_pct": 0.03,
         "max_total_open_risk_pct": 0.03,
@@ -569,7 +569,7 @@ def preview_trade_with_settings(
                 "selected_leverage": 0,
                 "safe_leverage": 0,
                 "min_leverage": 1,
-                "max_leverage": 75,
+                "max_leverage": FUTURES_MAX_LEVERAGE,
                 "coin_exchange_max_leverage": eff_exch_max,
                 "leverage_reason": "PAUSED 0x",
                 "position_qty": 0.0,
@@ -593,6 +593,7 @@ def preview_trade_with_settings(
             coin_exchange_max_leverage=eff_exch_max,
             mmr=eff_mmr,
             safety_filter_decision=safety_filter_decision,
+            user_max_leverage=clean["max_leverage"],
         )
         return {
             "symbol": sym,
