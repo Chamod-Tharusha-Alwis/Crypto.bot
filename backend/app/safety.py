@@ -97,6 +97,14 @@ ALLOWED_BINANCE_DEMO_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+# Binance Demo WebSocket allowlisted hosts ONLY (never mainnet fstream.binance.com).
+ALLOWED_BINANCE_DEMO_WS_HOSTS: frozenset[str] = frozenset(
+    {
+        "demo-fstream.binance.com",
+        "fstream.binancefuture.com",
+    }
+)
+
 FORBIDDEN_BINANCE_HOSTS: frozenset[str] = frozenset(
     {
         "api.binance.com",
@@ -105,6 +113,8 @@ FORBIDDEN_BINANCE_HOSTS: frozenset[str] = frozenset(
         "api3.binance.com",
         "api4.binance.com",
         "fapi.binance.com",
+        "fstream.binance.com",
+        "stream.binance.com",
         "dapi.binance.com",
         "api.binance.us",
         "testnet.binance.vision",
@@ -143,6 +153,21 @@ def assert_binance_demo_url(url: str) -> None:
         raise SafetyViolationError(
             f"Blocked non-allowlisted Binance host: {host!r}. "
             f"Allowed demo hosts: {sorted(ALLOWED_BINANCE_DEMO_HOSTS)}"
+        )
+
+
+def assert_binance_demo_ws_url(url: str) -> None:
+    """Verify a Binance WebSocket URL targets ONLY demo-fstream.binance.com (never mainnet)."""
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if not host or parsed.scheme not in {"wss", "ws"}:
+        raise SafetyViolationError(f"Invalid Binance WebSocket URL: {url!r}")
+    if host in FORBIDDEN_BINANCE_HOSTS:
+        raise SafetyViolationError(f"Blocked forbidden Binance WS host: {host!r}")
+    if host not in ALLOWED_BINANCE_DEMO_WS_HOSTS:
+        raise SafetyViolationError(
+            f"Blocked non-allowlisted Binance WS host: {host!r}. "
+            f"Allowed demo WS hosts: {sorted(ALLOWED_BINANCE_DEMO_WS_HOSTS)}"
         )
 
 

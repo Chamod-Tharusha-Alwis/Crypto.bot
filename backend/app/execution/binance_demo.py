@@ -122,6 +122,72 @@ def _ccxt_symbol(symbol: str, market_type: str) -> str:
     return sym
 
 
+def cancel_all_symbol_exit_orders(
+    exchange: Any,
+    ccxt_sym: str,
+    norm_symbol: str,
+) -> dict[str, int]:
+    """Cancel ALL open standard AND Binance Futures Algo Service SL/TP orders for a symbol.
+
+    Handles both classic `/fapi/v1/allOpenOrders` and migrated Algo Service
+    `/fapi/v1/algoOpenOrders` / `/fapi/v1/algoOrder` endpoints so no orphan SL/TP survives a close.
+    """
+    std_cancelled = 0
+    algo_cancelled = 0
+
+    # 1. Standard open orders
+    try:
+        if hasattr(exchange, "cancel_all_orders"):
+            exchange.cancel_all_orders(ccxt_sym)
+            std_cancelled += 1
+        elif hasattr(exchange, "fetch_open_orders") and hasattr(exchange, "cancel_order"):
+            for o in exchange.fetch_open_orders(ccxt_sym) or []:
+                oid = o.get("id")
+                osym = str(o.get("symbol") or (o.get("info") or {}).get("symbol") or "").upper()
+                osym_norm = osym.split(":")[0].replace("/", "")
+                if oid and (not osym_norm or osym_norm == norm_symbol):
+                    try:
+                        exchange.cancel_order(oid, ccxt_sym)
+                        std_cancelled += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    # 2. Binance Futures Algo Service open conditional orders (STOP_MARKET / TAKE_PROFIT_MARKET)
+    bulk_algo_ok = False
+    if hasattr(exchange, "fapiPrivateDeleteAlgoOpenOrders"):
+        try:
+            exchange.fapiPrivateDeleteAlgoOpenOrders({"symbol": norm_symbol})
+            algo_cancelled += 1
+            bulk_algo_ok = True
+        except Exception:
+            bulk_algo_ok = False
+
+    if not bulk_algo_ok and hasattr(exchange, "fapiPrivateGetOpenAlgoOrders") and hasattr(
+        exchange, "fapiPrivateDeleteAlgoOrder"
+    ):
+        try:
+            rows = exchange.fapiPrivateGetOpenAlgoOrders({"symbol": norm_symbol}) or []
+            if isinstance(rows, dict):
+                rows = rows.get("orders") or rows.get("data") or []
+            for r in rows if isinstance(rows, list) else []:
+                if not isinstance(r, dict):
+                    continue
+                rsym = str(r.get("symbol") or "").upper()
+                aid = r.get("algoId") or r.get("orderId")
+                if aid and (not rsym or rsym == norm_symbol):
+                    try:
+                        exchange.fapiPrivateDeleteAlgoOrder({"algoId": str(aid), "symbol": norm_symbol})
+                        algo_cancelled += 1
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    return {"standard_cancelled": std_cancelled, "algo_cancelled": algo_cancelled}
+
+
 class BinanceDemoExecutor:
     """Executes RiskEngine-approved orders on Binance Demo with fail-close exchange stop-loss."""
 
@@ -614,20 +680,23 @@ class BinanceDemoExecutor:
         exit_price_fallback: float | None = None,
         reason: str = "manual_dashboard_close",
     ) -> Trade:
-        """Close an open demo position via reduceOnly market order and mark DB trade closed."""
+        """Close an open demo position via strictly reduceOnly market order.
+
+        Safety invariants:
+        1. Submits reduceOnly=True market close FIRST — NEVER cancels SL/TP before the close succeeds.
+        2. On exchange API failure, propagates exception immediately and NEVER marks the DB trade closed.
+        3. Handles partial close fills: reduces remaining DB qty and keeps status='open' if not fully filled.
+        4. After confirmed full close, cancels ALL leftover standard + Algo Service SL/TP orders.
+        """
         assert_paper_demo_mode(get_settings().trading_mode)
         verify_exchange_demo_urls(self.exchange)
         self._ensure_markets_loaded()
         ccxt_sym = _ccxt_symbol(trade.symbol, trade.market_type)
+        norm_sym = trade.symbol.upper().replace("/", "")
         close_side = "sell" if trade.side == "long" else "buy"
         close_params = {"reduceOnly": True} if trade.market_type == MARKET_TYPE_FUTURES else {}
 
-        filled_exit = exit_price_fallback or trade.entry_price
-        try:
-            if hasattr(self.exchange, "cancel_all_orders"):
-                self.exchange.cancel_all_orders(ccxt_sym)
-        except Exception:
-            pass
+        # 1. Submit reduce-only market close FIRST (keep SL/TP alive until exchange confirms!)
         close_order = self.exchange.create_order(
             symbol=ccxt_sym,
             type="market",
@@ -636,17 +705,50 @@ class BinanceDemoExecutor:
             params=close_params,
         )
         filled_exit = float(
-            close_order.get("average") or close_order.get("price") or filled_exit
+            close_order.get("average")
+            or close_order.get("price")
+            or exit_price_fallback
+            or trade.entry_price
         )
+        raw_filled = close_order.get("filled")
+        filled_qty = float(raw_filled) if (raw_filled is not None and float(raw_filled) > 0) else float(trade.qty)
+        order_fee = 0.0
+        if isinstance(close_order.get("fee"), dict) and close_order["fee"].get("cost") is not None:
+            try:
+                order_fee = abs(float(close_order["fee"]["cost"]))
+            except (TypeError, ValueError):
+                order_fee = 0.0
+
+        # 2. Partial close fill guard: if exchange only filled part of the close, reduce qty & stay OPEN!
+        remaining_qty = max(0.0, float(trade.qty) - filled_qty)
+        order_status = str(close_order.get("status") or "").lower()
+        is_partial = (
+            remaining_qty > max(1e-8, float(trade.qty) * 0.005)
+            and order_status not in ("closed", "filled")
+        )
+        if is_partial:
+            trade.qty = round(remaining_qty, 8)
+            trade.fee = round(float(trade.fee or 0.0) + order_fee, 6)
+            trade.reason = f"partial_close_remaining:{remaining_qty:.6f}"
+            session.commit()
+            session.refresh(trade)
+            return trade
+
+        # 3. Confirmed full close -> now cancel leftover standard + Algo SL/TP orders!
+        if trade.market_type == MARKET_TYPE_FUTURES:
+            cancel_all_symbol_exit_orders(self.exchange, ccxt_sym, norm_sym)
+
         gross_pnl = (
             (filled_exit - trade.entry_price) * trade.qty
             if trade.side == "long"
             else (trade.entry_price - filled_exit) * trade.qty
         )
+        total_fee = float(trade.fee or 0.0) + order_fee
         notional = trade.entry_price * trade.qty
         trade.exit_price = filled_exit
-        trade.pnl = gross_pnl - float(trade.fee or 0.0) - float(trade.funding_paid or 0.0)
-        trade.pnl_pct = (trade.pnl / notional) if notional > 0 else 0.0
+        trade.fee = round(total_fee, 6)
+        trade.pnl = round(gross_pnl - total_fee - float(trade.funding_paid or 0.0), 6)
+        trade.pnl_pct = round(trade.pnl / notional, 6) if notional > 0 else 0.0
         trade.status = "closed"
         trade.reason = reason
         trade.closed_at = datetime.now(timezone.utc)

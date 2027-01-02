@@ -456,10 +456,31 @@ def run_daily_retraining_job() -> dict[str, object]:
 
 
 def run_sl_watchdog_1m_job() -> dict[str, object]:
-    """Every-minute SL watchdog: verify every open demo position has a live exchange SL (restore once or fail-close)."""
+    """Every-minute Order Sync + SL/TP Watchdog:
+    1. Bidirectionally reconciles open DB trades vs Binance Demo (catches Algo TP/SL closes like
+       1000CHEEMSUSDT immediately, syncs partial fills, cancels leftover Algo/standard orders).
+    2. Verifies every open demo position has live exchange SL/TP (restores once or fail-closes)."""
     with get_session_factory()() as session:
         try:
+            # 1. Bidirectional position & leftover-order reconciliation every 1 minute!
+            reconcile_summary: dict[str, Any] = {}
+            try:
+                rec_rep = DemoTradingSupervisor().startup_reconcile(
+                    session=session, market_type=MARKET_TYPE_FUTURES
+                )
+                reconcile_summary = {
+                    "closed_in_db": rec_rep.closed_in_db,
+                    "imported_from_exchange": rec_rep.imported_from_exchange,
+                    "partial_fills_synced": rec_rep.partial_fills_synced,
+                    "cancelled_orphan_orders": rec_rep.cancelled_orphan_orders,
+                }
+            except Exception as rec_exc:
+                rec_err = redact_text(str(rec_exc))
+                record_system_log(session, "ERROR", "reconciler", f"1m reconcile error: {rec_err}")
+
+            # 2. Verify SL/TP protection on every open position
             res = verify_and_protect_open_positions(session=session)
+            res["reconcile"] = reconcile_summary
             unprot = res.get("unprotected_positions") or []
             err_msg = "; ".join(f"{u['symbol']}: {u['reason']}" for u in unprot) if unprot else None
             update_heartbeat(
@@ -475,7 +496,7 @@ def run_sl_watchdog_1m_job() -> dict[str, object]:
             update_heartbeat(session, SL_WATCHDOG_WORKER_NAME, status="degraded", last_error=err)
             from app.observability.alerts import dispatch_alert
 
-            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"SL watchdog job failed: {err}")
+            dispatch_alert(session, "CRITICAL", "scheduler_job_failed", f"SL watchdog / 1m sync job failed: {err}")
             return {"checked": False, "error": err}
 
 

@@ -319,8 +319,24 @@ class RuntimeSupervisor:
     ) -> ReconciliationReport:
         assert_paper_demo_mode(get_settings().trading_mode)
         try:
+            cancel_sym_fn = None
             if exchange_positions is None or exchange_stop_orders is None:
                 ex_pos, ex_stops = fetch_demo_exchange_snapshots_safe(market_type=market_type)
+                if market_type == MARKET_TYPE_FUTURES:
+                    settings = get_settings()
+                    if settings.binance_demo_api_key and settings.binance_demo_api_secret:
+                        try:
+                            from app.execution.binance_demo import (
+                                _ccxt_symbol,
+                                cancel_all_symbol_exit_orders,
+                            )
+
+                            _ex_for_cancel = build_binance_demo_client(MARKET_TYPE_FUTURES)
+                            cancel_sym_fn = lambda s: cancel_all_symbol_exit_orders(
+                                _ex_for_cancel, _ccxt_symbol(s, MARKET_TYPE_FUTURES), s
+                            )
+                        except Exception:
+                            cancel_sym_fn = None
             else:
                 ex_pos, ex_stops = exchange_positions, exchange_stop_orders
 
@@ -331,6 +347,7 @@ class RuntimeSupervisor:
                 exchange_stop_orders=ex_stops,
                 place_stop_fn=place_stop_fn,
                 close_position_fn=close_position_fn,
+                cancel_symbol_orders_fn=cancel_sym_fn,
             )
             # Also run SL watchdog (restore once / fail-close if missing) + audit 1 SL / 1 TP & clean confirmed orphans
             if exchange_positions is None and market_type == MARKET_TYPE_FUTURES:

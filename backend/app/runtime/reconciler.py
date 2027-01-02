@@ -102,6 +102,7 @@ class OrderAuditReport:
 class ReconciliationReport:
     closed_in_db: list[str] = field(default_factory=list)
     imported_from_exchange: list[str] = field(default_factory=list)
+    partial_fills_synced: list[str] = field(default_factory=list)
     leverage_synced: list[str] = field(default_factory=list)
     stops_verified: list[str] = field(default_factory=list)
     stops_reattached: list[str] = field(default_factory=list)
@@ -297,6 +298,8 @@ def reconcile_positions_after_restart(
     fallback_sl_pct: float = 0.02,
     all_open_orders: list[ExchangeOrderSnapshot] | None = None,
     cancel_order_fn: Callable[[str, str], Any] | None = None,
+    cancel_symbol_orders_fn: Callable[[str], Any] | None = None,
+    backfill_closed_trade_fn: Callable[[Session, Trade], Any] | None = None,
 ) -> ReconciliationReport:
     """Reconcile PostgreSQL open trades against actual demo exchange positions, leverage & stop orders."""
     now = datetime.now(timezone.utc)
@@ -323,14 +326,28 @@ def reconcile_positions_after_restart(
         if s.stop_price > 0 and normalize_exchange_symbol(s.symbol)
     }
 
-    # 1. DB says OPEN, but exchange is FLAT -> closed while offline (e.g. SL/TP hit during restart)
+    # 1. DB says OPEN, but exchange is FLAT -> closed on exchange (e.g. Algo TP/SL hit or downtime)
     for sym, tr in db_by_sym.items():
         if sym not in ex_by_sym:
             tr.status = "closed"
-            tr.reason = "reconciled_closed_during_downtime"
-            tr.closed_at = now
+            if not tr.reason or "open" in tr.reason or "entry" in tr.reason:
+                tr.reason = "reconciled_closed_during_downtime"
+            if tr.closed_at is None:
+                tr.closed_at = now
+            # Cancel any leftover Algo/standard SL/TP orders on this now-flat symbol!
+            if cancel_symbol_orders_fn is not None:
+                try:
+                    cancel_symbol_orders_fn(sym)
+                except Exception as exc:
+                    report.warnings.append(f"Failed cancelling leftover orders on flat {sym}: {exc}")
+            # Backfill real exit price, fees, funding & realized PnL from Binance history when available
+            if backfill_closed_trade_fn is not None:
+                try:
+                    backfill_closed_trade_fn(session, tr)
+                except Exception as exc:
+                    report.warnings.append(f"Accounting backfill deferred for {sym}: {exc}")
             report.closed_in_db.append(sym)
-            msg = f"Reconciliation: {sym}/{market_type} was open in DB but flat on demo exchange; marked closed."
+            msg = f"Reconciliation: {sym}/{market_type} was open in DB but flat on demo exchange; marked closed (reason={tr.reason})."
             record_system_log(session, "WARNING", "reconciler", msg)
             dispatch_alert(session, "WARNING", "position_reconciliation", msg)
 
@@ -391,6 +408,18 @@ def reconcile_positions_after_restart(
                 tr.leverage = safe_lev
                 tr.selected_leverage = safe_lev
                 report.leverage_synced.append(f"{sym}:{safe_lev}x")
+
+        # Sync partial fills / live exchange quantity if exchange qty differs materially from DB qty
+        if tr is not None and pos.qty > 0 and abs(float(tr.qty) - float(pos.qty)) > max(1e-8, float(tr.qty) * 0.005):
+            old_q = float(tr.qty)
+            tr.qty = float(pos.qty)
+            report.partial_fills_synced.append(f"{sym}:{old_q:.6f}->{pos.qty:.6f}")
+            record_system_log(
+                session,
+                "INFO",
+                "reconciler",
+                f"Reconciliation synced partial fill qty for {sym}: {old_q} -> {pos.qty}",
+            )
 
         # Verify exchange stop-loss exists and stays active!
         if stop is not None:

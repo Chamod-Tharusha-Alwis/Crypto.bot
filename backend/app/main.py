@@ -67,9 +67,28 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         scheduler = create_weekly_scheduler()
         scheduler.start()
         set_active_scheduler(scheduler)
+
+    # Start Binance Demo Futures User Data Stream (ALGO_UPDATE, ORDER_TRADE_UPDATE, ACCOUNT_UPDATE)
+    if (
+        os.environ.get("DISABLE_USER_STREAM") != "1"
+        and os.environ.get("DISABLE_SCHEDULER") != "1"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        try:
+            from app.runtime.user_stream import start_global_user_stream
+
+            start_global_user_stream()
+        except Exception:
+            pass
     try:
         yield
     finally:
+        try:
+            from app.runtime.user_stream import stop_global_user_stream
+
+            stop_global_user_stream()
+        except Exception:
+            pass
         set_active_scheduler(None)
         if scheduler is not None:
             scheduler.shutdown(wait=False)

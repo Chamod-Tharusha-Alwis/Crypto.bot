@@ -1579,28 +1579,11 @@ def fetch_live_positions(
 
 
 def _cancel_symbol_open_orders_safe(exchange: Any, ccxt_symbol: str, norm_symbol: str) -> int:
-    """Best-effort cancel of open SL/TP orders on Binance Demo after/during manual close."""
-    cancelled = 0
-    try:
-        if hasattr(exchange, "cancel_all_orders"):
-            exchange.cancel_all_orders(ccxt_symbol)
-            return 1
-    except Exception:
-        pass
-    try:
-        if hasattr(exchange, "fetch_open_orders") and hasattr(exchange, "cancel_order"):
-            for o in exchange.fetch_open_orders(ccxt_symbol) or []:
-                oid = o.get("id")
-                osym = normalize_exchange_symbol(o.get("symbol") or (o.get("info") or {}).get("symbol"))
-                if oid and (not osym or osym == norm_symbol):
-                    try:
-                        exchange.cancel_order(oid, ccxt_symbol)
-                        cancelled += 1
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-    return cancelled
+    """Cancel ALL open standard AND Binance Futures Algo Service SL/TP orders on Binance Demo."""
+    from app.execution.binance_demo import cancel_all_symbol_exit_orders
+
+    res = cancel_all_symbol_exit_orders(exchange, ccxt_symbol, norm_symbol)
+    return int(res.get("standard_cancelled", 0)) + int(res.get("algo_cancelled", 0))
 
 
 def close_open_demo_position(
@@ -1681,17 +1664,24 @@ def close_open_demo_position(
         active_exec = executor or BinanceDemoExecutor(
             market_type=market_type, exchange=futures_exchange
         )
-        ccxt_sym = _ccxt_symbol(sym, market_type)
-        _cancel_symbol_open_orders_safe(active_exec.exchange, ccxt_sym, sym)
-        trade = active_exec.close_position_market(
-            session, trade, exit_price_fallback=fallback_px, reason=f"exchange_only_{reason}"
-        )
-        _cancel_symbol_open_orders_safe(active_exec.exchange, ccxt_sym, sym)
+        # Submit reduceOnly close FIRST; only cancel leftover standard+Algo SL/TP AFTER confirmed close!
+        try:
+            trade = active_exec.close_position_market(
+                session, trade, exit_price_fallback=fallback_px, reason=f"exchange_only_{reason}"
+            )
+        except Exception as exc:
+            session.rollback()
+            err = redact_text(
+                f"Exchange reduce-only close FAILED for {sym}/{market_type}: {exc}. Position left OPEN."
+            )
+            record_system_log(session, "ERROR", "positions", err)
+            dispatch_alert(session, "CRITICAL", "manual_close_failed", err)
+            raise RuntimeError(err) from exc
 
         msg = (
             f"Manual close executed for EXCHANGE-ONLY {trade.symbol}/{trade.market_type} "
             f"({trade.side} {trade.leverage}x): entry={trade.entry_price:.4f}, "
-            f"exit={trade.exit_price:.4f}, pnl=${(trade.pnl or 0.0):.2f} (SL orders cleaned)."
+            f"exit={trade.exit_price or 0.0:.4f}, pnl=${(trade.pnl or 0.0):.2f} (SL/TP orders cleaned)."
         )
         record_system_log(session, "WARNING", "positions", msg)
         dispatch_alert(session, "WARNING", "manual_position_close", msg)
@@ -1703,7 +1693,7 @@ def close_open_demo_position(
             "status": trade.status,
             "source": "exchange_only",
             "exit_price": trade.exit_price,
-            "pnl": round(float(trade.pnl or 0.0), 4),
+            "pnl": round(float(trade.pnl or 0.0), 4) if trade.pnl is not None else None,
             "exchange_order_submitted": True,
             "closed_at": trade.closed_at.isoformat() if trade.closed_at else None,
         }
@@ -1711,37 +1701,64 @@ def close_open_demo_position(
     fallback_px = mark or float(trade.entry_price)
 
     used_exchange = False
+    has_exchange_creds = bool(
+        executor is not None
+        or futures_exchange is not None
+        or (settings.binance_demo_api_key and settings.binance_demo_api_secret)
+    )
+
     if executor is not None:
-        ccxt_sym = _ccxt_symbol(sym, market_type)
-        _cancel_symbol_open_orders_safe(executor.exchange, ccxt_sym, sym)
-        trade = executor.close_position_market(
-            session, trade, exit_price_fallback=fallback_px, reason=reason
-        )
-        _cancel_symbol_open_orders_safe(executor.exchange, ccxt_sym, sym)
-        used_exchange = True
-    elif (
-        market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT)
-        and (futures_exchange is not None or (settings.binance_demo_api_key and settings.binance_demo_api_secret))
-    ):
+        # Submit reduceOnly market close FIRST — API failure MUST NEVER mark DB position closed!
         try:
-            ex = BinanceDemoExecutor(market_type=market_type, exchange=futures_exchange)
-            ccxt_sym = _ccxt_symbol(sym, market_type)
-            _cancel_symbol_open_orders_safe(ex.exchange, ccxt_sym, sym)
-            trade = ex.close_position_market(
+            trade = executor.close_position_market(
                 session, trade, exit_price_fallback=fallback_px, reason=reason
             )
-            _cancel_symbol_open_orders_safe(ex.exchange, ccxt_sym, sym)
             used_exchange = True
         except Exception as exc:
-            # If demo exchange had no live matching position (e.g. DB paper trade), close DB cleanly and log warning
-            record_system_log(
-                session,
-                "WARNING",
-                "positions",
-                f"Exchange close fallback to DB close for {sym}/{market_type}: {redact_text(str(exc))}",
+            err = redact_text(
+                f"Exchange reduce-only close FAILED for {sym}/{market_type}: {exc}. Position remains OPEN in DB."
             )
+            record_system_log(session, "ERROR", "positions", err)
+            dispatch_alert(session, "CRITICAL", "manual_close_failed", err)
+            raise RuntimeError(err) from exc
+    elif market_type in (MARKET_TYPE_FUTURES, MARKET_TYPE_SPOT) and has_exchange_creds:
+        ex = BinanceDemoExecutor(market_type=market_type, exchange=futures_exchange)
+        ccxt_sym = _ccxt_symbol(sym, market_type)
+        # First check if position is ALREADY flat on Binance Demo (e.g. closed by TP/SL just moments ago)
+        already_flat_on_exchange = False
+        if market_type == MARKET_TYPE_FUTURES:
+            ex_pos_map, _ord_map, checked_ok = fetch_live_demo_exchange_positions(
+                futures_exchange=ex.exchange
+            )
+            if checked_ok and sym not in ex_pos_map:
+                already_flat_on_exchange = True
 
-    if not used_exchange:
+        if already_flat_on_exchange:
+            # Exchange already confirmed position is 0 -> clean leftover Algo/standard SL/TP and reconcile DB
+            _cancel_symbol_open_orders_safe(ex.exchange, ccxt_sym, sym)
+            trade.status = "closed"
+            trade.reason = "reconciled_already_flat_on_manual_close"
+            trade.closed_at = datetime.now(timezone.utc)
+            session.commit()
+            session.refresh(trade)
+            used_exchange = False
+        else:
+            # Live position exists (or exchange check failed) -> MUST close via reduce-only API; NEVER fake-close on error!
+            try:
+                trade = ex.close_position_market(
+                    session, trade, exit_price_fallback=fallback_px, reason=reason
+                )
+                used_exchange = True
+            except Exception as exc:
+                err = redact_text(
+                    f"Exchange reduce-only close FAILED for {sym}/{market_type}: {exc}. Position remains OPEN in DB."
+                )
+                record_system_log(session, "ERROR", "positions", err)
+                dispatch_alert(session, "CRITICAL", "manual_close_failed", err)
+                raise RuntimeError(err) from exc
+
+    if not used_exchange and trade.status != "closed":
+        # Strictly offline paper mode (no exchange keys configured, e.g., isolated local paper tests or MT5)
         gross_pnl = (
             (fallback_px - trade.entry_price) * trade.qty
             if trade.side == "long"
