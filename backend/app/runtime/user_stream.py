@@ -51,7 +51,7 @@ from app.safety import (
 logger = logging.getLogger(__name__)
 
 DEMO_FAPI_LISTEN_KEY_URL = "https://demo-fapi.binance.com/fapi/v1/listenKey"
-DEMO_FSTREAM_WS_BASE = "wss://demo-fstream.binance.com/ws"
+DEMO_FSTREAM_WS_BASE = "wss://demo-fstream.binance.com/private/ws"
 LISTEN_KEY_KEEPALIVE_SECONDS = 30 * 60  # Binance expires listenKey after 60m -> refresh every 30m
 
 _stream_lock = threading.Lock()
@@ -59,7 +59,9 @@ _stream_status: dict[str, Any] = {
     "enabled": False,
     "running": False,
     "connected": False,
+    "ws_endpoint": f"{DEMO_FSTREAM_WS_BASE}/<redacted>",
     "last_connected_at": None,
+    "last_disconnected_at": None,
     "last_event_at": None,
     "last_event_type": None,
     "events_processed": 0,
@@ -82,7 +84,9 @@ def reset_user_stream_status() -> None:
                 "enabled": False,
                 "running": False,
                 "connected": False,
+                "ws_endpoint": f"{DEMO_FSTREAM_WS_BASE}/<redacted>",
                 "last_connected_at": None,
+                "last_disconnected_at": None,
                 "last_event_at": None,
                 "last_event_type": None,
                 "events_processed": 0,
@@ -273,6 +277,13 @@ def process_user_data_event(
         reduce_only = bool(o.get("R"))
         evt_time = _ms_to_utc(o.get("T") or event.get("T") or event.get("E"))
 
+        record_system_log(
+            session,
+            "INFO",
+            "user_stream",
+            f"ORDER_TRADE_UPDATE {sym or 'UNKNOWN'}: side={side} type={order_type}/{orig_type} exec={exec_type} status={order_status} lastQty={last_qty} lastPx={last_px} cumQty={cum_qty} ro={reduce_only}",
+        )
+
         if not sym or exec_type != "TRADE" or last_qty <= 0:
             return {"event_type": etype, "symbol": sym, "action": "ignored_non_trade"}
 
@@ -431,6 +442,14 @@ def process_user_data_event(
                 session.commit()
                 resized_syms.append(sym)
 
+        if closed_syms or resized_syms or positions:
+            record_system_log(
+                session,
+                "INFO",
+                "user_stream",
+                f"ACCOUNT_UPDATE: positions={len(positions)} closed={closed_syms} resized={resized_syms}",
+            )
+
         return {
             "event_type": etype,
             "action": "account_synced",
@@ -438,6 +457,7 @@ def process_user_data_event(
             "resized_symbols": resized_syms,
         }
 
+    record_system_log(session, "INFO", "user_stream", f"Received user_stream event type={etype or 'unknown'}")
     return {"event_type": etype, "action": "ignored"}
 
 
@@ -501,19 +521,31 @@ class BinanceDemoUserDataStream:
             if owns:
                 http.close()
 
+    def _log_lifecycle(self, level: str, msg: str) -> None:
+        safe_msg = redact_text(msg)
+        try:
+            with get_session_factory()() as session:
+                record_system_log(session, level, "user_stream", safe_msg)
+        except Exception:
+            record_system_log(None, level, "user_stream", safe_msg)
+
     def start(self) -> None:
+        redacted_ep = f"{self.ws_base_url}/<redacted>"
         if not self.api_key:
             _update_stream_status(
                 enabled=False,
                 running=False,
                 connected=False,
+                ws_endpoint=redacted_ep,
                 last_error="BINANCE_DEMO_API_KEY not configured.",
             )
+            self._log_lifecycle("WARNING", "User Data Stream disabled: BINANCE_DEMO_API_KEY not configured.")
             return
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
-        _update_stream_status(enabled=True, running=True, last_error=None)
+        _update_stream_status(enabled=True, running=True, ws_endpoint=redacted_ep, last_error=None)
+        self._log_lifecycle("INFO", f"Starting Binance Demo User Data Stream ({redacted_ep}).")
         self._thread = threading.Thread(
             target=self._run_loop_thread, name="binance-demo-user-stream", daemon=True
         )
@@ -524,6 +556,7 @@ class BinanceDemoUserDataStream:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         _update_stream_status(running=False, connected=False)
+        self._log_lifecycle("INFO", "Binance Demo User Data Stream stopped.")
 
     def _run_loop_thread(self) -> None:
         loop = asyncio.new_event_loop()
@@ -557,10 +590,16 @@ class BinanceDemoUserDataStream:
             exchange_client = None
 
         while not self._stop_event.is_set():
+            redacted_ep = f"{self.ws_base_url}/<redacted>"
             try:
                 listen_key = await asyncio.to_thread(self.create_listen_key)
                 ws_url = f"{self.ws_base_url}/{listen_key}"
                 assert_binance_demo_ws_url(ws_url)
+                await asyncio.to_thread(
+                    self._log_lifecycle,
+                    "INFO",
+                    f"Acquired Binance Demo listenKey (len={len(listen_key)}); connecting to {redacted_ep}.",
+                )
 
                 async with websockets.connect(
                     ws_url,
@@ -572,12 +611,25 @@ class BinanceDemoUserDataStream:
                     if ever_connected:
                         with _stream_lock:
                             _stream_status["reconnect_count"] = int(_stream_status.get("reconnect_count", 0)) + 1
+                            rec_cnt = int(_stream_status["reconnect_count"])
+                        await asyncio.to_thread(
+                            self._log_lifecycle,
+                            "INFO",
+                            f"Binance Demo User Data Stream RECONNECTED ({redacted_ep}, reconnects={rec_cnt}); running full reconciliation.",
+                        )
                         # Reconcile immediately after every reconnect so zero fills are missed!
                         await asyncio.to_thread(self._trigger_reconnect_reconcile)
+                    else:
+                        await asyncio.to_thread(
+                            self._log_lifecycle,
+                            "INFO",
+                            f"Binance Demo User Data Stream CONNECTED ({redacted_ep}).",
+                        )
                     ever_connected = True
                     backoff = 2.0
                     _update_stream_status(
                         connected=True,
+                        ws_endpoint=redacted_ep,
                         last_connected_at=now_iso,
                         consecutive_failures=0,
                         last_error=None,
@@ -592,6 +644,11 @@ class BinanceDemoUserDataStream:
                             last_ka = now_mono
                             if not ok_ka:
                                 raise RuntimeError("Binance Demo listenKey keepalive failed.")
+                            await asyncio.to_thread(
+                                self._log_lifecycle,
+                                "INFO",
+                                "Binance Demo listenKey keepalive PUT 200 OK.",
+                            )
 
                         try:
                             raw_msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
@@ -611,12 +668,24 @@ class BinanceDemoUserDataStream:
                                 break
 
             except Exception as exc:
-                err = redact_text(str(exc))
+                # Scrub listenKey if present in any websocket library exception message
+                raw_err = str(exc)
+                if "listen_key" in locals() and listen_key:
+                    raw_err = raw_err.replace(listen_key, "<redacted>")
+                err = redact_text(raw_err)
+                disc_iso = datetime.now(timezone.utc).isoformat()
                 with _stream_lock:
                     fails = int(_stream_status.get("consecutive_failures", 0)) + 1
                     _stream_status["connected"] = False
+                    _stream_status["last_disconnected_at"] = disc_iso
                     _stream_status["consecutive_failures"] = fails
                     _stream_status["last_error"] = err
+
+                await asyncio.to_thread(
+                    self._log_lifecycle,
+                    "WARNING",
+                    f"Binance Demo User Data Stream DISCONNECTED ({redacted_ep}, failures={fails}, retry_in={backoff:.0f}s): {err}",
+                )
 
                 if fails == 3:
                     # Alert once when sync stream fails 3 consecutive times (alert dedup protects Resend quota)

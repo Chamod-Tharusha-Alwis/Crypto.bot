@@ -368,6 +368,7 @@ class BinanceDemoExecutor:
         trigger_price: float,
     ) -> dict[str, Any]:
         """Place STOP_MARKET or TAKE_PROFIT_MARKET with graceful Binance -4120 Algo Order fallback."""
+        self._ensure_markets_loaded()
         params = {
             "stopPrice": trigger_price,
             "reduceOnly": True,

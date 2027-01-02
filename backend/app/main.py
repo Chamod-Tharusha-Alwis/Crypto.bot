@@ -88,8 +88,10 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
             from app.runtime.user_stream import start_global_user_stream
 
             start_global_user_stream()
-        except Exception:
-            pass
+        except Exception as exc:
+            record_system_log(
+                None, "ERROR", "user_stream", f"Failed to start User Data Stream: {redact_text(str(exc))}"
+            )
     try:
         yield
     finally:

@@ -42,7 +42,10 @@ JWT_EXPIRY_HOURS = 12
 
 LOGIN_RATE_LIMIT_MAX_FAILURES = 5
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60.0
+AUTH_SENSITIVE_MAX_REQUESTS = 5
+AUTH_SENSITIVE_WINDOW_SECONDS = 600.0
 _login_failures: dict[str, deque[float]] = defaultdict(deque)
+_sensitive_auth_hits: dict[str, deque[float]] = defaultdict(deque)
 _login_rate_lock = threading.Lock()
 
 # Revoked JWT IDs (jti -> exp unix timestamp) so logout / password reset invalidates active tokens immediately.
@@ -51,11 +54,32 @@ _revoked_lock = threading.Lock()
 
 
 def reset_login_rate_limiter() -> None:
-    """Clear in-memory failed login counters and revoked token cache (used by tests)."""
+    """Clear in-memory auth rate limit counters and revoked token cache (used by tests)."""
     with _login_rate_lock:
         _login_failures.clear()
+        _sensitive_auth_hits.clear()
     with _revoked_lock:
         _revoked_jtis.clear()
+
+
+def _check_and_record_sensitive_rate_limit(
+    key: str,
+    max_requests: int = AUTH_SENSITIVE_MAX_REQUESTS,
+    window_seconds: float = AUTH_SENSITIVE_WINDOW_SECONDS,
+    now_mono: float | None = None,
+) -> int | None:
+    """Sliding-window rate limiter for /register and /password-reset endpoints.
+    Returns Retry-After seconds if exceeded, else records the hit and returns None."""
+    now = time.monotonic() if now_mono is None else now_mono
+    cutoff = now - window_seconds
+    with _login_rate_lock:
+        bucket = _sensitive_auth_hits[key]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= max_requests:
+            return max(1, int(window_seconds - (now - bucket[0])) + 1)
+        bucket.append(now)
+    return None
 
 
 def revoke_token_jti(jti: str, exp_ts: float) -> None:
@@ -339,6 +363,13 @@ def build_auth_router(db_dep=get_db) -> APIRouter:
     def register(
         body: RegisterRequest, request: Request, db: Session = Depends(db_dep)
     ) -> dict[str, object]:
+        reg_retry = _check_and_record_sensitive_rate_limit(f"register:ip:{_client_ip(request)}")
+        if reg_retry is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many registration attempts. Try again in {reg_retry}s.",
+                headers={"Retry-After": str(reg_retry)},
+            )
         if not body.terms_accepted:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -413,6 +444,15 @@ def build_auth_router(db_dep=get_db) -> APIRouter:
         body: PasswordResetRequestBody, request: Request, db: Session = Depends(db_dep)
     ) -> dict[str, object]:
         email_norm = body.email.strip().lower()
+        retry_ip = _check_and_record_sensitive_rate_limit(f"pwreset:ip:{_client_ip(request)}")
+        retry_email = _check_and_record_sensitive_rate_limit(f"pwreset:email:{email_norm}")
+        retry_after = retry_ip or retry_email
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many password reset requests. Try again in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
         user = db.scalar(select(User).where(User.email == email_norm))
         preview: str | None = None
         if user is not None and user.is_active:
@@ -436,6 +476,15 @@ def build_auth_router(db_dep=get_db) -> APIRouter:
         body: PasswordResetConfirmBody, request: Request, db: Session = Depends(db_dep)
     ) -> dict[str, object]:
         email_norm = body.email.strip().lower()
+        retry_after = _check_and_record_sensitive_rate_limit(
+            f"pwconfirm:ip:{_client_ip(request)}"
+        ) or _check_and_record_sensitive_rate_limit(f"pwconfirm:email:{email_norm}")
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Too many password reset confirmation attempts. Try again in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
         user = db.scalar(select(User).where(User.email == email_norm))
         now = datetime.now(timezone.utc)
         if (

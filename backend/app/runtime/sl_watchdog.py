@@ -27,6 +27,7 @@ from app.execution.binance_demo import (
     BinanceDemoExecutor,
     _ccxt_symbol,
     build_binance_demo_client,
+    cancel_all_symbol_exit_orders,
 )
 from app.observability.alerts import dispatch_alert
 from app.observability.logging import record_system_log, redact_text
@@ -366,12 +367,8 @@ def verify_and_protect_open_positions(
 def _close_position_reduce_only_now(
     ex: Any, ccxt_sym: str, close_side: str, qty: float, fallback_px: float
 ) -> tuple[bool, str, float]:
+    """Submit reduceOnly market close FIRST; cancel leftover standard+Algo orders ONLY AFTER close succeeds."""
     try:
-        if hasattr(ex, "cancel_all_orders"):
-            try:
-                ex.cancel_all_orders(ccxt_sym)
-            except Exception:
-                pass
         res = ex.create_order(
             symbol=ccxt_sym,
             type="market",
@@ -380,6 +377,11 @@ def _close_position_reduce_only_now(
             params={"reduceOnly": True},
         )
         px = float((res or {}).get("average") or (res or {}).get("price") or fallback_px)
+        norm_sym = normalize_exchange_symbol(ccxt_sym)
+        try:
+            cancel_all_symbol_exit_orders(ex, ccxt_sym, norm_sym)
+        except Exception:
+            pass
         return True, "", px
     except Exception as exc:
         return False, redact_text(str(exc)), fallback_px

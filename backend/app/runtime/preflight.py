@@ -570,12 +570,18 @@ def run_system_preflight(
     from app.runtime.user_stream import get_user_stream_status
 
     us_st = get_user_stream_status()
+    last_evt_str = (
+        f"{us_st.get('last_event_at')} ({us_st.get('last_event_type') or 'event'})"
+        if us_st.get("last_event_at")
+        else "none yet"
+    )
+    ep_str = us_st.get("ws_endpoint") or "wss://demo-fstream.binance.com/private/ws/<redacted>"
     if us_st.get("connected"):
         _add(
             "order_sync_stream",
             "Order Sync & User Data Stream",
             "OK",
-            f"User Data Stream connected (events={us_st.get('events_processed', 0)}, reconnects={us_st.get('reconnect_count', 0)}); 1m reconcile active.",
+            f"Connected ({ep_str}); events={us_st.get('events_processed', 0)}, last_event={last_evt_str}, reconnects={us_st.get('reconnect_count', 0)}; 1m reconcile active.",
             "None",
             critical=False,
         )
@@ -584,7 +590,7 @@ def run_system_preflight(
             "order_sync_stream",
             "Order Sync & User Data Stream",
             "Warning",
-            f"User Data Stream failing ({us_st.get('consecutive_failures')} disconnects): {us_st.get('last_error') or 'disconnected'}. Falling back to 1m REST reconcile.",
+            f"User Data Stream failing ({us_st.get('consecutive_failures')} disconnects, last_event={last_evt_str}): {us_st.get('last_error') or 'disconnected'}. Falling back to 1m REST reconcile.",
             "Check outbound WSS access to demo-fstream.binance.com and BINANCE_DEMO_API_KEY.",
             critical=False,
         )
@@ -594,9 +600,9 @@ def run_system_preflight(
             "Order Sync & User Data Stream",
             "OK" if not (settings.binance_demo_api_key and settings.binance_demo_api_secret) else "Warning",
             (
-                "1m REST reconciliation active (User Data Stream idle: no demo API keys)."
+                f"1m REST reconciliation active (User Data Stream idle: no demo API keys; last_event={last_evt_str})."
                 if not (settings.binance_demo_api_key and settings.binance_demo_api_secret)
-                else f"User Data Stream disconnected ({us_st.get('last_error') or 'starting'}); 1m REST reconciliation active."
+                else f"User Data Stream disconnected ({ep_str}, last_event={last_evt_str}, err={us_st.get('last_error') or 'starting'}); 1m REST reconciliation active."
             ),
             "None" if not settings.binance_demo_api_key else "Verify User Data Stream reconnects cleanly in backend logs.",
             critical=False,
@@ -649,6 +655,42 @@ def run_system_preflight(
             "Accounting & $0.05 PnL Sync",
             "OK",
             detail,
+            "None",
+            critical=False,
+        )
+
+    # 16. Credentials Encryption Key Hygiene (non-breaking warning if JWT fallback is active)
+    from app.security.crypto import inspect_encryption_state
+
+    enc_state = inspect_encryption_state(session)
+    if enc_state["unreadable_ciphertexts"] > 0:
+        _add(
+            "credentials_encryption",
+            "Credentials Master Key",
+            "Failed",
+            f"{enc_state['unreadable_ciphertexts']} encrypted credential(s) cannot be decrypted with the current key.",
+            "Restore previous CREDENTIALS_MASTER_KEY or run `python -m app.security.rotate_master_key --check` before changing keys.",
+            critical=False,
+        )
+    elif enc_state["using_fallback_master_key"]:
+        _add(
+            "credentials_encryption",
+            "Credentials Master Key",
+            "Warning",
+            f"CREDENTIALS_MASTER_KEY is unset; using JWT_SECRET_KEY fallback (encrypted rows: {enc_state['total_ciphertexts']}).",
+            (
+                "Safe to add CREDENTIALS_MASTER_KEY to .env now (0 encrypted rows exist)."
+                if enc_state["total_ciphertexts"] == 0
+                else "Back up DB, run `NEW_CREDENTIALS_MASTER_KEY=... python -m app.security.rotate_master_key --apply`, then add the same key to .env."
+            ),
+            critical=False,
+        )
+    else:
+        _add(
+            "credentials_encryption",
+            "Credentials Master Key",
+            "OK",
+            f"Dedicated CREDENTIALS_MASTER_KEY active ({enc_state['decrypted_by_dedicated_key']} ciphertexts verified readable).",
             "None",
             critical=False,
         )

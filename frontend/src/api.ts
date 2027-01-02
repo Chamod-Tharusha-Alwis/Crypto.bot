@@ -597,10 +597,14 @@ async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T
   return (await res.json()) as T;
 }
 
-export async function login(username: string, password: string): Promise<string> {
+export async function login(username: string, password: string, totpCode?: string): Promise<string> {
+  const payload: Record<string, string> = { username, password };
+  if (totpCode && totpCode.trim()) {
+    payload.totp_code = totpCode.trim();
+  }
   const data = await apiRequest<{ access_token: string }>("/api/auth/login", {
     method: "POST",
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify(payload),
   });
   setAuthToken(data.access_token);
   return data.access_token;
@@ -1444,6 +1448,22 @@ export function triggerAdminGlobalKillSwitch(
   });
 }
 
+export interface IncomeDiscrepancySymbolRow {
+  symbol: string;
+  db_closed_count: number;
+  db_open_count: number;
+  db_pending_count: number;
+  db_net_pnl_usdt: number;
+  db_fees_usdt: number;
+  db_funding_paid_usdt: number;
+  exchange_realized_pnl_usdt: number;
+  exchange_fees_usdt: number;
+  exchange_funding_usdt: number;
+  exchange_net_pnl_usdt: number;
+  diff_usdt: number;
+  causes: string[];
+}
+
 export interface IncomeReconciliationResponse {
   checked_at_utc?: string;
   exchange_income_available: boolean;
@@ -1462,6 +1482,31 @@ export interface IncomeReconciliationResponse {
   exchange_pnl_events: number;
   net_pnl_diff_usdt: number;
   reconciled: boolean;
+  discrepancy_breakdown?: {
+    component_diffs: {
+      realized_gross_diff_usdt: number;
+      fees_diff_usdt: number;
+      funding_diff_usdt: number;
+      open_trades_count: number;
+      open_trades_db_fees_usdt: number;
+      open_trades_db_funding_usdt: number;
+    };
+    mismatched_symbols: IncomeDiscrepancySymbolRow[];
+    by_symbol: IncomeDiscrepancySymbolRow[];
+    pending_trades: Array<{
+      id: number;
+      symbol: string;
+      side: string;
+      qty: number;
+      entry_price: number;
+      exit_price: number | null;
+      pnl: number | null;
+      accounting_status: string;
+      reason: string | null;
+      opened_at: string | null;
+      closed_at: string | null;
+    }>;
+  };
 }
 
 export function fetchIncomeReconciliation(): Promise<IncomeReconciliationResponse> {

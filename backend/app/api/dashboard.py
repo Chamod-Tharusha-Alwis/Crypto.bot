@@ -875,6 +875,23 @@ def build_dashboard_router(
 
         return fetch_demo_income_reconciliation(db)
 
+    @router.get("/account/reconcile-income/breakdown")
+    def get_demo_income_reconciliation_breakdown(db: Session = Depends(db_dep)) -> dict[str, object]:
+        """Return exact symbol-by-symbol, component-by-component, and pending-trade PnL mismatch breakdown."""
+        from app.runtime.accounting import reconcile_db_vs_binance_income
+
+        rep = reconcile_db_vs_binance_income(db, alert_on_mismatch=False)
+        return {
+            "checked_at_utc": rep.get("checked_at_utc"),
+            "reconciled": rep.get("reconciled"),
+            "tolerance_usdt": rep.get("tolerance_usdt"),
+            "net_pnl_diff_usdt": rep.get("net_pnl_diff_usdt"),
+            "db_net_pnl_usdt": rep.get("db_net_pnl_usdt"),
+            "exchange_net_pnl_usdt": rep.get("exchange_net_pnl_usdt"),
+            "db_pending_count": rep.get("db_pending_count"),
+            "discrepancy_breakdown": rep.get("discrepancy_breakdown") or {},
+        }
+
     @router.post("/account/backfill-accounting")
     def api_backfill_accounting_now(db: Session = Depends(db_dep)) -> dict[str, object]:
         """Backfill real exit price, fees, funding & PnL from Binance Demo history for all pending/downtime trades."""

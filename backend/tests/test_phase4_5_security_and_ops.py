@@ -63,7 +63,8 @@ def test_phase5_preflight_warns_on_sync_stream_failure_and_pnl_mismatch(migrated
 
         pf = run_system_preflight(session, skip_external_network=True, now_utc=now)
         by_id = {c["id"]: c for c in pf["checks"]}
-        assert len(pf["checks"]) == 15
+        assert len(pf["checks"]) == 16
+        assert "credentials_encryption" in by_id
         assert by_id["order_sync_stream"]["status"] == "Warning"
         assert "3 disconnects" in by_id["order_sync_stream"]["detail"]
         assert by_id["pnl_reconciliation"]["status"] == "Warning"

@@ -20,6 +20,8 @@ function LoginScreen() {
   const { preference, resolved, cycleTheme } = useTheme();
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [showTotp, setShowTotp] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -28,11 +30,16 @@ function LoginScreen() {
     setBusy(true);
     setErr(null);
     try {
-      await login(username, password);
+      await login(username, password, totpCode || undefined);
       setPassword("");
+      setTotpCode("");
       await onSignedIn();
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : "Login failed");
+      const msg = e2 instanceof Error ? e2.message : "Login failed";
+      if (msg.toLowerCase().includes("2fa") || msg.toLowerCase().includes("totp")) {
+        setShowTotp(true);
+      }
+      setErr(msg);
     } finally {
       setBusy(false);
     }
@@ -81,6 +88,31 @@ function LoginScreen() {
               required
             />
           </label>
+          {showTotp ? (
+            <label>
+              2FA Authenticator Code (6 digits)
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="123456"
+                maxLength={12}
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                autoFocus
+                required
+              />
+            </label>
+          ) : (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              style={{ alignSelf: "flex-start" }}
+              onClick={() => setShowTotp(true)}
+            >
+              Have a 2FA Authenticator Code?
+            </button>
+          )}
           <button type="submit" className="btn-primary" disabled={busy}>
             {busy ? "Signing In..." : "Sign In to Demo Terminal"}
           </button>

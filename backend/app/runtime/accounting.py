@@ -91,15 +91,29 @@ def backfill_closed_trade_from_binance(
     expected_close_side = "sell" if trade.side == "long" else "buy"
     expected_open_side = "buy" if trade.side == "long" else "sell"
 
-    # 1. Fetch user trades from Binance Demo (CCXT fetch_my_trades or raw fapiPrivateGetUserTrades)
+    # 1. Fetch user trades from Binance Demo (handles Binance's 7-day /fapi/v1/userTrades window limit)
     raw_trades: list[dict[str, Any]] = []
     try:
         if hasattr(ex, "fetch_my_trades"):
             raw_trades = list(ex.fetch_my_trades(ccxt_sym, since=start_ms, limit=200) or [])
+            if not raw_trades:
+                # Retry narrower 6-day window ending at closed_at, then recent 500 fills without since
+                alt_start_ms = int((closed_utc - timedelta(days=6)).timestamp() * 1000)
+                try:
+                    raw_trades = list(ex.fetch_my_trades(ccxt_sym, since=alt_start_ms, limit=500) or [])
+                except Exception:
+                    raw_trades = []
+                if not raw_trades:
+                    try:
+                        raw_trades = list(ex.fetch_my_trades(ccxt_sym, limit=500) or [])
+                    except Exception:
+                        raw_trades = []
         elif hasattr(ex, "fapiPrivateGetUserTrades"):
+            # Clamp window to <= 6 days for Binance API constraint
+            win_start_ms = max(start_ms, int((closed_utc - timedelta(days=6)).timestamp() * 1000))
             raw_trades = list(
                 ex.fapiPrivateGetUserTrades(
-                    {"symbol": sym, "startTime": start_ms, "endTime": end_ms, "limit": 200}
+                    {"symbol": sym, "startTime": win_start_ms, "endTime": end_ms, "limit": 200}
                 )
                 or []
             )
@@ -283,6 +297,13 @@ def reconcile_db_vs_binance_income(
             .order_by(Trade.closed_at.asc())
         ).all()
     )
+    open_trades = list(
+        session.scalars(
+            select(Trade)
+            .where(Trade.account_env == ACCOUNT_ENV_DEMO, Trade.status == "open")
+            .order_by(Trade.opened_at.asc())
+        ).all()
+    )
     pending_trades = [
         t for t in closed_trades if t.accounting_status == "pending" or t.pnl is None or t.exit_price is None
     ]
@@ -291,6 +312,8 @@ def reconcile_db_vs_binance_income(
     db_realized = sum(float(t.pnl) for t in reconciled_trades if t.pnl is not None)
     db_fees = sum(float(t.fee or 0.0) for t in closed_trades)
     db_funding = sum(float(t.funding_paid or 0.0) for t in closed_trades)
+    db_open_fees = sum(float(t.fee or 0.0) for t in open_trades)
+    db_open_funding = sum(float(t.funding_paid or 0.0) for t in open_trades)
     db_wins = sum(1 for t in reconciled_trades if float(t.pnl or 0.0) > 0)
     db_win_rate = (db_wins / len(reconciled_trades)) if reconciled_trades else 0.0
 
@@ -300,6 +323,8 @@ def reconcile_db_vs_binance_income(
     ex_funding = 0.0
     ex_records = 0
     ex_error: str | None = None
+    ex_by_sym: dict[str, dict[str, float]] = {}
+    ex_income_rows_norm: list[dict[str, Any]] = []
 
     if futures_exchange is not None or (
         settings.binance_demo_api_key and settings.binance_demo_api_secret
@@ -314,19 +339,138 @@ def reconcile_db_vs_binance_income(
                         continue
                     itype = str(r.get("incomeType") or "").upper()
                     val = _safe_float(r.get("income"), 0.0)
-                    if itype == "REALIZED_PNL":
-                        ex_realized += val
-                        ex_records += 1
-                    elif itype == "COMMISSION":
-                        ex_commission += val  # negative on Binance
-                    elif itype == "FUNDING_FEE":
-                        ex_funding += val
+                    sym_k = normalize_exchange_symbol(r.get("symbol")) or "ACCOUNT"
+                    if itype in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE"):
+                        slot = ex_by_sym.setdefault(
+                            sym_k,
+                            {"realized_pnl": 0.0, "commission": 0.0, "funding": 0.0, "events": 0.0},
+                        )
+                        if itype == "REALIZED_PNL":
+                            ex_realized += val
+                            slot["realized_pnl"] += val
+                            slot["events"] += 1.0
+                            ex_records += 1
+                        elif itype == "COMMISSION":
+                            ex_commission += val  # negative on Binance
+                            slot["commission"] += val
+                        elif itype == "FUNDING_FEE":
+                            ex_funding += val  # negative when paid, positive when received
+                            slot["funding"] += val
+                        ex_income_rows_norm.append(
+                            {
+                                "symbol": sym_k,
+                                "income_type": itype,
+                                "income": round(val, 6),
+                                "time_ms": int(_safe_float(r.get("time"), 0.0)),
+                            }
+                        )
         except Exception as exc:
             ex_error = redact_text(str(exc))
+
+    # Build exact per-symbol & component discrepancy attribution (explains every cent of diff!)
+    db_by_sym: dict[str, dict[str, Any]] = {}
+    for t in closed_trades:
+        sk = normalize_exchange_symbol(t.symbol) or t.symbol.upper()
+        slot = db_by_sym.setdefault(
+            sk,
+            {"closed_count": 0, "open_count": 0, "pending_count": 0, "net_pnl": 0.0, "fees": 0.0, "funding_paid": 0.0},
+        )
+        slot["closed_count"] += 1
+        if t in pending_trades:
+            slot["pending_count"] += 1
+        elif t.pnl is not None:
+            slot["net_pnl"] += float(t.pnl)
+        slot["fees"] += float(t.fee or 0.0)
+        slot["funding_paid"] += float(t.funding_paid or 0.0)
+    for t in open_trades:
+        sk = normalize_exchange_symbol(t.symbol) or t.symbol.upper()
+        slot = db_by_sym.setdefault(
+            sk,
+            {"closed_count": 0, "open_count": 0, "pending_count": 0, "net_pnl": 0.0, "fees": 0.0, "funding_paid": 0.0},
+        )
+        slot["open_count"] += 1
+
+    all_syms = sorted(set(db_by_sym.keys()) | set(ex_by_sym.keys()))
+    per_symbol_diffs: list[dict[str, Any]] = []
+    for sk in all_syms:
+        db_s = db_by_sym.get(
+            sk,
+            {"closed_count": 0, "open_count": 0, "pending_count": 0, "net_pnl": 0.0, "fees": 0.0, "funding_paid": 0.0},
+        )
+        ex_s = ex_by_sym.get(sk, {"realized_pnl": 0.0, "commission": 0.0, "funding": 0.0, "events": 0.0})
+        ex_sym_net = ex_s["realized_pnl"] + ex_s["commission"] + ex_s["funding"]
+        diff_s = (ex_sym_net - db_s["net_pnl"]) if ex_available else 0.0
+        fee_diff_s = abs(ex_s["commission"]) - db_s["fees"]
+        # DB funding_paid is +cost / -earned; Binance funding is -paid / +earned => ex_cost = -ex_funding
+        fund_diff_s = (-ex_s["funding"]) - db_s["funding_paid"]
+        causes: list[str] = []
+        if db_s["pending_count"] > 0:
+            causes.append(f"{db_s['pending_count']} pending closed trade(s) missing backfill")
+        if db_s["open_count"] > 0 and (abs(ex_s["commission"]) > 0 or abs(ex_s["funding"]) > 0) and db_s["closed_count"] == 0:
+            causes.append("open position entry fees/funding already in Binance income")
+        if db_s["closed_count"] == 0 and db_s["open_count"] == 0 and abs(ex_sym_net) > 0.0001:
+            causes.append("exchange-only fill(s) not present in DB trades")
+        if abs(fee_diff_s) > 0.005:
+            causes.append(f"fee diff ${fee_diff_s:+.4f} (ex ${abs(ex_s['commission']):.4f} vs DB ${db_s['fees']:.4f})")
+        if abs(fund_diff_s) > 0.005:
+            causes.append(f"funding diff ${fund_diff_s:+.4f} (ex income ${ex_s['funding']:+.4f} vs DB paid ${db_s['funding_paid']:.4f})")
+        if abs(diff_s) > 0.005 and not causes:
+            causes.append("realized gross PnL / fill price difference")
+        per_symbol_diffs.append(
+            {
+                "symbol": sk,
+                "db_closed_count": db_s["closed_count"],
+                "db_open_count": db_s["open_count"],
+                "db_pending_count": db_s["pending_count"],
+                "db_net_pnl_usdt": round(db_s["net_pnl"], 4),
+                "db_fees_usdt": round(db_s["fees"], 4),
+                "db_funding_paid_usdt": round(db_s["funding_paid"], 4),
+                "exchange_realized_pnl_usdt": round(ex_s["realized_pnl"], 4),
+                "exchange_fees_usdt": round(abs(ex_s["commission"]), 4),
+                "exchange_funding_usdt": round(ex_s["funding"], 4),
+                "exchange_net_pnl_usdt": round(ex_sym_net, 4),
+                "diff_usdt": round(diff_s, 4),
+                "causes": causes,
+            }
+        )
+    per_symbol_diffs.sort(key=lambda x: abs(float(x["diff_usdt"])), reverse=True)
+
+    pending_trade_details = [
+        {
+            "id": t.id,
+            "symbol": t.symbol,
+            "side": t.side,
+            "qty": t.qty,
+            "entry_price": t.entry_price,
+            "exit_price": t.exit_price,
+            "pnl": t.pnl,
+            "accounting_status": t.accounting_status,
+            "reason": t.reason,
+            "opened_at": _ensure_utc(t.opened_at).isoformat() if t.opened_at else None,
+            "closed_at": _ensure_utc(t.closed_at).isoformat() if t.closed_at else None,
+        }
+        for t in pending_trades
+    ]
 
     ex_net = ex_realized + ex_commission + ex_funding
     pnl_diff = (ex_net - db_realized) if ex_available else 0.0
     within_tol = bool(ex_available and abs(pnl_diff) <= tolerance_usdt and len(pending_trades) == 0)
+
+    # DB gross realized = db_net + db_fees + db_funding_paid (approximate component split)
+    db_est_gross = db_realized + db_fees + db_funding
+    discrepancy_breakdown = {
+        "component_diffs": {
+            "realized_gross_diff_usdt": round(ex_realized - db_est_gross, 4) if ex_available else 0.0,
+            "fees_diff_usdt": round(abs(ex_commission) - db_fees, 4) if ex_available else 0.0,
+            "funding_diff_usdt": round((-ex_funding) - db_funding, 4) if ex_available else 0.0,
+            "open_trades_count": len(open_trades),
+            "open_trades_db_fees_usdt": round(db_open_fees, 4),
+            "open_trades_db_funding_usdt": round(db_open_funding, 4),
+        },
+        "mismatched_symbols": [r for r in per_symbol_diffs if abs(float(r["diff_usdt"])) > 0.001 or r["db_pending_count"] > 0],
+        "by_symbol": per_symbol_diffs,
+        "pending_trades": pending_trade_details,
+    }
 
     report = {
         "checked_at_utc": now.isoformat(),
@@ -346,6 +490,7 @@ def reconcile_db_vs_binance_income(
         "exchange_pnl_events": ex_records,
         "net_pnl_diff_usdt": round(pnl_diff, 4),
         "reconciled": within_tol,
+        "discrepancy_breakdown": discrepancy_breakdown,
     }
     set_last_pnl_reconciliation_report(report)
 

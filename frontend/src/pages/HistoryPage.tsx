@@ -466,6 +466,84 @@ export function HistoryPage() {
                   : `MISMATCH ${fmtUsd(incomeRecon.net_pnl_diff_usdt, true)}`}
               </span>
             </div>
+
+            {incomeRecon.discrepancy_breakdown &&
+              (incomeRecon.discrepancy_breakdown.mismatched_symbols.length > 0 ||
+                incomeRecon.discrepancy_breakdown.pending_trades.length > 0) && (
+                <details style={{ width: "100%", marginTop: 6 }}>
+                  <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                    Inspect Exact Mismatch Breakdown (
+                    {incomeRecon.discrepancy_breakdown.mismatched_symbols.length} symbol(s),{" "}
+                    {incomeRecon.discrepancy_breakdown.pending_trades.length} pending trade(s))
+                  </summary>
+                  <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div className="muted">
+                      Component diffs — Gross Realized:{" "}
+                      <strong>{fmtUsd(incomeRecon.discrepancy_breakdown.component_diffs.realized_gross_diff_usdt, true)}</strong>
+                      {" · "}Fees diff:{" "}
+                      <strong>{fmtUsd(incomeRecon.discrepancy_breakdown.component_diffs.fees_diff_usdt, true)}</strong>
+                      {" · "}Funding diff:{" "}
+                      <strong>{fmtUsd(incomeRecon.discrepancy_breakdown.component_diffs.funding_diff_usdt, true)}</strong>
+                      {" · "}Open trades:{" "}
+                      <strong>{incomeRecon.discrepancy_breakdown.component_diffs.open_trades_count}</strong>
+                    </div>
+
+                    {incomeRecon.discrepancy_breakdown.pending_trades.length > 0 && (
+                      <div className="inline-warn">
+                        <strong>Pending Trades ({incomeRecon.discrepancy_breakdown.pending_trades.length}):</strong>{" "}
+                        {incomeRecon.discrepancy_breakdown.pending_trades
+                          .map(
+                            (pt) =>
+                              `#${pt.id} ${pt.symbol} (${pt.side}, qty=${pt.qty}, reason=${pt.reason || "pending"})`
+                          )
+                          .join(" · ")}
+                      </div>
+                    )}
+
+                    <div className="table-scroll">
+                      <table className="tabular">
+                        <thead>
+                          <tr>
+                            <th>Symbol</th>
+                            <th>DB (Closed / Open / Pend)</th>
+                            <th>DB Net (Fees / Fund)</th>
+                            <th>Exchange Net (RP / Fees / Fund)</th>
+                            <th>Diff</th>
+                            <th>Cause(s)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {incomeRecon.discrepancy_breakdown.mismatched_symbols.map((row) => (
+                            <tr key={row.symbol}>
+                              <td><strong>{row.symbol}</strong></td>
+                              <td>
+                                {row.db_closed_count} / {row.db_open_count} / {row.db_pending_count}
+                              </td>
+                              <td>
+                                {fmtUsd(row.db_net_pnl_usdt, true)}{" "}
+                                <span className="lev-sub">
+                                  ({fmtUsd(row.db_fees_usdt)} / {fmtUsd(row.db_funding_paid_usdt)})
+                                </span>
+                              </td>
+                              <td>
+                                {fmtUsd(row.exchange_net_pnl_usdt, true)}{" "}
+                                <span className="lev-sub">
+                                  ({fmtUsd(row.exchange_realized_pnl_usdt, true)} / {fmtUsd(row.exchange_fees_usdt)} /{" "}
+                                  {fmtUsd(row.exchange_funding_usdt, true)})
+                                </span>
+                              </td>
+                              <td className={Math.abs(row.diff_usdt) > 0.05 ? "neg" : ""}>
+                                <strong>{fmtUsd(row.diff_usdt, true)}</strong>
+                              </td>
+                              <td>{row.causes.join("; ") || "—"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </details>
+              )}
           </div>
         )}
       </section>
